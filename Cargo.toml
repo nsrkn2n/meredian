@@ -1,8 +1,8 @@
 [package]
 name = "meredian"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "A night-light daemon for WMs/DEs supporting display color-matrix (CTM) control: schedule warm tints via geoclue sunrise/sunset or manual times, with smooth fades."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]

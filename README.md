@@ -37,4 +37,4 @@ Work in progress — scaffold only.
 
 ## License
 
-TBD (MIT suggested).
+GPL-3.0-or-later — see [LICENSE](LICENSE).
