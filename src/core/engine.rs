@@ -31,9 +31,10 @@
 //! direct clock read in this directory is a **correctness bug**, not a layering
 //! smell — see `01-CONTEXT.md`'s boundary-gate extension.
 
-use chrono::{DateTime, Duration, FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, Utc};
 
 use crate::core::fade::{Curve, Fade, FadeState};
+use crate::core::localtime::DstResolutionPolicy;
 use crate::core::mat3::{ColorDomain, Mat3};
 use crate::core::solar::Location;
 use crate::core::tint::TintSpec;
@@ -67,15 +68,15 @@ pub struct TimeSample {
 /// Bumped every time the transition deadline moves. A callback carrying a stale
 /// generation is silently ignored, so a late/stale timer can never corrupt state.
 ///
-/// ⚠️ `#[allow(dead_code)]` on `next`: plan 01-05 promotes this to `pub` when its
-/// `Schedule` owns the counter. It is defined now so the type's shape is settled,
-/// and it is the ONLY place a generation is ever incremented.
+/// **Plan 01-05 owns the counter.** `Schedule::arm` is the ONLY place a generation
+/// is ever incremented, and `Engine` merely mirrors it (see
+/// `Engine::drain_schedule_notices`) — one counter, one write path. Before 01-05 this
+/// method was private and dead; it is `pub` now because `schedule.rs` reaches it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TimerGeneration(pub u64);
 
 impl TimerGeneration {
-    #[allow(dead_code, reason = "plan 01-05 promotes this to `pub` for Schedule::arm")]
-    fn next(self) -> Self { TimerGeneration(self.0.wrapping_add(1)) }
+    pub fn next(self) -> Self { TimerGeneration(self.0.wrapping_add(1)) }
 }
 
 /// The single authoritative transition-timer intent.
@@ -117,16 +118,58 @@ pub struct Frame {
 /// not silently accepted"* — the clamp alone satisfies only half of that. CORE-7's
 /// 10 s floor is the same shape. Both are therefore observable values, not prose.
 ///
-/// ⚠️ **This plan constructs and tests only the three variants below.** Plan 01-05
-/// appends `PolarDay`, `PolarNight`, `WakeSkewDetected`, `OffsetChanged`,
-/// `LocalTimeAmbiguous`, `LocalTimeNonexistent` and `ScheduleRecomputed`. The last
-/// two need `DstResolutionPolicy`, which lives in 01-05's `localtime.rs`, so
-/// pre-declaring them here would not compile.
+/// The seven variants plan 01-05 appends are **`Notice`s, not `Error`s**, and that
+/// distinction is deliberate: a modelled phase (polar day), a resolved ambiguity, and a
+/// detected skew are all *diagnostics*, not failures. A daemon that treated "the sun
+/// does not set today" as an error would either refuse to start at a polar site or
+/// arm a timer for an instant that does not exist.
+///
+/// ⚠️ **Ordering note for the next plan:** `LocalTimeAmbiguous` / `LocalTimeNonexistent`
+/// carry `DstResolutionPolicy`, which lives in plan 01-05's `localtime.rs` — so
+/// pre-declaring them in plan 01-03 would not have compiled. That is why they land here
+/// rather than in the earlier plan.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     KelvinClamped { requested: f64, applied: f64 },
     FadeDurationClamped { requested_s: u32, applied_s: u32 },
     StaleTimerIgnored { got: TimerGeneration, current: TimerGeneration },
+    /// `solar()` reported a polar day for `date`: the sun stays above the horizon, so
+    /// the day has no night half and no transition.
+    PolarDay { date: NaiveDate },
+    /// `solar()` reported a polar night for `date`: the sun never rises, so the day is
+    /// entirely Night.
+    PolarNight { date: NaiveDate },
+    /// CORE-13. Δ wall-clock minus Δ monotonic exceeded `TOLERATED_SKEW`: a
+    /// suspend/resume discontinuity rather than ordinary timer jitter. Signed, so a
+    /// clock that jumped backwards is distinguishable from one that jumped forwards.
+    WakeSkewDetected { wall_minus_mono: Duration },
+    /// CORE-12(c). The sampled civil offset changed.
+    ///
+    /// ⚠️ `FixedOffset`, never `UtcOffset`: chrono 0.4.45 has no crate-level type by
+    /// the latter name (it was merged into `FixedOffset`), so writing `UtcOffset` is
+    /// `error[E0433]: could not find UtcOffset in chrono`.
+    OffsetChanged { from: FixedOffset, to: FixedOffset },
+    /// A manual wall-clock rule resolved to TWO instants (an autumn fall-back hour).
+    LocalTimeAmbiguous { local: NaiveTime, policy: DstResolutionPolicy },
+    /// A manual wall-clock rule resolved to NO instant (a spring-forward gap).
+    LocalTimeNonexistent { local: NaiveTime, policy: DstResolutionPolicy },
+    /// The schedule was recomputed, and here is why. One notice per recompute, so the
+    /// three CORE-12 triggers are individually observable from the outside.
+    ScheduleRecomputed { reason: RecomputeReason },
+}
+
+/// Why a recompute happened.
+///
+/// Precedence when more than one applies to a single observation is
+/// **WakeSkew > OffsetChanged > LocalDayRollover**, which is the order
+/// `Engine::observe` establishes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecomputeReason {
+    Startup,
+    LocationAccepted,
+    LocalDayRollover,
+    OffsetChanged,
+    WakeSkew,
 }
 
 /// Everything the adapter learns from one `handle` call.
