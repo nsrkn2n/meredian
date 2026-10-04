@@ -2,7 +2,27 @@
 name = "meredian"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "A night-light daemon for WMs/DEs supporting display color-matrix (CTM) control: schedule warm tints via geoclue sunrise/sunset or manual times, with smooth fades."
 license = "GPL-3.0-or-later"
 
+[lib]
+name = "meredian"
+path = "src/lib.rs"
+
+[[bin]]
+name = "meredian"
+path = "src/main.rs"
+
 [dependencies]
+chrono  = { version = "0.4.45", features = ["serde"] }   # default features KEPT on purpose: `sunrise` re-enables `clock` transitively
+sunrise = "3.0.0"
+serde   = { version = "1.0.229", features = ["derive"] }
+toml    = "1.1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile   = "3"
+test-case  = "=3.4.0"                                      # PINNED EXACTLY — upstream "latest stable only" MSRV policy
+proptest   = { version = "1.11", default-features = false, features = ["std"] }
+chrono-tz  = "0.10.4"                                      # DEV-ONLY: DST tests. Never a src/core runtime dependency.
