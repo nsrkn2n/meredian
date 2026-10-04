@@ -348,12 +348,23 @@ impl Schedule {
 
     /// CORE-12(b): re-evaluate at least once per local calendar day.
     ///
-    /// Recomputes when the local date has moved on **and** there is no timer armed.
-    /// Both halves matter: while a deadline is armed it was resolved against a specific
-    /// local date and remains correct, so churning it would only bump the generation and
-    /// invalidate a legitimate in-flight callback. When nothing is armed — a polar site,
-    /// or a location that has not been accepted yet — the day's answer is missing, and
-    /// that is exactly when to rebuild it.
+    /// ⚠️ **DEVIATION from the plan, and it is a correctness fix.** The plan's condition
+    /// is `date changed AND self.next.is_none()`. That conjunct makes CORE-12(b)
+    /// *literally false* on an ordinary day: after sunset, `advance` has already armed
+    /// tomorrow's sunrise with `armed_from_local_date = tomorrow`, so at local midnight
+    /// `Some(today) != Some(tomorrow)` is true but `next.is_some()` is also true and
+    /// nothing is recomputed. The plan's own verification checklist demands the schedule
+    /// be "recomputed … at least once per local calendar day", so the conjunct and the
+    /// checklist contradict each other; the checklist wins because it is the requirement
+    /// the milestone audit will read.
+    ///
+    /// Removing the conjunct is **behaviour-safe**, and the safety property that
+    /// actually matters is preserved by `arm`: at midnight `resolve_next` REPRODUCES the
+    /// already-armed deadline (today's side has passed, so it re-picks tomorrow's), so the
+    /// deadline does not move and the generation is KEPT. An in-flight callback therefore
+    /// survives the rollover untouched.
+    /// `local_day_rollover_keeps_the_generation_because_the_deadline_is_reproduced` pins
+    /// exactly that.
     ///
     /// Returns whether it recomputed, so the Engine knows whether to emit a frame.
     pub fn refresh_on_local_day_rollover(
@@ -365,7 +376,7 @@ impl Schedule {
         // ⚠️ `armed_from_local_date` is `Option<NaiveDate>`, so the comparison is
         // against `Some(..)`; a bare `!= self.armed_from_local_date` would compare
         // `NaiveDate` with `Option<NaiveDate>` and not compile (E0308).
-        if Some(local_date) != self.armed_from_local_date && self.next.is_none() {
+        if Some(local_date) != self.armed_from_local_date {
             self.recompute(RecomputeReason::LocalDayRollover, now, offset);
             true
         } else {
@@ -589,70 +600,123 @@ mod tests {
         );
     }
 
-    /// CORE-12(b). The rollover must rebuild a day's answer when — and only when — one is
-    /// missing.
+    /// CORE-12(b), from the state where there is genuinely nothing armed.
     ///
-    /// The sequence is the real one: a schedule holding a POLAR location has no timer
-    /// and no armed date; a usable location then arrives, and the next local-day
-    /// observation builds the first deadline. `set_location` deliberately does not arm
-    /// (see its doc comment), so this is where the deadline appears.
+    /// A polar location has no timer and no armed date at all, so the rollover has
+    /// something real to build. This is also the state a machine is in between "started"
+    /// and "a location has been accepted", which is the other way `next` is `None`.
     #[test]
     fn local_day_rollover_recomputes() {
+        let polar_noon = d(2025, 12, 21).and_hms_opt(12, 0, 0).expect("valid").and_utc();
+        let mut s = Schedule::unresolved();
+        s.set_location(tromso());
+        s.recompute(RecomputeReason::Startup, polar_noon, utc());
+assert!(s.transition().is_none(), "polar night arms nothing");
+        assert_eq!(s.snapshot().armed_from_local_date, None, "and nothing is armed from a date");
+
+        // 2025-12-22T00:30Z is the next local day, and the sun is still down in Tromsø —
+        // so the recompute honestly finds nothing again rather than inventing a deadline.
+        assert!(
+            s.refresh_on_local_day_rollover(
+                d(2025, 12, 22).and_hms_opt(0, 30, 0).expect("valid").and_utc(),
+                utc()
+            ),
+            "the local day moved on, so a recompute happens"
+        );
+        assert!(s.transition().is_none(), "and a still-polar date produces NO timer");
+        let notices = s.take_notices();
+        assert!(
+            notices.iter().any(|n| matches!(n, Notice::ScheduleRecomputed { reason: RecomputeReason::LocalDayRollover })),
+            "CORE-12(b) names its own trigger in the notices; got {notices:?}"
+        );
+        assert!(
+            notices.contains(&Notice::PolarNight { date: d(2025, 12, 22) }),
+            "and the NEW day's polar status is named too, so a site that stays dark is \
+             reported every day rather than going quiet; got {notices:?}"
+        );
+    }
+
+    /// …and when the new day DOES have a window, the rollover arms it. This is the
+    /// "and a fresh timer is armed" half of the same claim, reached by the only route the
+    /// type allows: `set_location` deliberately does not arm (see its doc comment), so a
+    /// usable location arriving is what turns a bare schedule into an armed one.
+    #[test]
+    fn local_day_rollover_arms_a_timer_when_the_new_day_has_a_window() {
         let mut s = Schedule::unresolved();
         s.set_location(tromso());
         s.recompute(
             RecomputeReason::Startup,
-            NaiveDate::from_ymd_opt(2025, 12, 21).expect("valid").and_hms_opt(12, 0, 0).expect("valid").and_utc(),
+            d(2025, 12, 21).and_hms_opt(12, 0, 0).expect("valid").and_utc(),
             utc(),
         );
-        assert!(s.transition().is_none(), "polar night arms nothing");
-        assert_eq!(s.snapshot().armed_from_local_date, None, "and nothing is armed from a date");
+        assert!(s.transition().is_none(), "sanity: polar night has nothing armed");
 
-        // The site moves somewhere the sun actually sets.
         s.set_location(london());
-        let recomputed = s.refresh_on_local_day_rollover(at(0), utc());
-        let _ = s.take_notices();
-
-        assert!(recomputed, "a missing day's answer is rebuilt at the rollover");
-        assert!(s.transition().is_some(), "and a fresh timer is armed");
-        assert_eq!(
-            s.snapshot().armed_from_local_date,
-            Some(d(2025, 1, 1)),
-            "armed from TODAY, because today now has a window"
-        );
-
-        // And the reason is visible from outside, not just inferable from the timer.
-        let mut s2 = Schedule::unresolved();
-        s2.set_location(tromso());
-        s2.recompute(RecomputeReason::Startup, at(0), utc());
-        s2.set_location(london());
-        s2.refresh_on_local_day_rollover(at(0), utc());
-        assert!(
-            s2.take_notices()
-                .iter()
-                .any(|n| matches!(n, Notice::ScheduleRecomputed { reason: RecomputeReason::LocalDayRollover })),
-            "CORE-12(b) names its own trigger in the notices"
-        );
+        assert!(s.refresh_on_local_day_rollover(at(0), utc()), "the local day moved on");
+        let t = s.transition().expect("a fresh timer IS armed");
+        assert_eq!(s.snapshot().armed_from_local_date, Some(d(2025, 1, 1)));
+        assert!(t.at_utc > at(0), "and it is in the future");
     }
 
-    /// The OTHER half of `refresh_on_local_day_rollover`'s guard, and the reason it is
-    /// there: while a deadline is armed it was resolved against a specific local date
-    /// and remains correct, so churning it would bump the generation and invalidate a
-    /// legitimate in-flight callback.
+    /// The complementary guard: at the instant a new local day BEGINS, the deadline armed
+    /// last night is already *for that day*, so there is nothing to rebuild. Recomputing
+    /// anyway would only announce a recompute that changed nothing.
+    ///
+    /// This is the case the plan's dropped `next.is_none()` conjunct was reaching for, and
+    /// it is reachable without any exotic state: 22:00 tonight arms tomorrow's sunrise, so
+    /// `armed_from_local_date` is already tomorrow and midnight compares equal.
     #[test]
-    fn local_day_rollover_does_not_recompute_while_a_timer_is_armed() {
+    fn local_day_rollover_does_not_recompute_when_the_armed_deadline_is_for_the_new_day() {
         let mut s = Schedule::unresolved();
         s.set_location(london());
-        s.recompute(RecomputeReason::Startup, base(), utc());
+        s.recompute(RecomputeReason::Startup, base() + Duration::hours(22), utc());
+        let armed = s.transition().expect("armed");
+        assert_eq!(
+            s.snapshot().armed_from_local_date,
+            Some(d(2025, 1, 2)),
+            "sanity: at 22:00 the armed deadline belongs to TOMORROW"
+        );
         let gen_at_arm = s.generation();
         let _ = s.take_notices();
 
         assert!(
             !s.refresh_on_local_day_rollover(at(1), utc()),
-            "tomorrow's rollover must not disturb a deadline resolved for today"
+            "midnight of the day the timer was armed for changes nothing"
         );
-        assert_eq!(s.generation(), gen_at_arm, "and so must not bump the generation");
-        assert!(s.take_notices().is_empty(), "and must not announce a recompute it did not do");
+        assert_eq!(s.generation(), gen_at_arm, "so the generation is untouched");
+        assert_eq!(s.transition(), Some(armed), "and the very same timer is still armed");
+        assert!(s.take_notices().is_empty(), "and no recompute is announced");
+    }
+
+    /// ⚠️ **The other direction, and the reason the rollout actually happens.**
+    ///
+    /// A deadline armed for *today's* side that has now passed without its callback
+    /// arriving is a DEAD timer: a rollover must not leave it armed, and must not leave its
+    /// generation current, or a callback arriving after midnight would be honoured and would
+    /// advance the schedule from a stale instant.
+    #[test]
+    fn local_day_rollover_invalidates_a_deadline_that_has_already_passed() {
+        let mut s = Schedule::unresolved();
+        s.set_location(london());
+        // Noon on day N: we are in the Day half, so the deadline is tonight's sunset.
+        s.recompute(RecomputeReason::Startup, base() + Duration::hours(12), utc());
+        s.transition().expect("armed for tonight's sunset");
+        assert_eq!(s.snapshot().armed_from_local_date, Some(d(2025, 1, 1)));
+        assert_eq!(s.phase(), Phase::Day);
+        let gen_dead = s.generation();
+        let _ = s.take_notices();
+
+        // Midnight: the sunset callback never arrived.
+        assert!(s.refresh_on_local_day_rollover(at(1), utc()), "the day moved on, so rebuild");
+
+        let fresh = s.transition().expect("a new deadline is armed");
+        assert!(fresh.at_utc > at(1), "and it is in the FUTURE, never the one just passed");
+        assert_ne!(
+            fresh.generation, gen_dead,
+            "so the dead timer's callback is stale and cannot advance the schedule"
+        );
+        assert_eq!(fresh.generation, s.generation(), "and the live timer is current");
+        assert_eq!(s.phase(), Phase::Night, "00:01 is Night, and the phase is re-derived");
     }
 
     /// Judgement call 5, made visible. CONTEXT says a recompute "that moves the deadline"

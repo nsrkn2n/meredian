@@ -36,9 +36,11 @@ use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, Utc};
 use crate::core::fade::{Curve, Fade, FadeState};
 use crate::core::localtime::DstResolutionPolicy;
 use crate::core::mat3::{ColorDomain, Mat3};
+use crate::core::phase::Phase;
+use crate::core::schedule::{Schedule, ScheduleSnapshot};
 use crate::core::solar::Location;
 use crate::core::tint::TintSpec;
-use crate::core::CoreConfig;
+use crate::core::{CoreConfig, ScheduleMode};
 
 // ---------------------------------------------------------------------------
 // Time as data
@@ -214,9 +216,22 @@ pub enum Input {
 
 /// Inspectable state, for property tests and for `status`-style surfaces.
 ///
-/// ⚠️ **This plan's `Snapshot` has no `phase` field.** Plan 01-05 appends one sourced
-/// from `self.schedule.phase_at(...)`; the schedule is the single source of truth for
-/// day-vs-night, so declaring it here would be declaring a second one.
+/// ## `Snapshot.phase` provenance — the SCHEDULE is the only source of truth
+///
+/// `Snapshot.phase` is `self.schedule.phase_at(self.last_utc)`. Plan 01-03 shipped an
+/// `Engine.night` flag that its `TransitionTimerFired` arm flipped independently of any
+/// schedule; two sources of truth diverge on the first transition and nothing reconciles
+/// them, so the flag is gone and this field is the only reader-facing day/night value.
+///
+/// ## ⚠️ `Snapshot.phase` and `Snapshot.schedule.phase` are NOT interchangeable
+///
+/// `phase` is **computed** — the half-open `[rise, set)` test against the stored
+/// `SunTimes`. `schedule.phase` is the **stored** field, which `Schedule` only updates
+/// inside `advance` and `recompute`. Mid-fade — specifically between the transition
+/// instant and the next callback — the computed value has already flipped while the
+/// stored one has not, so the two disagree **by design**, and neither is a bug. Any
+/// test or verifier that reads both must state which one it means. This is not a second
+/// source of truth: there is still exactly one *writer* of day-vs-night.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub fade: FadeState,
@@ -230,6 +245,22 @@ pub struct Snapshot {
     pub target: Mat3,
     pub current: Mat3,
     pub generation: TimerGeneration,
+    /// The phase TRUE at `last_utc`, computed from the schedule. See the provenance note
+    /// above.
+    pub phase: Phase,
+    /// The local calendar date at `last_utc`, under the sampled offset.
+    pub local_date: NaiveDate,
+    /// The sampled civil offset — `FixedOffset`, never `UtcOffset` (chrono 0.4.45
+    /// merged the latter away; writing it is `error[E0433]`).
+    pub offset: FixedOffset,
+    /// The location the schedule is currently resolving sun times for, if any.
+    pub location: Option<Location>,
+    /// The schedule's own projection, including the STORED phase and the armed deadline.
+    pub schedule: ScheduleSnapshot,
+    /// The previous `(utc_now, monotonic_elapsed)` pair, when the outer layer supplies a
+    /// monotonic source. `None` means skew detection is disabled, not that there was a
+    /// discontinuity.
+    pub last_obs: Option<(DateTime<Utc>, Duration)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -242,38 +273,89 @@ pub struct Snapshot {
 /// arithmetic at the top of `src/core/fade.rs`).
 const MIN_FADE_SECS: u32 = 10;
 
+/// CORE-13. Δ wall-clock vs Δ monotonic above this is a DISCONTINUITY, not jitter:
+/// ordinary 20 Hz timer jitter and NTP slew are tens of milliseconds, while a
+/// suspend/resume gap is orders of magnitude larger. 2 s sits in the wide empty space
+/// between those two populations, so the threshold is not a delicate tuning choice.
+/// A named `pub const` so changing it is a one-line, reviewable act.
+pub const TOLERATED_SKEW: Duration = Duration::seconds(2);
+
+/// What changed between the previous observation and this one.
+///
+/// Precedence is **WakeSkew > OffsetChanged > LocalDayRollover**, established by
+/// `observe`'s ordering: each later check only assigns if nothing has claimed a verdict
+/// yet. A skew supersedes the other two because a wall-clock discontinuity can *cause*
+/// an apparent offset change or date rollover, so it has to be diagnosed first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Observation {
+    Unchanged,
+    LocalDayRollover,
+    OffsetChanged,
+    WakeSkew,
+}
+
 /// `Debug` is derived deliberately: `Engine` is the adapter's boundary value, and an
 /// adapter that cannot print the state it just received cannot log it either.
 #[derive(Debug)]
 pub struct Engine {
     /// The CLAMPED config, not the requested one — see `Engine::new`.
     config: CoreConfig,
-    /// The resolved tint. Retained so the applied Kelvin is one field read away once
-    /// 01-05 appends it to `Snapshot`; nothing in this plan reads it, hence the
-    /// targeted `allow`. (A derived `Debug` does NOT satisfy dead-code analysis — the
-    /// compiler explicitly ignores derived impls for that lint — so this needs saying
-    /// out loud rather than being discovered as a warning.)
-    #[allow(dead_code, reason = "read from 01-05, which appends the applied Kelvin to Snapshot")]
+    /// The resolved tint, kept as the boundary value an adapter or a `status` surface
+    /// reads.
+    ///
+    /// ⚠️ 01-03 annotated this `#[allow(dead_code, reason = "read from 01-05, which
+    /// appends the applied Kelvin to Snapshot"]`. Plan 01-05's `Snapshot` list does NOT in
+    /// fact include a Kelvin field, so that promise was not kept and the allow is
+    /// restored with an accurate reason rather than left asserting a reader that does not
+    /// exist. (`Snapshot.target` is the *matrix* this tint produced, and the APPLIED
+    /// Kelvin is already observable through `Notice::KelvinClamped` in `Output.notices`.)
+    /// A derived `Debug` does NOT satisfy dead-code analysis — the compiler explicitly
+    /// ignores derived impls for this lint — so this needs saying out loud rather than
+    /// being rediscovered as a warning.
+    #[allow(dead_code, reason = "the applied Kelvin reaches the outside via Notice::KelvinClamped")]
     tint: TintSpec,
     tint_target: Mat3,
     fade: Fade,
+    /// CORE-11/12/13. **THE** scheduler, and the single source of truth for day-vs-night.
+    schedule: Schedule,
     /// The generation the stale-callback guard compares against.
     ///
-    /// ⚠️ **Nothing writes this after construction in plan 01-03.** Plan 01-05 owns
-    /// the single write (`drain_schedule_notices`, which mirrors `Schedule`'s counter
-    /// in exactly one place). Writing it here, or at any individual recompute call
-    /// site, is how the two counters drift apart again.
+    /// ⚠️ **This is a MIRROR, never a second source of truth.** `Schedule::arm` owns the
+    /// counter and increments it; the ONLY write here is the single line inside
+    /// `drain_schedule_notices`, which every recompute path already calls. Re-assigning
+    /// it at an individual `recompute` / `advance` call site is precisely how the two
+    /// counters drift apart — and the drift is silent: the stale guard would compare a
+    /// live counter against a frozen one, so the first legitimate callback would read as
+    /// stale and **no transition would ever fire**.
     generation: TimerGeneration,
     /// The instant of the most recent observation. A sentinel until the first
     /// `handle`, so `snapshot()` before anything has happened honestly reports
     /// `progress_at(sentinel) == resting_t()`.
     last_utc: DateTime<Utc>,
-    /// The last observed offset. ⚠️ Deliberately **not** written in `handle`: 01-05's
-    /// `observe()` detects a change by COMPARING `self.offset` against the sample's,
-    /// so an assignment before that comparison makes `OffsetChanged` permanently
-    /// false and CORE-12(c) unreachable. Sentinel until the first `observe()`.
-    #[allow(dead_code, reason = "read by 01-05's observe() and reported in the Snapshot it appends")]
+    /// The last observed offset, written by `observe()` ONLY.
+    ///
+    /// ⚠️ **The single most fragile invariant in this file.** `observe()` detects a
+    /// change by COMPARING `self.offset` against the sample's, so an assignment made
+    /// anywhere BEFORE that comparison makes `self.offset != new_offset` permanently
+    /// false: `Observation::OffsetChanged` never fires, `Notice::OffsetChanged` never
+    /// fires, and CORE-12(c) becomes dead code that still compiles. `offset_changed_
+    /// rearm_without_changing_solar_instants` is the test that fails if anyone
+    /// re-introduces such an assignment.
     offset: FixedOffset,
+    /// The local calendar date at `last_utc`, written by `observe()` ONLY. `NaiveDate::MIN`
+    /// is a sentinel that no real observation can equal, so the first observation always
+    /// overwrites it.
+    local_date: NaiveDate,
+    /// The accepted location, mirrored from `Schedule` so `Snapshot` can report it
+    /// without reaching into the schedule's private field.
+    location: Option<Location>,
+    /// The previous `(utc_now, monotonic_elapsed)` pair — CORE-13's skew detector's
+    /// whole input.
+    ///
+    /// RESEARCH's skeleton called this `last_delta`; it is named for what it holds (a
+    /// PAIR), not for a pre-computed delta, because the wall side is a `DateTime` and
+    /// the monotonic side a `Duration` and only the pair makes the subtraction readable.
+    last_obs: Option<(DateTime<Utc>, Duration)>,
     /// Accumulated during `handle`, drained into each `Output` via `mem::take`.
     notices: Vec<Notice>,
 }
@@ -342,14 +424,35 @@ impl Engine {
         let mut fade = Fade::idle();
         fade.set_curve(clamped.fade.curve.into());
 
+        // `config.schedule` is the validated `[schedule]` section (01-01's
+        // `ScheduleConfig`, filled in by 01-06's `validate()`). Applying it here is what
+        // makes `ScheduleKind::Manual` reachable AT ALL — without these two lines, mode/
+        // on/off are parsed, validated, and then discarded, and the phase goal ("a
+        // validated `Config` plus a timestamp becomes a per-output `Mat3`") would have no
+        // config-to-schedule path whatsoever.
+        //
+        // ⚠️ Only `mode == Manual` acts. In `Auto` the wall-clock rules are ignored, which
+        // is why `ScheduleConfig`'s default `on`/`off` are documented as placeholders.
+        let mut schedule = Schedule::unresolved();
+        if clamped.schedule.mode == ScheduleMode::Manual {
+            schedule.set_manual(clamped.schedule.on, clamped.schedule.off);
+        }
+
         Self {
             config: clamped,
             tint,
             tint_target,
             fade,
+            schedule,
             generation: TimerGeneration(0),
             last_utc: DateTime::from_timestamp(0, 0).expect("epoch is representable"),
             offset: FixedOffset::east_opt(0).expect("UTC offset is representable"),
+            // `NaiveDate::MIN` rather than a plausible-looking sentinel like the epoch:
+            // it is outside the representable range of any real observation, so the first
+            // one ALWAYS overwrites it and a rollover can never be missed by accident.
+            local_date: NaiveDate::MIN,
+            location: None,
+            last_obs: None,
             notices,
         }
     }
@@ -359,100 +462,174 @@ impl Engine {
     /// Every arm must REACH the final `Output`. That is the whole reason the
     /// stale-generation arm below does not `return` early.
     pub fn handle(&mut self, input: Input) -> Output {
-        // Extract the observation first: a variant that forgets to carry one will not
-        // compile until it is handled here.
-        let observed = match &input {
-            Input::Startup(t)
-            | Input::FadeTick { observed: t }
-            | Input::Resumed { observed: t }
-            | Input::LocationAccepted { observed: t, .. }
-            | Input::OffsetChanged { observed: t } => *t,
-            Input::TransitionTimerFired { observed, .. } => *observed,
-        };
+        // ONE call, BEFORE the match. `observe()` is the only writer of `self.offset`,
+        // `self.local_date` and `self.last_obs` — and it must run before ANY arm reads
+        // them, or every arm would need its own call and could be forgotten. Every arm
+        // therefore observes the sample even though most ignore the returned
+        // `Observation`; that is the entire point of a single choke point.
+        let observed = sample_of(&input);
+        let what = self.observe(observed);
 
-        // Observation bookkeeping. `last_utc` is safe to assign here because 01-05's
-        // `observe()` reads `last_obs` (not `last_utc`) for skew detection.
-        // ⚠️ `self.offset` is NOT assigned here — see the field's doc comment.
-        // ⚠️ Plan 01-05 moves this line inside its own `observe()`; it is written out
-        // longhand so that plan can find and move it.
-        self.last_utc = observed.utc_now;
-
-        // ⚠️ DECLARED BEFORE THE MATCH, and NOT `mut` in this plan: with no schedule
-        // there is no deadline to publish, so every arm leaves the intent at `None`
-        // (= "cancel the adapter's slot"). Plan 01-05 makes it `mut` and assigns it
-        // per arm once `Schedule` owns the next transition.
-        let out_timer: Option<TransitionTimer> = None;
-
-        // Every arm assigns `out_frame`, so the match IS the value. This is not a
-        // stylistic preference: seeding a `let mut out_frame = None;` before the match
-        // is what makes `Input::Startup` overwrite it without reading it, which
-        // `unused_assignments` rejects under `-D warnings`.
-        let out_frame: Option<Frame> = match input {
+        // ⚠️ Both are declared `mut` and seeded `None`, and the match is now purely a
+        // sequence of assignments. `None` is the MEANINGFUL value "no transition timer" /
+        // "no compositor update" (= the adapter cancels its slot / sends nothing), so an
+        // arm that deliberately does nothing leaves the seed in place. Those seeds ARE
+        // read on exactly those paths, which is what keeps `unused_assignments` quiet
+        // under `-D warnings`.
+        let (mut out_timer, mut out_frame) = (None, None);
+        match input {
             Input::Startup(_) => {
-                // EXPLICIT identity apply. The daemon must ASSERT a known state at
-                // startup rather than assume one — "the compositor is neutral because
-                // nothing has set it yet" is not the same claim as "we set it neutral".
-                // Plan 01-05 replaces this body with `schedule.recompute` +
-                // `schedule.transition()`; the explicit identity frame stays.
-                Some(Frame {
+                // CORE-12's startup trigger: resolve the day's schedule and publish the
+                // first deadline. With no location there is nothing to arm and the intent
+                // stays `None` — see `location_accepted_recomputes_and_rearms`.
+                self.schedule
+                    .recompute(RecomputeReason::Startup, observed.utc_now, observed.offset);
+                self.drain_schedule_notices();
+                out_timer = self.schedule.transition();
+                // EXPLICIT identity apply, kept from 01-03. The daemon must ASSERT a
+                // known state at startup rather than assume one — "the compositor is
+                // neutral because nothing has set it yet" is not the same claim as "we
+                // set it neutral".
+                out_frame = Some(Frame {
                     matrix: Mat3::IDENTITY,
                     domain: ColorDomain::LinearLight,
                     progress: 0.0,
-                })
+                });
             }
-            Input::TransitionTimerFired { generation, observed } => {
-                if generation != self.generation {
-                    // Stale callback. Ignored — no error, no frame, no re-arm.
+            Input::TransitionTimerFired { generation, observed: _ } => {
+                // `observed: _` because the prologue already destructured the sample
+                // into `observed`; writing `observed` in the pattern would shadow it and
+                // be an unused-binding warning.
+                if generation == self.generation {
+                    // CORE-11: the schedule owns the phase, so `advance` flips it and
+                    // re-arms for the OTHER side. Calling only `fade.begin` would leave
+                    // `Schedule.next` at the deadline that has JUST FIRED — a timer
+                    // pointing into the past, which the adapter cannot honour. That is
+                    // the whole content of
+                    // `firing_the_transition_timer_arms_a_timer_for_the_next_transition`.
+                    //
+                    // CORE-11/one-timer: `observed.utc_now`, NOT the nominal deadline, is
+                    // authoritative, so late delivery degrades gracefully instead of
+                    // jumping.
+                    //
+                    // `what` is intentionally NOT consulted here: an offset change
+                    // observed on the same callback is already handled, because `advance`
+                    // re-resolves manual wall-clock rules itself against
+                    // `observed.offset`.
+                    self.schedule.advance(observed.utc_now, observed.offset);
+                    self.drain_schedule_notices();
+                    // `fade.begin` FOLLOWS `schedule.advance`, never the reverse:
+                    // `advance` may have changed which phase we are in, and the fade must
+                    // anchor at the instant that is actually current. Reversing them
+                    // anchors a fade at the pre-advance phase.
+                    self.fade
+                        .begin(self.tint_target, observed.utc_now, self.config.fade.duration());
+                    out_timer = self.schedule.transition();
+                    out_frame = Some(self.snap_frame(observed.utc_now));
+                } else {
+                    // Stale callback: ignored — no error, no frame, no re-arm.
+                    //
+                    // ⚠️ **NO EARLY RETURN.** `Output`'s notices come from
+                    // `mem::take(&mut self.notices)`, so an early return would build an
+                    // empty `Vec` and silently DISCARD the notice pushed here — and two
+                    // tests (this plan's `stale_generation_after_a_recompute_is_ignored`
+                    // and 01-03's `stale_generation_is_silently_ignored`) assert it is
+                    // observable. This `else` IS what the plan means by a "no-else
+                    // fall-through": `out_timer` and `out_frame` keep their `None` seeds.
                     self.notices.push(Notice::StaleTimerIgnored {
                         got: generation,
                         current: self.generation,
                     });
-                    // ⚠️ **NO EARLY RETURN HERE.** An early return would drop the
-                    // notice we just pushed: `Output::inert()` builds
-                    // `notices: Vec::new()`. Fall through to the final `Output` so
-                    // `StaleTimerIgnored` is actually observable — two tests
-                    // (this plan's `stale_generation_is_silently_ignored` and 01-05's
-                    // `stale_generation_after_a_recompute_is_ignored`) assert it is.
-                    // This arm's value is `None`: no frame, and no re-arm.
-                    None
-                } else {
-                    // `observed.utc_now`, NOT the nominal deadline, is authoritative:
-                    // a late callback degrades gracefully from where it actually
-                    // landed instead of jumping to where it was supposed to be.
-                    //
-                    // `Fade::begin` takes a `DateTime<Utc>`, so this passes
-                    // `observed.utc_now` and NOT the whole `TimeSample` (which is
-                    // E0308). Plan 01-05's matching call site has the same spelling
-                    // requirement.
-                    //
-                    // No phase is flipped here: `Schedule::advance` owns that, and this
-                    // plan has no phase field at all.
-                    self.fade.begin(self.tint_target, observed.utc_now, self.config.fade.duration());
-                    Some(self.snap_frame(observed.utc_now))
                 }
             }
-            Input::FadeTick { observed } => {
-                // A tick with no in-flight fade produces NO frame, and a tick that
-                // reproduces the last emitted matrix produces no frame either
-                // (CORE-7, re-expressed). See `src/core/fade.rs` for the honest
-                // account of what that dedup does and does not achieve.
-                self.fade.poll(observed.utc_now)
+            Input::FadeTick { observed: _ } => {
+                // `observe()` already ran in the prologue; `what` is its verdict.
+                match what {
+                    Observation::WakeSkew => {
+                        // A skew is a skew however it is noticed — identical CORE-13 path.
+                        let (t, frame) =
+                            self.snap_after_discontinuity(observed, RecomputeReason::WakeSkew);
+                        out_timer = t;
+                        out_frame = Some(frame);
+                    }
+                    Observation::LocalDayRollover => {
+                        if self
+                            .schedule
+                            .refresh_on_local_day_rollover(observed.utc_now, observed.offset)
+                        {
+                            self.drain_schedule_notices();
+                            out_timer = self.schedule.transition();
+                            out_frame = Some(self.snap_frame(observed.utc_now));
+                        } else if let Some(frame) = self.fade.poll(observed.utc_now) {
+                            // A rollover with nothing to recompute is still an
+                            // observation the fade must SEE, so the tick is polled either
+                            // way rather than swallowed.
+                            out_frame = Some(frame);
+                        }
+                    }
+                    Observation::OffsetChanged => {
+                        // CORE-12(c) on the DETECTED path — the `Input::OffsetChanged`
+                        // arm below is the ANNOUNCED one, and both reach the same
+                        // `recompute`.
+                        self.schedule.recompute(
+                            RecomputeReason::OffsetChanged,
+                            observed.utc_now,
+                            observed.offset,
+                        );
+                        self.drain_schedule_notices();
+                        out_timer = self.schedule.transition();
+                        out_frame = Some(self.snap_frame(observed.utc_now));
+                    }
+                    Observation::Unchanged => {
+                        // A tick with no in-flight fade produces NO frame, and a tick that
+                        // reproduces the last emitted matrix produces no frame either
+                        // (CORE-7, re-expressed). See `src/core/fade.rs` for the honest
+                        // account of what that dedup does and does not achieve.
+                        if let Some(frame) = self.fade.poll(observed.utc_now) {
+                            out_frame = Some(frame);
+                        }
+                    }
+                }
             }
-            Input::Resumed { .. }
-            | Input::LocationAccepted { .. }
-            | Input::OffsetChanged { .. } => {
-                // CORE-12/CORE-13 arm — implemented by plan 01-05 (Schedule). This plan
-                // ships CORE-6..CORE-9 only and does not claim schedule behaviour.
+            Input::Resumed { observed: _ } => {
+                // CORE-13, in CONTEXT's mandated order: recompute the schedule, then
+                // evaluate the intended phase at `utc_now`, then emit a SNAPPED frame,
+                // then replace the timer intent. Never finish a stale fade; never freeze
+                // mid-fade; never resume "the remaining duration".
                 //
-                // Not a `todo!()` and not a silent pass that reads like success: the
-                // arms exist so the six-variant `Input` enum from `01-CONTEXT.md` is
-                // whole, and the intent is explicitly "no timer, no frame" rather
-                // than a stale one. `out_timer` is already `None` (see above); the
-                // frame is cleared so a half-finished fade is never published by an
-                // arm that has no authority over it.
-                None
+                // (`observe()` already ran in the prologue — do not call it again.)
+                let (t, frame) =
+                    self.snap_after_discontinuity(observed, RecomputeReason::WakeSkew);
+                out_timer = t;
+                out_frame = Some(frame);
             }
-        };
+            Input::LocationAccepted { location, observed: _ } => {
+                // CORE-12(a).
+                self.location = Some(location);
+                self.schedule.set_location(location);
+                self.schedule.recompute(
+                    RecomputeReason::LocationAccepted,
+                    observed.utc_now,
+                    observed.offset,
+                );
+                self.drain_schedule_notices();
+                out_timer = self.schedule.transition();
+                out_frame = Some(self.snap_frame(observed.utc_now));
+            }
+            Input::OffsetChanged { observed: _ } => {
+                // CORE-12(c), the ANNOUNCED path. Manual `NaiveTime` rules are
+                // RE-RESOLVED by this recompute; solar `DateTime<Utc>` instants are not
+                // re-shifted by it.
+                self.schedule.recompute(
+                    RecomputeReason::OffsetChanged,
+                    observed.utc_now,
+                    observed.offset,
+                );
+                self.drain_schedule_notices();
+                out_timer = self.schedule.transition();
+                out_frame = Some(self.snap_frame(observed.utc_now));
+            }
+        }
 
         Output {
             transition_timer: out_timer,
@@ -475,6 +652,14 @@ impl Engine {
             target: self.tint_target,
             current: self.fade.matrix_at(self.last_utc),
             generation: self.generation,
+            // Provenance documented on `Snapshot`: the schedule is the ONLY source of
+            // truth for day-vs-night, and this is a COMPUTED read of it.
+            phase: self.schedule.phase_at(self.last_utc),
+            local_date: self.local_date,
+            offset: self.offset,
+            location: self.location,
+            schedule: self.schedule.snapshot(),
+            last_obs: self.last_obs,
         }
     }
 
@@ -485,6 +670,133 @@ impl Engine {
             domain: ColorDomain::LinearLight,
             progress: self.fade.progress(now).clamp(0.0, 1.0),
         }
+    }
+
+    /// CORE-13's four steps, in CONTEXT's order, defined in **ONE** place.
+    ///
+    /// CONTEXT: "recompute the schedule if local date or offset changed → evaluate the
+    /// intended phase at `utc_now` → emit a SNAPPED frame → replace the timer intent with
+    /// the next transition."
+    ///
+    /// Returns `(Option<TransitionTimer>, Frame)`.
+    ///
+    /// **Why step 3 makes the headline assertion provable rather than hoped for.**
+    /// `Fade::snap_to` CLEARS `anchor`, and `Fade::progress_at` returns `resting_t()`
+    /// when `anchor` is `None` — and `resting_t()` is `0.0` or `1.0` and nothing else. So
+    /// `snapshot().progress` after a snap is *structurally* in `{0.0, 1.0}`; that is what
+    /// makes `wake_from_suspend_snaps_to_the_phase_the_schedule_says`'s assertion
+    /// "progress is 0.0 or 1.0, not ≈ 0.4" a consequence of the mechanism rather than a
+    /// lucky value.
+    ///
+    /// **Why step 2 must read the phase at `utc_now`.** It feeds `night` from
+    /// `schedule.phase_at(t.utc_now)` — the phase true at the observed instant, never the
+    /// phase a stale deadline would have implied. That is what makes the snap land on the
+    /// side the schedule actually believes, and therefore what makes "current == target
+    /// iff the schedule says Night" follow.
+    fn snap_after_discontinuity(
+        &mut self,
+        t: TimeSample,
+        reason: RecomputeReason,
+    ) -> (Option<TransitionTimer>, Frame) {
+        // 1. recompute the schedule (observe() already detected whether it changed)
+        self.schedule.recompute(reason, t.utc_now, t.offset);
+        self.drain_schedule_notices();
+        // 2. evaluate the intended phase at `utc_now` — never at a stale deadline
+        let night = self.schedule.phase_at(t.utc_now) == Phase::Night;
+        // 3. emit a SNAPPED frame: abandon the in-flight fade, no residual progress
+        self.fade.snap_to(night, self.tint_target);
+        // 4. replace the timer intent with the next transition
+        (self.schedule.transition(), self.snap_frame(t.utc_now))
+    }
+
+    /// The ONLY place `Engine.generation` is written, and the ONLY path by which the
+    /// schedule's notices reach `Output`.
+    ///
+    /// `Schedule::arm` owns the counter; this MIRRORS it. Every recompute path in
+    /// `handle` — `Startup`, `TransitionTimerFired`, `LocationAccepted`, `OffsetChanged`,
+    /// the `FadeTick` rollover / offset branches, and `snap_after_discontinuity` — calls
+    /// this, so there is no path that can arm a deadline without the generation being
+    /// brought along with it.
+    ///
+    /// ⚠️ Do NOT move the first line into an individual call site. That is precisely how
+    /// the two counters drift apart again, and the failure is SILENT: the guard would
+    /// compare a live counter against a frozen one, so the first legitimate callback
+    /// would read as stale and **no transition would ever fire**.
+    fn drain_schedule_notices(&mut self) {
+        // ONE counter, read by BOTH the stale-callback guard and `Snapshot.generation`.
+        self.generation = self.schedule.generation();
+        self.notices.extend(self.schedule.take_notices());
+    }
+
+    /// Pure observation bookkeeping. Always run, before dispatch, by `handle`'s prologue.
+    ///
+    /// This is the SOLE writer of `self.offset`, `self.local_date` and `self.last_obs`,
+    /// and the sole detector of all three `Observation` conditions. Nothing else in the
+    /// file compares or assigns them.
+    ///
+    /// ⚠️ `monotonic_elapsed: None` (the very first sample, or an outer layer with no
+    /// monotonic source at all) simply DISABLES skew detection for that observation. It
+    /// is not a report of a discontinuity, and reporting one would fire CORE-13's snap on
+    /// a machine that has no way to know whether time moved.
+    fn observe(&mut self, t: TimeSample) -> Observation {
+        let mut what = Observation::Unchanged;
+
+        // ---- CORE-13: wall-clock vs monotonic discontinuity ----
+        if let Some(mono) = t.monotonic_elapsed {
+            if let Some((prev_utc, prev_mono)) = self.last_obs {
+                let skew_ms = ((t.utc_now - prev_utc) - (mono - prev_mono)).num_milliseconds();
+                if skew_ms.abs() > TOLERATED_SKEW.num_milliseconds() {
+                    what = Observation::WakeSkew;
+                    self.notices.push(Notice::WakeSkewDetected {
+                        wall_minus_mono: Duration::milliseconds(skew_ms),
+                    });
+                }
+            }
+            self.last_obs = Some((t.utc_now, mono));
+        }
+
+        self.last_utc = t.utc_now;
+
+        // ---- CORE-12(c): civil offset change ----
+        // `TimeSample::offset` is ALREADY a `FixedOffset`, so this is a MOVE, not a
+        // conversion: there is nothing to `.into()`. A `UtcOffset` alias does not exist
+        // in chrono 0.4.45.
+        let new_offset: FixedOffset = t.offset;
+        if self.offset != new_offset {
+            if what == Observation::Unchanged {
+                what = Observation::OffsetChanged;
+            }
+            self.notices.push(Notice::OffsetChanged { from: self.offset, to: new_offset });
+            self.offset = new_offset;
+        }
+
+        // ---- CORE-12(b): local calendar day rollover ----
+        let local = t.utc_now.with_timezone(&t.offset).date_naive();
+        if self.local_date != local {
+            if what == Observation::Unchanged {
+                what = Observation::LocalDayRollover;
+            }
+            self.local_date = local;
+        }
+
+        what
+    }
+}
+
+/// Extract the `TimeSample` an `Input` carries.
+///
+/// A **free function** taking `&Input`, matching by REFERENCE: matching `input` by value
+/// here and then `match input` again in `handle` would move it, and the second `match`
+/// would not compile. Extracting it BEFORE the match that consumes `input` is what lets
+/// the prologue observe the sample while the arms still destructure `input`.
+fn sample_of(input: &Input) -> TimeSample {
+    match input {
+        Input::Startup(t)
+        | Input::FadeTick { observed: t }
+        | Input::Resumed { observed: t }
+        | Input::LocationAccepted { observed: t, .. }
+        | Input::OffsetChanged { observed: t } => *t,
+        Input::TransitionTimerFired { observed, .. } => *observed,
     }
 }
 // ---------------------------------------------------------------------------
@@ -913,26 +1225,6 @@ mod integration_tests {
 
     // -------------------------------------------------------------- the seam --
 
-    /// ⚠️ **This is the test plan 01-05 deliberately DELETES**, by name. 01-05's
-    /// `Startup` arms a real timer (CORE-11's "exactly one timer for the next
-    /// transition"), which supersedes "the intent is empty" with a strictly stronger
-    /// claim. It is kept here, and named in a comment, so 01-05 knows exactly which
-    /// file and which test to remove. It must NOT be "fixed" to `is_some()` — a test
-    /// that duplicates a later plan's test under an older name is how two claims drift
-    /// apart.
-    #[test]
-    fn startup_leaves_the_timer_intent_empty() {
-        let base = testkit::base();
-        let mut engine = Engine::new(test_config());
-        let out = startup(&mut engine, base);
-
-        assert!(out.transition_timer.is_none(), "no schedule in Phase 1 -> no deadline to publish");
-        let frame = out.frame.expect("startup asserts a known state");
-        assert_eq!(frame.matrix, Mat3::IDENTITY, "the daemon ASSERTS neutral, it does not assume it");
-        assert_eq!(frame.progress, 0.0);
-        assert_eq!(frame.domain, ColorDomain::LinearLight);
-    }
-
     /// CORE-8 must be LIVE, not merely selectable.
     ///
     /// ⚠️ **Added beyond the plan's test list, and it is not optional.** `Fade` carries
@@ -997,5 +1289,627 @@ mod integration_tests {
             "the ramp follows utc_now; monotonic_elapsed is carried, not substituted"
         );
         assert!(out.frame.is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The schedule <-> engine SEAM — tested where the two meet
+// ---------------------------------------------------------------------------
+//
+// Plan 01-03's `integration_tests` above pin the FADE behaviour of this boundary. These
+// tests pin the SCHEDULE behaviour of the same boundary: that `observe()` really runs
+// before the dispatch, that CORE-12's three triggers are reachable rather than dead, that
+// a fired timer is replaced by one for the NEXT transition, and that a suspend/resume
+// lands on a snapped frame rather than a stale or frozen fade.
+//
+// ⚠️ `startup_leaves_the_timer_intent_empty` (01-03) was DELETED by this plan. Its claim
+// — "`transition_timer.is_none()` after `Startup`, so exactly one timer is vacuously
+// satisfied with zero timers" — is superseded by `startup_arms_exactly_one_timer` below,
+// which asserts the strictly STRONGER thing: exactly one timer, armed for the NEXT
+// transition, with a generation matching `snapshot().generation`, a deadline strictly in
+// the future, and the startup frame pinned. That is a net GAIN in coverage, not a loss.
+// It was deliberately not "fixed" to `is_some()`: a test that duplicates a later plan's
+// test under an older name is how two claims drift apart.
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    use chrono::{TimeZone, Timelike};
+
+    use crate::core::localtime::DstResolutionPolicy;
+    use crate::core::schedule::ScheduleKind;
+    use crate::core::testkit;
+    use crate::core::{CurveKind, FadeConfig, ScheduleConfig, TintConfig};
+
+    /// 4500 K (see `integration_tests` for why 4500 and not 6600) and the 10 s
+    /// CORE-7 floor, with the DEFAULT `ScheduleConfig` — i.e. `Auto`, no location. Every
+    /// test here supplies its own location, because with none there is nothing to arm.
+    fn cfg() -> CoreConfig {
+        CoreConfig {
+            tint: TintConfig {
+                kelvin: 4500.0,
+                intensity: 1.0,
+                multipliers: None,
+                preserve_luminance: false,
+            },
+            fade: FadeConfig { duration_secs: 10, curve: CurveKind::Smoothstep },
+            schedule: ScheduleConfig::default(),
+        }
+    }
+
+    fn london() -> Location {
+        Location { lat: 51.5074, lon: -0.1278 }
+    }
+    fn sydney() -> Location {
+        Location { lat: -33.8688, lon: 151.2093 }
+    }
+
+    fn base() -> DateTime<Utc> {
+        testkit::base()
+    }
+    fn utc_off() -> FixedOffset {
+        FixedOffset::east_opt(0).expect("UTC offset is representable")
+    }
+    fn plus_one_hour() -> FixedOffset {
+        FixedOffset::east_opt(3600).expect("+01:00 is representable")
+    }
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+    }
+    fn utc(y: i32, m: u32, day: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, day, h, mi, 0).single().expect("a unique UTC instant")
+    }
+
+    /// A sample at `base + elapsed` with an EXPLICIT offset.
+    ///
+    /// `monotonic_elapsed` tracks the same synthetic clock as `utc_now`, so skew
+    /// detection sees zero skew unless a test injects some — which is exactly what
+    /// `wake_from_suspend_snaps_to_the_phase_the_schedule_says` does.
+    fn at(base: DateTime<Utc>, elapsed: Duration, offset: FixedOffset) -> TimeSample {
+        TimeSample { utc_now: base + elapsed, offset, monotonic_elapsed: Some(elapsed) }
+    }
+
+    /// Feed a location and return the deadline it armed.
+    fn seed(e: &mut Engine, base: DateTime<Utc>, loc: Location) -> TransitionTimer {
+        let out = e.handle(Input::LocationAccepted {
+            location: loc,
+            observed: at(base, Duration::zero(), utc_off()),
+        });
+        out.transition_timer.expect("a location with a live schedule must arm a deadline")
+    }
+
+    /// 120 s: USNO publishes minute resolution, so each golden time denotes a 60 s
+    /// window and this is the honest comparison tolerance (see `src/core/solar.rs`).
+    fn near(actual: DateTime<Utc>, golden: DateTime<Utc>) -> bool {
+        (actual - golden).num_seconds().abs() <= 120
+    }
+
+    /// Whether an `Output` announced a recompute for `reason`.
+    fn recomputed_for(out: &Output, reason: RecomputeReason) -> bool {
+        out.notices
+            .iter()
+            .any(|n| matches!(n, Notice::ScheduleRecomputed { reason: r } if *r == reason))
+    }
+
+    // -------------------------------------------------------------- CORE-11 ----
+
+    /// **Supersedes** 01-03's deleted `startup_leaves_the_timer_intent_empty`, and
+    /// asserts a strictly stronger thing.
+    ///
+    /// The location is seeded FIRST: with no location `Schedule::resolve_next` returns at
+    /// its very first line, so a bare `Startup` can only ever produce `None`. That case
+    /// belongs to `location_accepted_recomputes_and_rearms` below, and the two tests must
+    /// not both be written about it.
+    #[test]
+    fn startup_arms_exactly_one_timer() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        seed(&mut e, t0, london());
+
+        let later = t0 + Duration::hours(1);
+        let out = e.handle(Input::Startup(at(t0, Duration::hours(1), utc_off())));
+        let t = out.transition_timer.expect("Startup arms the day's deadline");
+
+        assert_eq!(
+            t.generation,
+            e.snapshot().generation,
+            "the published timer and the snapshot's generation are the SAME counter"
+        );
+        assert!(t.at_utc > later, "and the deadline is strictly in the future");
+        assert!(
+            near(t.at_utc, utc(2025, 1, 1, 8, 6)),
+            "the first deadline of the Night half is today's sunrise, which USNO gives as \
+             08:06 UTC for this site/date; got {}",
+            t.at_utc
+        );
+
+        // The Startup frame is still the seam's deliberate explicit identity apply.
+        let f = out.frame.expect("startup asserts a known state");
+        assert_eq!(f.matrix, Mat3::IDENTITY, "the daemon ASSERTS neutral, it does not assume it");
+        assert_eq!(f.progress, 0.0);
+        assert_eq!(f.domain, ColorDomain::LinearLight);
+
+        // "Exactly one" needs no assertion beyond the TYPE: `transition_timer` is an
+        // `Option<TransitionTimer>`, so there is no list here to hold two.
+        assert!(recomputed_for(&out, RecomputeReason::Startup), "Startup names its own trigger");
+    }
+
+    /// CORE-12(a): a location arriving is a recompute, and it is the FIRST thing that can
+    /// arm anything.
+    #[test]
+    fn location_accepted_recomputes_and_rearms() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+
+        let out = e.handle(Input::Startup(at(t0, Duration::zero(), utc_off())));
+        assert!(
+            out.transition_timer.is_none(),
+            "with no location there is nothing to arm - `resolve_next` returns at its first line"
+        );
+
+        let out = e.handle(Input::LocationAccepted {
+            location: sydney(),
+            observed: at(t0, Duration::seconds(1), utc_off()),
+        });
+        assert!(out.transition_timer.is_some(), "and then there is");
+        assert_eq!(e.snapshot().location, Some(sydney()), "the accepted location is reported");
+        assert!(recomputed_for(&out, RecomputeReason::LocationAccepted));
+    }
+
+    /// CORE-12(c) — and this is the test that makes the offset trigger **non-dead code**.
+    ///
+    /// It can only pass if `observe()` saw the offset change, and `observe()` can only see
+    /// it if `handle`'s prologue calls it BEFORE the match. If anyone re-adds
+    /// `self.offset = observed.offset` above `observe()`, the comparison in `observe`
+    /// becomes permanently false, `Observation::OffsetChanged` never fires,
+    /// `Notice::OffsetChanged` never fires, and this test fails.
+    ///
+    /// Both CORE-12(c) paths are covered: the ANNOUNCED one (`Input::OffsetChanged`) and
+    /// the DETECTED one (a `FadeTick` that happens to straddle the change).
+    ///
+    /// ⚠️ **DEVIATION from the plan's wording**, which says "while the generation is
+    /// bumped". That clause contradicts judgement call 5 (a recompute that does not move
+    /// the deadline must not bump the generation, so an in-flight callback stays valid)
+    /// AND contradicts this plan's own `auto_holds_solar_times_as_utc_and_never_re_shifts_
+    /// them`. The generation is therefore asserted to be **unchanged**, with the reason.
+    #[test]
+    fn offset_changed_rearms_without_changing_solar_instants() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        seed(&mut e, t0, london());
+
+        let solar_before = e.snapshot().schedule.solar_today;
+        let gen_before = e.snapshot().generation;
+        assert!(solar_before.is_some(), "sanity: a location means a solar window");
+
+        // ---- (a) the ANNOUNCED path ----
+        let out = e.handle(Input::OffsetChanged {
+            observed: at(t0, Duration::minutes(1), plus_one_hour()),
+        });
+        assert!(
+            out.notices.contains(&Notice::OffsetChanged { from: utc_off(), to: plus_one_hour() }),
+            "the offset change is observable as a STRUCTURED notice, not a log line; got {:?}",
+            out.notices
+        );
+        assert!(
+            recomputed_for(&out, RecomputeReason::OffsetChanged),
+            "and CORE-12(c) re-resolves on it"
+        );
+        assert!(
+            e.snapshot().schedule.solar_today == solar_before,
+            "CORE-11: a solar DateTime<Utc> is ABSOLUTE, so an offset change cannot move it"
+        );
+        assert!(
+            out.transition_timer.is_some(),
+            "a re-resolve still leaves a deadline armed"
+        );
+        assert_eq!(
+            e.snapshot().generation,
+            gen_before,
+            "and because the deadline did not move, the generation is KEPT - bumping it here \
+             would invalidate an in-flight callback for no reason (judgement call 5)"
+        );
+
+        // ---- (b) the DETECTED path: a tick that straddles the change ----
+        // Back to +00:00, which does not cross local midnight, so the solar window being
+        // compared is still today's.
+        let out = e.handle(Input::FadeTick {
+            observed: at(t0, Duration::minutes(2), utc_off()),
+        });
+        assert!(
+            out.notices.contains(&Notice::OffsetChanged { from: plus_one_hour(), to: utc_off() }),
+            "a DETECTED offset change on the tick path is observable too; got {:?}",
+            out.notices
+        );
+        assert!(
+            recomputed_for(&out, RecomputeReason::OffsetChanged),
+            "and re-resolves through the same path"
+        );
+        assert_eq!(e.snapshot().offset, utc_off(), "`observe()` stored the new offset");
+        assert_eq!(
+            e.snapshot().schedule.solar_today,
+            solar_before,
+            "still absolute across a second, opposite offset change"
+        );
+    }
+
+    /// CORE-12's "a timer armed across a spring-forward boundary still fires".
+    ///
+    /// 2025-03-30 is the day London's clock jumps 01:00Z → 02:00 BST, so the offset here
+    /// is not synthetic: it is the real discontinuity.
+    ///
+    /// The deadline is a `DateTime<Utc>`, so the civil-clock jump cannot invalidate it —
+    /// that is the whole of "recomputed, never trusted".
+    #[test]
+    fn a_timer_armed_across_a_spring_forward_boundary_still_fires() {
+        let t0 = utc(2025, 3, 30, 0, 30);
+        let mut e = Engine::new(cfg());
+        let armed = seed(&mut e, t0, london());
+        let gen_at_arm = e.snapshot().generation;
+        assert_eq!(e.snapshot().phase, Phase::Night, "00:30 local is before sunrise");
+
+        // The clock jumps an hour.
+        let out = e.handle(Input::OffsetChanged {
+            observed: at(t0, Duration::minutes(1), plus_one_hour()),
+        });
+        let t = out.transition_timer.expect("still armed");
+        assert_eq!(
+            t.at_utc, armed.at_utc,
+            "an absolute instant cannot be moved by the civil clock jumping"
+        );
+        assert_eq!(
+            t.generation, gen_at_arm,
+            "so the in-flight callback is still honoured rather than misread as stale"
+        );
+        assert_eq!(e.snapshot().offset, plus_one_hour(), "and the new offset is in force");
+
+        // Fire it, one minute past the deadline.
+        let past = armed.at_utc + Duration::minutes(1);
+        let out = e.handle(Input::TransitionTimerFired {
+            generation: e.snapshot().generation,
+            observed: at(t0, past - t0, plus_one_hour()),
+        });
+        assert!(out.frame.is_some(), "a frame was emitted");
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Day,
+            "and the phase flipped at the transition - which is what `Snapshot.phase`'s \
+             provenance (the schedule is the sole source of truth) makes meaningful"
+        );
+        assert!(
+            out.transition_timer.is_some_and(|n| n.at_utc > past),
+            "and the next transition was armed, strictly in the future"
+        );
+    }
+
+    /// Late delivery must DEGRADE GRACEFULLY, not jump.
+    ///
+    /// The deadline is 08:06 UTC; the callback is delivered at 20:00, twelve hours late. If
+    /// the nominal deadline were authoritative the schedule would flip to Day and arm
+    /// tonight's 16:02 sunset. Evaluating at `observed` instead finds 20:00 is already past
+    /// that sunset and arms TOMORROW's sunrise — and correctly reports Night.
+    #[test]
+    fn late_callback_uses_observed_utc_now_not_the_nominal_deadline() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        let armed = seed(&mut e, t0, london());
+        assert!(near(armed.at_utc, utc(2025, 1, 1, 8, 6)));
+
+        let out = e.handle(Input::TransitionTimerFired {
+            generation: e.snapshot().generation,
+            observed: at(t0, Duration::hours(20), utc_off()),
+        });
+        assert!(out.frame.is_some(), "a late callback still produces a frame");
+
+        let next = out.transition_timer.expect("a deadline is armed");
+        assert!(
+            near(next.at_utc, utc(2025, 1, 2, 8, 6)),
+            "evaluated at `observed`, the next deadline is TOMORROW's sunrise (USNO 08:06 \
+             UTC); got {}",
+            next.at_utc
+        );
+        assert!(
+            !near(next.at_utc, utc(2025, 1, 1, 16, 2)),
+            "and emphatically NOT tonight's sunset, which is what the nominal deadline would \
+             have produced"
+        );
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Night,
+            "and the phase is the one true at `observed`: 20:00 is well after a 16:01 sunset"
+        );
+        assert_eq!(e.snapshot().schedule.phase, Phase::Night, "the stored phase agrees here");
+    }
+
+    /// CORE-11: "a fired transition timer arms a timer for the **next** transition".
+    ///
+    /// ⚠️ **This is the only test that can catch it.** Without `schedule.advance` in the
+    /// `TransitionTimerFired` arm, `Schedule.next` would still hold the instant that just
+    /// fired, so `t2 == t1` — a deadline in the PAST — and 01-03 could not have written
+    /// this test at all because 01-03 had no schedule.
+    #[test]
+    fn firing_the_transition_timer_arms_a_timer_for_the_next_transition() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        let t1 = seed(&mut e, t0, london()).at_utc;
+        assert_eq!(e.snapshot().phase, Phase::Night, "sanity: before sunrise we are Night");
+
+        // Fire exactly on time.
+        let out = e.handle(Input::TransitionTimerFired {
+            generation: e.snapshot().generation,
+            observed: at(t0, t1 - t0, utc_off()),
+        });
+        let t2 = out.transition_timer.expect("a timer for the NEXT transition");
+
+        assert!(t2.at_utc > t1, "the next deadline is strictly LATER than the one that fired");
+        assert!(
+            near(t2.at_utc, utc(2025, 1, 1, 16, 2)),
+            "and it is tonight's SUNSET - the other side - which USNO gives as 16:02 UTC; \
+             got {}",
+            t2.at_utc
+        );
+        assert_eq!(e.snapshot().phase, Phase::Day, "so the phase flipped to Day");
+        assert_ne!(
+            t2.generation,
+            TimerGeneration(0).next(),
+            "and the deadline moved, so the generation was bumped"
+        );
+    }
+
+    /// CORE-13's headline: a suspend/resume lands on a SNAPPED frame.
+    ///
+    /// The scenario is exactly the one CONTEXT forbids getting wrong: the machine is
+    /// mid-fade at `t ≈ 0.4`, monotonic time advanced by 1 s while the wall clock advanced
+    /// by 6 h. Finishing the stale fade, freezing mid-fade, and "resuming the remaining
+    /// duration" all produce a progress value in (0, 1); only the snap produces exactly
+    /// `0.0` or `1.0`.
+    #[test]
+    fn wake_from_suspend_snaps_to_the_phase_the_schedule_says() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        seed(&mut e, t0, london());
+
+        // Fire at `t0` — before the sunrise deadline — purely to START a fade. The
+        // schedule re-derives the phase from today's window and correctly leaves it Night,
+        // because the sun has not risen at 00:00; what we want here is the fade.
+        e.handle(Input::TransitionTimerFired {
+            generation: e.snapshot().generation,
+            observed: at(t0, Duration::zero(), utc_off()),
+        });
+
+        // Drive the fade to t = 0.4.
+        e.handle(Input::FadeTick { observed: at(t0, Duration::seconds(4), utc_off()) });
+        let mid = e.snapshot();
+        assert!(
+            (mid.progress - 0.4).abs() < 1e-12,
+            "sanity: the machine really is mid-fade; got {}",
+            mid.progress
+        );
+        assert!(mid.current != mid.target, "sanity: and really is between the two endpoints");
+
+        // Suspend: monotonic +1 s, wall clock +6 h. Built explicitly rather than through
+        // `at`, because `at` derives `utc_now` FROM the elapsed monotonic value — which is
+        // exactly the agreement this test must break.
+        let resume = t0 + Duration::hours(6);
+        let mut resumed = at(t0, Duration::seconds(5), utc_off());
+        resumed.utc_now = resume;
+        let out = e.handle(Input::Resumed { observed: resumed });
+
+        // (a) a frame was emitted
+        assert!(out.frame.is_some(), "a resume must paint something");
+
+        let snap = e.snapshot();
+        // (b) the progress SNAPPED: structurally 0.0 or 1.0, never ≈ 0.4
+        assert!(
+            snap.progress == 0.0 || snap.progress == 1.0,
+            "a snap clears the fade anchor, so progress is structurally 0.0 or 1.0; got {}",
+            snap.progress
+        );
+        assert!(
+            (snap.progress - 0.4).abs() > 1e-9,
+            "and in particular it is NOT the 0.4 the fade had reached"
+        );
+
+        // (c) the CURRENT == target iff the schedule says Night.
+        assert_eq!(snap.phase, Phase::Night, "06:00 at London in January is Night");
+        assert_eq!(
+            snap.current, snap.target,
+            "so the tint is fully ON, which is what Night means"
+        );
+
+        // (d) the discontinuity is reported, and so is the recompute it caused.
+        // prev observation was (t0 + 4 s, 4 s); this one is (t0 + 6 h, 5 s).
+        // Δwall = 6 h − 4 s, Δmono = 1 s, so the skew is 6 h − 5 s.
+        assert!(
+            out.notices.contains(&Notice::WakeSkewDetected {
+                wall_minus_mono: Duration::seconds(21_595),
+            }),
+            "the skew itself is observable; got {:?}",
+            out.notices
+        );
+        assert!(
+            recomputed_for(&out, RecomputeReason::WakeSkew),
+            "and so is the recompute it forced"
+        );
+
+        // ...and the timer intent was replaced with the next transition, never left stale.
+        let t = out.transition_timer.expect("a resumed machine still has a next transition");
+        assert!(t.at_utc > resume, "and it is in the future");
+        assert_eq!(t.generation, e.snapshot().generation, "and its generation is current");
+    }
+
+    /// The single timer is still a single timer after a resume: no duplication, no
+    /// accumulation, no generation churn from a redundant second resume.
+    #[test]
+    fn resume_does_not_duplicate_the_one_timer() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        seed(&mut e, t0, london());
+
+        // Two resumes, both BEFORE the sunrise deadline, so both resolve the same instant.
+        let first = e
+            .handle(Input::Resumed { observed: at(t0, Duration::hours(1), utc_off()) })
+            .transition_timer
+            .expect("armed");
+        let second = e
+            .handle(Input::Resumed { observed: at(t0, Duration::hours(2), utc_off()) })
+            .transition_timer
+            .expect("armed");
+
+        assert_eq!(
+            second, first,
+            "resuming twice yields the SAME single deadline: an Option cannot hold two, and \
+             nothing about the resume moved it"
+        );
+        assert_eq!(
+            second.generation,
+            e.snapshot().generation,
+            "and its generation is the current one, so a callback would be honoured"
+        );
+        assert!(second.at_utc > t0 + Duration::hours(2), "and it is in the future");
+    }
+
+    /// CORE-12(b) on the tick path: crossing local midnight announces its own trigger and
+    /// re-arms.
+    #[test]
+    fn local_day_rollover_on_a_tick_recomputes() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        seed(&mut e, t0, london());
+
+        let midnight = t0 + Duration::days(1) + Duration::minutes(1);
+        let out = e.handle(Input::FadeTick { observed: at(t0, midnight - t0, utc_off()) });
+
+        assert_eq!(e.snapshot().local_date, d(2025, 1, 2), "the local day really did change");
+        assert!(
+            recomputed_for(&out, RecomputeReason::LocalDayRollover),
+            "and the rollover names itself; got {:?}",
+            out.notices
+        );
+        let t = out.transition_timer.expect("a timer is armed");
+        assert!(t.at_utc > midnight, "and it is in the future, never the one that just passed");
+        assert_eq!(
+            e.snapshot().schedule.armed_from_local_date,
+            Some(d(2025, 1, 2)),
+            "and it belongs to the NEW day"
+        );
+        assert_eq!(t.generation, e.snapshot().generation, "and its generation is current");
+    }
+
+    /// A recompute that MOVES the deadline invalidates the previous timer, and a callback
+    /// carrying the old generation is ignored — with its notice surviving into `Output`.
+    ///
+    /// The deadline is moved by changing the location to the other hemisphere, whose sun
+    /// times are hours apart.
+    #[test]
+    fn stale_generation_after_a_recompute_is_ignored() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        e.handle(Input::Startup(at(t0, Duration::zero(), utc_off())));
+        seed(&mut e, t0, london());
+        let stale_generation = e.snapshot().generation;
+
+        e.handle(Input::LocationAccepted {
+            location: sydney(),
+            observed: at(t0, Duration::seconds(2), utc_off()),
+        });
+        let current = e.snapshot().generation;
+        assert_ne!(
+            current, stale_generation,
+            "sanity: a location change MOVES the deadline, so the generation must be bumped"
+        );
+        let stored_phase_before = e.snapshot().schedule.phase;
+
+        // Fire with the SUPERSEDED generation. The instant is deliberately only a second
+        // later, so the phase comparison below is like-for-like.
+        //
+        // ⚠️ **Why the two phase claims here are worded the way they are.**
+        // `Snapshot.phase` is COMPUTED (`schedule.phase_at(last_utc)`), so it legitimately
+        // changes as civil time advances no matter what any arm does — asserting it
+        // unchanged across a long time jump would be asserting that time had stopped. The
+        // STORED phase (`Snapshot.schedule.phase`) is the one only `advance` and `recompute`
+        // write, so that is what "no phase flip" can honestly mean.
+        let out = e.handle(Input::TransitionTimerFired {
+            generation: stale_generation,
+            observed: at(t0, Duration::seconds(3), utc_off()),
+        });
+
+        assert!(
+            out.notices.contains(&Notice::StaleTimerIgnored { got: stale_generation, current }),
+            "the notice SURVIVES into Output.notices - an early return here would discard it; \
+             got {:?}",
+            out.notices
+        );
+        assert!(out.frame.is_none(), "a stale callback must not draw");
+        assert!(out.transition_timer.is_none(), "and must not re-arm");
+        assert_eq!(
+            e.snapshot().schedule.phase,
+            stored_phase_before,
+            "and the STORED phase is untouched - only `advance` writes it, and `advance` ran \
+             nowhere near here"
+        );
+        assert_eq!(
+            e.snapshot().generation,
+            current,
+            "and the generation the guard compares against is still the live one"
+        );
+    }
+
+    /// Plan 01-05 step 2b: `Engine::new` reads `config.schedule`.
+    ///
+    /// Without it, `[schedule] mode/on/off` is parsed by `src/config.rs`, validated, and
+    /// then DISCARDED — `ScheduleKind::Manual` would have no caller in Phase 1 and the
+    /// phase goal ("a validated Config plus a timestamp becomes a per-output Mat3") would
+    /// have no config-to-schedule path at all.
+    #[test]
+    fn manual_schedule_is_reachable_from_configuration() {
+        let mut c = cfg();
+        c.schedule = ScheduleConfig {
+            mode: ScheduleMode::Manual,
+            on: NaiveTime::from_hms_opt(20, 0, 0).expect("valid"),
+            off: NaiveTime::from_hms_opt(7, 0, 0).expect("valid"),
+        };
+        let t0 = base();
+        let mut e = Engine::new(c);
+        let out = e.handle(Input::Startup(at(t0, Duration::zero(), utc_off())));
+
+        assert_eq!(
+            e.snapshot().schedule.kind,
+            ScheduleKind::Manual {
+                on: NaiveTime::from_hms_opt(20, 0, 0).expect("valid"),
+                off: NaiveTime::from_hms_opt(7, 0, 0).expect("valid"),
+            },
+            "the mode, on and off from config reached the schedule"
+        );
+        // Manual mode needs NO location: the wall-clock rules are the schedule.
+        assert_eq!(
+            out.transition_timer.map(|t| t.at_utc),
+            Some(t0 + Duration::hours(20)),
+            "and it armed tonight's `on` — 20:00 local — with no solar input at all"
+        );
+
+        // The DEFAULT config must NOT be manual, or this test proves nothing.
+        let plain = Engine::new(cfg());
+        assert_eq!(
+            plain.snapshot().schedule.kind,
+            ScheduleKind::Auto,
+            "the default is Auto; the DST policy stays a Schedule default because there is \
+             no [schedule].policy key in the Phase 1 schema (asserted separately below)"
+        );
+        assert_eq!(
+            DstResolutionPolicy::default(),
+            DstResolutionPolicy::FirstValidAfterGap,
+            "and the DST default is the one CONTEXT names"
+        );
+    }
+
+    /// `Timelike` is used by the golden-time helpers above; this pins that they really do
+    /// read hour/minute rather than something else, so a typo in a golden cannot silently
+    /// compare the wrong pair.
+    #[test]
+    fn the_golden_helper_reads_what_it_claims_to() {
+        let g = utc(2025, 1, 1, 8, 6);
+        assert_eq!((g.hour(), g.minute()), (8, 6));
     }
 }
