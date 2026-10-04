@@ -55,10 +55,10 @@ impl Mat3 {
         debug_assert!(t.is_finite(), "interpolation parameter must be finite, got {t}");
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
-        let mut c = [0.0f64; 9];
-        for i in 0..9 {
-            c[i] = u * a.c[i] + t * b.c[i];
-        }
+        // Index-free so the elementwise pairing cannot silently drift out of range: a
+        // `for i in 0..9 { c[i] = .. a.c[i] .. }` loop is what `clippy::needless_range_loop`
+        // rejects, and the fix it wants (`zip`) is the same pairing written honestly.
+        let c = std::array::from_fn(|i| u * a.c[i] + t * b.c[i]);
         Mat3 { c }
     }
 
@@ -75,13 +75,20 @@ impl Mat3 {
 /// `[0, ∞)` and `-1e-9` must become `0` before send; that is an `f64`-domain
 /// operation inside the tint spec.
 pub fn clamp_non_negative(v: f64) -> f64 {
-    // No `debug_assert!(v.is_finite())` here. The `if !v.is_finite()` arm below is the
-    // handling, and a preceding assert would panic on the exact NaN and INFINITY inputs
+    // No `debug_assert!(v.is_finite())` here. Non-finite input IS the handling, and a
+    // preceding assert would panic on the exact NaN and INFINITY inputs
     // `clamp_collapses_near_zero_and_rejects_non_finite` asserts map to `0.0` — and test
     // builds have `debug_assertions = true`, so the assert makes that test unpassable.
-    if !v.is_finite() {
-        0.0
-    } else if v < NEGLIGIBLE {
+    //
+    // The two rejection arms are ONE condition, written once. `clippy::if_same_then_else`
+    // is right that the `else if` chain has two identical `0.0` blocks; splitting them was
+    // never meaningful, and the disjunction is *exactly* equivalent including at NaN:
+    //   * non-finite  -> first disjunct true  -> `0.0`   (matches the old first arm)
+    //   * finite, < N -> second disjunct true  -> `0.0`   (matches the old second arm)
+    //   * finite, >= N-> both false            -> `v`     (matches the old `else`)
+    // Note `v < NEGLIGIBLE` alone is `false` for NaN, which is exactly why the
+    // `!v.is_finite()` disjunct has to stay rather than being folded away.
+    if !v.is_finite() || v < NEGLIGIBLE {
         0.0
     } else {
         v
