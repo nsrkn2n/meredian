@@ -57,6 +57,11 @@ backend-kwin     = []
 backend-x11      = []
 
 [dev-dependencies]
+# TEST-ONLY (plan 02-02 Task 3). The Q-17 in-process fake compositor needs a real
+# wayland_server::Display to be a peer for the generated client bindings. It must stay
+# dev-only: `wayland-client` cannot create a Display, so the server half exists solely so
+# tests can speak the real protocol, and a Display in a shipped binary is a real defect.
+wayland-server = "0.31.14"
 tempfile   = "3"
 test-case  = "=3.4.0"                                      # PINNED EXACTLY — upstream "latest stable only" MSRV policy
 proptest   = { version = "1.11", default-features = false, features = ["std"] }

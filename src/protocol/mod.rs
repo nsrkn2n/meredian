@@ -121,4 +121,49 @@ pub mod hyprland_ctm_control_v1 {
 
         wayland_scanner::generate_client_code!("protocols/hyprland-ctm-control-v1.xml");
     }
+
+    /// Server-side API. **TEST-ONLY**: compiled only under `cfg(test)`, so the shipped
+    /// binary never links `wayland-server`. This half exists for one reason — the Q-17
+    /// harness in `super::harness` needs a real peer to speak the real protocol to — and
+    /// `wayland-server` is a `[dev-dependencies]` entry for exactly that reason. A
+    /// `Display`/`ListeningSocket` in a shipped binary would be a real defect.
+    ///
+    /// Verified generated shapes, and the two that have already bitten:
+    ///
+    /// ```text
+    /// pub enum Request { SetCtmForOutput { output, mat0 … mat8 }, Commit, Destroy }
+    /// impl HyprlandCtmControlManagerV1 { pub fn blocked(&self); }
+    /// ```
+    ///
+    /// * `Request` has **no lifetime parameter** — the scanner gives a lifetime only to the
+    ///   *sender* side — so writing `Request<'static>` is `error[E0107]`.
+    /// * `Request` **is** `#[non_exhaustive]`, hence the required `_ => {}` arm.
+    /// * The event method is named after the EVENT, `blocked`, with **no `send_` prefix**.
+    #[cfg(test)]
+    pub mod server {
+        // `use wayland_server;` is required for the same reason `use wayland_client;` is on
+        // the client side: it is how the generated code names its own crate.
+        use wayland_server;
+        use wayland_server::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_server::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocols/hyprland-ctm-control-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("protocols/hyprland-ctm-control-v1.xml");
+    }
 }
+
+/// The Q-17 in-process fake compositor — a real `wayland_server::Display` on its own thread,
+/// advertising the **real** generated interface descriptors, so a real client speaks the real
+/// protocol to it over a `UnixStream::pair()`. No compositor and no `Display` socket is
+/// needed: `UnixStream::pair()` is enough, which is why this runs anywhere.
+///
+/// `feature = "backend-hyprland"` is **required** in addition to `test`, and not merely
+/// tidy: without it the `#[no-default-features]` test build would compile this module with
+/// neither the generated `client`/`server` halves nor `wayland_client` present, and fail with
+/// `E0433`. Verified red — see 02-02-SUMMARY.md.
+#[cfg(all(test, feature = "backend-hyprland"))]
+mod harness;
