@@ -19,22 +19,44 @@ chrono  = { version = "0.4.45", features = ["serde"] }   # default features KEPT
 sunrise = "3.0.0"
 serde   = { version = "1.0.229", features = ["derive"] }
 toml    = "1.1"
+# PROMOTED from [dev-dependencies] in Phase 2 (BACKEND-7 / BACKEND-9 read-back): `hyprctl
+# monitors -j` returns JSON and is parsed at RUNTIME, not in a test. A crate in
+# [dependencies] is already visible to test targets, so `src/core/solar.rs`'s golden-fixture
+# code keeps compiling unchanged. Moved, never duplicated.
+serde_json = "1"
 # PHASE 2 (BACKEND-11/BACKEND-15). OPTIONAL, and that is load-bearing, not cosmetic:
 # `optional = true` keeps the crate out of the zero-backend build, which is what keeps
 # CORE-15's `[dependencies]`-table gate meaningful (see `check_core_deps` in
 # `src/bin/meredian-ci.rs`) and is also what makes the additive feature model work at all.
-# Do NOT make this non-optional.
-wayland-client = { version = "0.31.15", optional = true }
+# Do NOT make these non-optional.
+#
+# `wayland-backend` MUST be a DIRECT dependency even though `wayland_client` already depends
+# on it: the `generate_client_code!` macro emits a `__interfaces` module naming the bare path
+# `wayland_backend::protocol::Interface`, and `wayland_client` re-exports plenty of
+# `wayland_backend` ITEMS but not the bare crate path. Omitting this line is
+# `error[E0433]: cannot find module or crate wayland_backend`.
+#
+# `wayland-scanner` is a PROC-MACRO-ONLY crate on 0.31 (`autobins = false`, no `[[bin]]`, no
+# `main.rs`) — it has no `client-header` command to run — so the bindings are generated
+# IN-CRATE over the vendored XML. It MUST share wayland-client's 0.31.x minor: the generated
+# code targets its sibling's API.
+#
+# `wayland-server` is deliberately NOT here and is NOT yet a [dev-dependencies] entry either.
+# It arrives in plan 02-02 Task 3, dev-only: `wayland-client` cannot create a `Display`, so
+# the server half exists solely so tests can speak the real protocol, and a `Display` in a
+# shipped binary would be a real defect.
+wayland-client  = { version = "0.31.15", optional = true }
+wayland-backend = { version = "0.3.17",  optional = true }
+wayland-scanner = { version = "0.31.11", optional = true }
 
 [features]
 default = ["backend-hyprland"]
-backend-hyprland = ["dep:wayland-client"]
+backend-hyprland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner"]
 backend-gnome    = []
 backend-kwin     = []
 backend-x11      = []
 
 [dev-dependencies]
-serde_json = "1"
 tempfile   = "3"
 test-case  = "=3.4.0"                                      # PINNED EXACTLY — upstream "latest stable only" MSRV policy
 proptest   = { version = "1.11", default-features = false, features = ["std"] }

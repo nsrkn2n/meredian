@@ -250,7 +250,9 @@ dependencies = [
  "tempfile",
  "test-case",
  "toml",
+ "wayland-backend",
  "wayland-client",
+ "wayland-scanner",
 ]
 
 [[package]]

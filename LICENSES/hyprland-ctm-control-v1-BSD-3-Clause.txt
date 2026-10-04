@@ -1,0 +1,50 @@
+Copyright © 2024 Vaxry
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+PROVENANCE — not part of the licence text above, which is transcribed verbatim
+from the <copyright> element of the vendored protocol.
+--------------------------------------------------------------------------------
+
+Protocol:     hyprland_ctm_control_v1
+Interface:    hyprland_ctm_control_manager_v1 (version 2)
+Upstream:     https://raw.githubusercontent.com/hyprwm/hyprland-protocols/main/protocols/hyprland-ctm-control-v1.xml
+Vendored as:  protocols/hyprland-ctm-control-v1.xml
+sha256:       7e1bef7a2a935c05a7fb65d1bf98c2434037d869276248c926b56ea80a8bd2f4
+Size:         4425 bytes
+SPDX id:      BSD-3-Clause (the upstream repository's own SPDX header agrees)
+Fetched:      2026-10-04
+
+THREE clauses are reproduced above, not two. Condition 3 IS the non-endorsement
+clause, which is what makes this BSD-3-Clause by construction. BACKEND-3's text in
+.planning/REQUIREMENTS.md names "BSD-2-Clause"; that is a recorded, deliberate
+correction, because shipping a two-clause notice for a three-clause work would
+misstate the grantor's terms. See 02-02-SUMMARY.md.
+
+The LGPL-only `wayland-protocols-hyprland` mirror is NOT the source of these
+bindings and never will be; see src/protocol/mod.rs.
