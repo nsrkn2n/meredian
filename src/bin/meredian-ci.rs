@@ -54,6 +54,13 @@ const BANNED: &[(&str, &str)] = &[
 /// `[dependencies]` table only — `[dev-dependencies]` and `[build-dependencies]` may
 /// legitimately grow (this crate's own `chrono-tz` DST tests are dev-only, and a future
 /// golden-file harness will want `tempfile`).
+///
+/// PHASE 2 / BACKEND-11: entries marked `optional = true` are SKIPPED, because an optional
+/// dependency is absent from the zero-backend build and therefore cannot be in core's
+/// dependency closure for that configuration — and core must compile in EVERY configuration,
+/// since BACKEND-11's feature powerset includes the zero-feature build. A NON-optional entry
+/// is still a violation, because an unconditional crate really is compiled into every
+/// configuration.
 const BANNED_DEPS: &[&str] = &["wayland-", "zbus", "zvariant", "calloop", "tokio"];
 
 // `chrono` (DateTime<Utc>, FixedOffset, NaiveTime, NaiveDate are DOMAIN VALUES, not I/O),
@@ -439,6 +446,19 @@ fn check_core_deps(manifest: &Path) -> Vec<String> {
         if !in_deps || t.is_empty() || t.starts_with('#') {
             continue;
         }
+        // PHASE 2 / BACKEND-11: an `optional = true` dependency is ABSENT from the
+        // zero-backend build, so it cannot be in core's dependency closure for that
+        // configuration — and core must compile in EVERY configuration, because
+        // BACKEND-11's feature powerset includes the zero-feature build. A NON-optional
+        // protocol dependency is still a violation, which is the case that matters: an
+        // unconditional crate really is compiled into every configuration.
+        //
+        // This relaxes the MANIFEST witness only. The authoritative witness is
+        // `check_core`, which greps the CODE under `src/core/` and is unchanged: a core
+        // file cannot name `wayland` in any configuration, optional or not.
+        if t.contains("optional = true") {
+            continue;
+        }
         for b in BANNED_DEPS {
             if t.starts_with(b) || t.contains(&format!("\"{b}\"")) {
                 out.push(format!("Cargo.toml:{}: core dependency on `{b}`", n + 1));
@@ -503,9 +523,19 @@ fn main() -> ExitCode {
     };
 
     let mut violations = check_core(&core_dir);
-    // The dependency check is only meaningful against the real manifest, never a fixture.
-    if !explicit_root {
-        violations.extend(check_core_deps(&root.join("Cargo.toml")));
+    // The dependency check is only meaningful against a real manifest, so it is skipped for a
+    // `--root` fixture tree that has none — the existing fixtures under `tests/fixtures/`
+    // carry only `.rs` files, and asking them for a Cargo.toml would report an ERROR
+    // violation for every fixture.
+    //
+    // PHASE 2 / BACKEND-15: a manifest-only fixture (a temp tree holding just a `Cargo.toml`
+    // and an empty `src/core/`) is legitimate, and the `--root` flag is how it is pointed
+    // at. The `is_file()` guard is what distinguishes it from a code fixture, so the
+    // optional-dependency rule can be exercised end-to-end against a manifest this crate
+    // does not actually declare. This only ever ADDS checking, never removes it.
+    let manifest = root.join("Cargo.toml");
+    if !explicit_root || manifest.is_file() {
+        violations.extend(check_core_deps(&manifest));
     }
 
     if violations.is_empty() {

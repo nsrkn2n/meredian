@@ -238,9 +238,19 @@ fn core_boundary_fails_when_the_root_does_not_exist() {
 // The dependency path
 // ---------------------------------------------------------------------------
 
-/// CORE-15's second half, turned into a machine-checked claim: the *normal* dependency
-/// graph contains no protocol, event-loop or async-runtime crate. `--edges normal`
-/// excludes dev-dependencies, which is the point — `chrono-tz` is legitimately dev-only.
+/// CORE-15's second half, turned into a machine-checked claim: in the configuration where
+/// no backend is compiled in — the one configuration in which `core/` must stand entirely
+/// alone — the *normal* dependency graph contains no protocol, event-loop or async-runtime
+/// crate.
+///
+/// `--edges normal` excludes dev-dependencies, which is the point — `chrono-tz` is
+/// legitimately dev-only. `--no-default-features` is load-bearing and was added in Phase 2:
+/// `--edges normal` alone lists `wayland-client`, because `--edges normal` includes optional
+/// dependencies that the ACTIVE feature set turns on, and this crate's default feature set is
+/// `["backend-hyprland"]`. Measured: `cargo tree -p meredian --edges normal` contains
+/// `wayland-client`; the same command with `--no-default-features` contains zero `wayland`
+/// crates. Without the flag this test would be asserting something false about the build that
+/// ships, and it would have to be deleted rather than relaxed the moment BACKEND-11 landed.
 #[test]
 fn core_dependency_graph_contains_no_protocol_crate() {
     let out = Command::new(env!("CARGO"))
@@ -249,6 +259,7 @@ fn core_dependency_graph_contains_no_protocol_crate() {
         .arg("meredian")
         .arg("--edges")
         .arg("normal")
+        .arg("--no-default-features")
         .output()
         .expect("cargo tree");
     assert!(out.status.success(), "cargo tree failed");
@@ -263,6 +274,10 @@ fn core_dependency_graph_contains_no_protocol_crate() {
 
 /// The gate also reads `[dependencies]` out of `Cargo.toml` itself, which is a second,
 /// independent witness: it does not need the dependency graph to be resolvable.
+///
+/// PHASE 2 / BACKEND-11: `optional = true` entries are skipped, mirroring
+/// `check_core_deps` in `src/bin/meredian-ci.rs`. The two witnesses must apply the identical
+/// rule or one of them is measuring something the other is not.
 #[test]
 fn the_manifest_declares_no_protocol_dependency() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -277,6 +292,12 @@ fn the_manifest_declares_no_protocol_dependency() {
         if !in_deps || t.is_empty() || t.starts_with('#') {
             continue;
         }
+        // PHASE 2 / BACKEND-11: absent from the zero-backend build => not in core's closure
+        // there, and core must compile in every configuration. A non-optional entry is still
+        // a violation — see `a_non_optional_protocol_dependency_is_still_rejected`.
+        if t.contains("optional = true") {
+            continue;
+        }
         for banned in ["wayland-", "zbus", "zvariant", "calloop", "tokio"] {
             assert!(
                 !t.starts_with(banned) && !t.contains(&format!("\"{banned}\"")),
@@ -285,4 +306,79 @@ fn the_manifest_declares_no_protocol_dependency() {
             );
         }
     }
+}
+
+/// Run the gate against a temp tree that holds a manifest and nothing else, and return
+/// `(exit_code, whole_output)`.
+///
+/// `meredian-ci` reads `CARGO_MANIFEST_DIR` at COMPILE time, so `current_dir` cannot redirect
+/// it — the only way to point the real binary at a manifest of this test's choosing is
+/// `--root <tmpdir>`, with a `Cargo.toml` in that tree. `src/core/` is created and left empty
+/// so `check_core` has a real directory to scan and contributes zero violations: everything
+/// this test observes comes from `check_core_deps`.
+fn gate_on_manifest(dep_line: &str) -> (Option<i32>, String) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src").join("core")).expect("create src/core");
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{dep_line}\n"),
+    )
+    .expect("write fixture manifest");
+    let out = ci()
+        .arg("core-boundary")
+        .arg("--root")
+        .arg(root)
+        .output()
+        .expect("failed to spawn meredian-ci");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
+/// The Phase 2 relaxation of the manifest witness must not become a hole: a protocol crate
+/// declared WITHOUT `optional = true` is still a violation, and this is the test that says so.
+///
+/// It is run against the real `meredian-ci` binary — not a re-implementation of the rule — so
+/// deleting the skip from `check_core_deps` turns THIS test red. Asserted against a FIXTURE
+/// manifest rather than the real `Cargo.toml`, so this crate legitimately declaring
+/// `wayland-client = { optional = true }` (which it does) cannot decide the outcome, and a
+/// future plan adding a genuinely non-optional protocol dependency cannot flip it either.
+#[test]
+fn a_non_optional_protocol_dependency_is_still_rejected() {
+    let (code, text) = gate_on_manifest("wayland-client = \"0.31.15\"");
+    assert_eq!(
+        code,
+        Some(1),
+        "the gate MISSED a NON-optional protocol dependency in [dependencies]; it reported:\n{text}"
+    );
+    assert!(
+        text.contains("core dependency on `wayland-`"),
+        "a non-zero exit with no protocol-dependency report means it failed for some other \
+         reason (a bad --root, an unreadable manifest, a source violation in the empty \
+         src/core/), so the exit code proves nothing:\n{text}"
+    );
+}
+
+/// The control for the test above, and the reason the relaxation is safe rather than a
+/// deletion: the SAME crate, the SAME version and the SAME table, differing only in
+/// `optional = true`, must pass. Without this half, `a_non_optional_protocol_dependency_is_
+/// still_rejected` would also be satisfied by a gate that reports every manifest line — which
+/// would be a gate that cannot pass, not one with teeth.
+#[test]
+fn an_optional_protocol_dependency_is_accepted() {
+    let (code, text) = gate_on_manifest("wayland-client = { version = \"0.31.15\", optional = true }");
+    assert_eq!(
+        code,
+        Some(0),
+        "the gate rejected an OPTIONAL protocol dependency, which BACKEND-11 requires to be \
+         legal (absent from the zero-backend build => not in core's closure there):\n{text}"
+    );
+    assert!(
+        text.contains("core-boundary: OK"),
+        "a zero exit with no OK line means it scanned nothing:\n{text}"
+    );
 }
