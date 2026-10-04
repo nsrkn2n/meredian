@@ -19,14 +19,23 @@ pub mod core;
 //   adapters/    -> protocol implementations                            [02-03/02-04/02-06]
 //   detect.rs    -> runtime compositor detection + nesting refusal       [02-05]
 //   backend_gate.rs -> compile-time feature selection (BACKEND-11)      [02-05]
+//   status.rs    -> BACKEND-2's family capability table + the `status` reporting surface [02-07]
 //
 // ⚠️ This block is 02-02's ONE deliberate departure from "src/lib.rs stays frozen", recorded so
 // `gsd-verifier` does not fail correct code. A new top-level module cannot exist without being
 // declared, and 02-CONTEXT.md freezes only `src/core/mod.rs` — NOT this file. The two ORIGINAL
 // lines above (`config`, `core`) are untouched; everything below is appended.
+//
+// ⚠️ `status` is a SECOND such departure, recorded the same way and for the same reason (02-07).
+// BACKEND-2 names two reporting surfaces and only one shipped; `src/status.rs` holds the
+// family-aware capability answer and the `status` subcommand's renderer. It is a top-level sibling
+// of `core/`, NOT a member of it, and `src/adapters/mod.rs` stays frozen at exactly four module
+// declarations — the feature gate is read at RUNTIME from `backend_gate::compiled_backends()`
+// instead.
 pub mod backend;
 pub mod protocol;
 pub mod adapters;
 pub mod backend_gate;
 pub mod detect;
 pub mod reconcile;
+pub mod status;
