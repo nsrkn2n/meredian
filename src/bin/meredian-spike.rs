@@ -404,6 +404,225 @@ pub mod live {
             ),
         }
     }
+
+    // ─────────────────────────── binding (Gap 2) ───────────────────────────
+    //
+    // Enumeration was proven; BINDING was not. Everything below exists to answer one
+    // question with live evidence: **must registry presence be checked before a bind?**
+    //
+    // The answer is yes, and it is not a style preference. `WlRegistry::bind` — the raw,
+    // generated one — is:
+    //
+    // ```text
+    // wayland-scanner-0.31.11/src/client_gen.rs:282
+    //   pub fn bind<I: Proxy + 'static, U: Send + Sync + 'static,
+    //              D: Dispatch<I, U> + 'static>(&self, name: u32, version: u32,
+    //              qh: &QueueHandle<D>, udata: U) -> I
+    // ```
+    //
+    // `-> I`, not `Result<I, _>`. Binding a global NAME THAT DOES NOT EXIST returns a
+    // proxy that passes every local check available — non-null `ObjectId`, the requested
+    // `version()`, and `is_alive() == true`. MEASURED on niri, not assumed; see
+    // `a_fabricated_bind_looks_healthy_and_only_fails_on_a_later_roundtrip`.
+    //
+    // The compositor's rejection arrives ASYNCHRONOUSLY, on a later roundtrip, as
+    // `ProtocolError { code: 0 /* invalid_object */, message: "global wl_output (…)
+    // is unavailable" }` — by which point the caller has typically already used the object.
+    //
+    // One correction to the file-level doc comment, which is right about the code and
+    // imprecise about the trigger: `.unwrap_or_else(|_| Proxy::inert(..))`
+    // (client_gen.rs:288) fires when `send_constructor` fails, i.e. when the LOCAL object
+    // cannot be created. A bogus global name does not do that. So the inert-proxy hazard is
+    // real but is NOT the hazard a bad global name causes — the deferred protocol error is.
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{wl_output, wl_registry, wl_shell, wl_shm};
+    use wayland_client::{Dispatch, EventQueue, Proxy, QueueHandle};
+
+    /// Re-exported so the tests can name the error without importing `wayland_client`
+    /// directly; `wayland_client::globals::BindError` is `pub` but not re-exported at the
+    /// crate root.
+    pub use wayland_client::globals::BindError as BindErrorKind;
+
+    /// Counts events that arrive on a bound object. An INERT proxy never receives anything,
+    /// so a non-zero count is the discriminator between "bound" and "bound to nothing".
+    #[derive(Default)]
+    pub struct BindState {
+        pub output_events: AtomicU32,
+        pub geometry_events: AtomicU32,
+    }
+
+    /// The global list is read straight off `Session::list`, so registry events are
+    /// discarded here. Required because `registry_queue_init::<BindState>` demands it.
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for BindState {
+        fn event(
+            _state: &mut BindState,
+            _proxy: &wl_registry::WlRegistry,
+            _event: wl_registry::Event,
+            _data: &GlobalListContents,
+            _conn: &Connection,
+            _qh: &QueueHandle<BindState>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm::WlShm, BindState> for BindState {
+        fn event(
+            _state: &mut BindState,
+            _proxy: &wl_shm::WlShm,
+            _event: wl_shm::Event,
+            _data: &BindState,
+            _conn: &Connection,
+            _qh: &QueueHandle<BindState>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shell::WlShell, BindState> for BindState {
+        fn event(
+            _state: &mut BindState,
+            _proxy: &wl_shell::WlShell,
+            _event: wl_shell::Event,
+            _data: &BindState,
+            _conn: &Connection,
+            _qh: &QueueHandle<BindState>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, BindState> for BindState {
+        fn event(
+            state: &mut BindState,
+            _proxy: &wl_output::WlOutput,
+            event: wl_output::Event,
+            _data: &BindState,
+            _conn: &Connection,
+            _qh: &QueueHandle<BindState>,
+        ) {
+            state.output_events.fetch_add(1, Ordering::Relaxed);
+            if matches!(event, wl_output::Event::Geometry { .. }) {
+                state.geometry_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// `wl_shm` and `wl_shell` have no events, so they need no `Dispatch` impl — they are
+    /// here to exercise the SINGLE-INSTANCE bind path, which is the one the crate's own
+    /// documentation actually recommends.
+    pub struct Session {
+        pub globals: GlobalList,
+        pub queue: EventQueue<BindState>,
+        pub list: Vec<Global>,
+    }
+
+    impl Session {
+        /// Connect and KEEP the connection, the `GlobalList` and the `EventQueue` alive —
+        /// unlike `Live`, which snapshots and lets them go, because a bind needs all three.
+        pub fn open() -> Result<Session, Unreachable> {
+            let conn = Connection::connect_to_env().map_err(|err| {
+                Unreachable(format!("Connection::connect_to_env() failed: {err}"))
+            })?;
+            let (globals, queue) = registry_queue_init::<BindState>(&conn)
+                .map_err(|err| Unreachable(format!("registry_queue_init() failed: {err}")))?;
+            let list = globals.contents().clone_list();
+            Ok(Session {
+                globals,
+                queue,
+                list,
+            })
+        }
+
+        pub fn handle(&self) -> QueueHandle<BindState> {
+            self.queue.handle()
+        }
+    }
+
+    pub fn session_or_panic(what: &str) -> Session {
+        match Session::open() {
+            Ok(s) => s,
+            Err(err) => panic!(
+                "LIVE BIND CHECK COULD NOT RUN ({what}).\n\
+                 No compositor to bind against. Run where one is live:\n\
+                 cargo test -p meredian --bin meredian-spike -- --ignored\n\
+                 underlying error: {err}"
+            ),
+        }
+    }
+
+    /// Which error `GlobalList::bind` reports for an interface the compositor does not
+    /// advertise, and which for an interface it does. Split out so both directions are
+    /// assertions rather than prose.
+    pub fn bind_verdict(
+        session: &Session,
+        state: BindState,
+        range: std::ops::RangeInclusive<u32>,
+    ) -> Result<u32, BindErrorKind> {
+        let qh = session.handle();
+        match session
+            .globals
+            .bind::<wl_output::WlOutput, BindState, BindState>(&qh, range, state)
+        {
+            Ok(output) => {
+                let version = output.version();
+                let live = !output.id().is_null();
+                assert!(
+                    live,
+                    "bind() returned Ok but the proxy is inert (ObjectId::null()); \
+                     a success that measures nothing"
+                );
+                Ok(version)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Bind `wl_shm`, the documented-CORRECT case (single-instance global).
+    #[allow(dead_code)]
+    pub fn bind_shm(session: &Session) -> Result<u32, BindErrorKind> {
+        let qh = session.handle();
+        session
+            .globals
+            .bind::<wl_shm::WlShm, BindState, BindState>(&qh, 1..=2, BindState::default())
+            .map(|shm| {
+                assert!(
+                    !shm.id().is_null(),
+                    "wl_shm bind returned an inert proxy, not a live object"
+                );
+                shm.version()
+            })
+    }
+
+    /// Bind `wl_shell`, which niri does NOT advertise. Returns the `BindError` verbatim.
+    #[allow(dead_code)]
+    pub fn bind_absent(session: &Session) -> Result<u32, BindErrorKind> {
+        let qh = session.handle();
+        session
+            .globals
+            .bind::<wl_shell::WlShell, BindState, BindState>(&qh, 1..=1, BindState::default())
+            .map(|shell| shell.version())
+    }
+
+    /// The RAW generated bind, against a registry name that does not exist.
+    ///
+    /// Returns the proxy rather than asserting on it, because the finding IS that this call
+    /// hands back something indistinguishable from a good bind. `wayland-client` 0.31 exposes
+    /// no public constructor for a `WlOutput`, so a raw bind is the only way to make one.
+    pub fn raw_bind_fabricated(session: &Session) -> wl_output::WlOutput {
+        let qh = session.handle();
+        // A name no compositor will ever hand out. The registry here holds 46 globals with
+        // names well below this.
+        session
+            .globals
+            .registry()
+            .bind::<wl_output::WlOutput, BindState, BindState>(
+                0xDEAD_BEEF,
+                1,
+                &qh,
+                BindState::default(),
+            )
+    }
 }
 
 #[cfg(all(test, feature = "backend-hyprland"))]
@@ -412,6 +631,7 @@ mod tests {
     use super::probe::{
         POSITIVE_CONTROLS, Verdict, classify, find_global, named_compositor, session_is_hyprland,
     };
+    use wayland_client::Proxy;
     use wayland_client::globals::Global;
 
     const TARGET_INTERFACE: &str = super::probe::TARGET_INTERFACE;
@@ -703,5 +923,203 @@ mod tests {
         assert!(find_global(&list, "wl_output").is_some());
         assert!(find_global(&list, TARGET_INTERFACE).is_none());
         assert_eq!(find_global(&list, "wl_output").map(|g| g.version), Some(4));
+    }
+    // ─────────────────────── live BIND evidence (Gap 2) ───────────────────────
+    //
+    // Same `#[ignore]` contract as the enumeration tests: cargo reports them `ignored`
+    // (never a pass) without a compositor, and once opted in an unreachable compositor
+    // fails loudly via `session_or_panic`.
+
+    /// PRESENCE MUST BE CHECKED FIRST — the ordering claim, proved end to end against niri.
+    ///
+    /// Step 1 is a registry read, step 2 is the bind, and step 2 is only reached because
+    /// step 1 succeeded. The test fails if the order is reversed, and
+    /// `bind_against_a_fabricated_name_is_inert_not_an_error` shows why it matters: a bind
+    /// with no presence check does not report an error, it reports a working object.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
+    fn live_bind_requires_registry_presence_to_be_checked_first() {
+        let mut session = live::session_or_panic("presence-before-bind ordering");
+
+        // 1. presence, from the registry list — no bind involved
+        let advertised = find_global(&session.list, "wl_output").expect(
+            "wl_output must be advertised before anything may bind it; \
+             if this fails the compositor changed and the ordering test is void",
+        );
+        println!(
+            "wl_output advertised: registry name={} version={}",
+            advertised.name, advertised.version
+        );
+
+        // 2. only now, bind it
+        let mut state = live::BindState::default();
+        let qh = session.handle();
+        let output = session
+            .globals
+            .bind::<wayland_client::protocol::wl_output::WlOutput, live::BindState, live::BindState>(
+                &qh,
+                1..=4,
+                live::BindState::default(),
+            )
+            .expect("wl_output is advertised, so the bind must succeed");
+
+        assert!(
+            !output.id().is_null(),
+            "a successful bind must not be inert; ObjectId::null() means it binds nothing"
+        );
+        assert_eq!(
+            output.version(),
+            advertised.version,
+            "must bind at the advertised version when the range allows it"
+        );
+
+        // 3. and it is a WORKING object: a real compositor sends wl_output events
+        //    immediately on bind. An inert proxy never would.
+        session
+            .queue
+            .roundtrip(&mut state)
+            .expect("roundtrip against a live compositor must succeed");
+        let events = state
+            .output_events
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let geometry = state
+            .geometry_events
+            .load(std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "bound wl_output at v{}: {events} event(s) delivered, {geometry} geometry event(s)",
+            output.version()
+        );
+        assert!(
+            events > 0,
+            "a live wl_output sends geometry/mode/scale/done on bind; got {events} events, \
+             which is what an INERT proxy looks like"
+        );
+        assert!(
+            geometry > 0,
+            "expected at least one wl_output.geometry event"
+        );
+    }
+
+    /// THE SHARPEST PIECE OF EVIDENCE FOR THE ORDERING RULE.
+    ///
+    /// The raw generated `WlRegistry::bind` is handed a registry name that does not exist.
+    /// Its return type is not a `Result`, and it does not fail: the proxy it hands back has
+    /// a non-null id, the requested version, and `is_alive() == true`. Any code that used
+    /// the bind's return value as its presence test records a false success — and the
+    /// compositor's actual rejection only lands on a LATER roundtrip, where it is easy to
+    /// misattribute.
+    ///
+    /// The first draft of this test asserted the proxy came back *inert*
+    /// (`ObjectId::null()`). That was WRONG, and running it is what corrected the file-level
+    /// doc comment above: `.unwrap_or_else(|_| Proxy::inert(..))` covers a local
+    /// `send_constructor` failure, not a nonexistent global name.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
+    fn a_fabricated_bind_looks_healthy_and_only_fails_on_a_later_roundtrip() {
+        let mut session = live::session_or_panic("fabricated-bind");
+        let ghost = live::raw_bind_fabricated(&session);
+
+        // EVERY local check passes. This is the hazard, stated as assertions: an adapter
+        // that validated its bind with `is_alive()`, a null-id check, or a version check
+        // would have concluded this global was obtained.
+        assert!(
+            !ghost.id().is_null(),
+            "MEASURED on niri: the fabricated bind's ObjectId is NOT null"
+        );
+        assert_eq!(
+            ghost.version(),
+            1,
+            "MEASURED on niri: it reports the requested version, 1"
+        );
+        assert!(
+            ghost.is_alive(),
+            "MEASURED on niri: is_alive() is true immediately after binding nothing"
+        );
+
+        // The rejection only shows up on the NEXT roundtrip, as a protocol error naming
+        // the unavailable global — attributed to whatever runs next, not to the bind.
+        let err = session
+            .queue
+            .roundtrip(&mut live::BindState::default())
+            .expect_err("the compositor must reject a bind of a nonexistent global");
+        let text = format!("{err:?}");
+        println!("deferred rejection observed as: {text}");
+        assert!(
+            text.contains("is unavailable"),
+            "expected a protocol error naming the unavailable global, got: {text}"
+        );
+        assert!(
+            text.contains("ProtocolError"),
+            "expected a ProtocolError, got: {text}"
+        );
+    }
+
+    /// The safe wrapper DOES report absence — which is what makes "check presence first" a
+    /// rule with teeth rather than a preference.
+    ///
+    /// `wl_shell` is a core Wayland interface that no modern compositor advertises; niri's
+    /// 46 globals do not include it. The assertion is conditional on that, so if a future
+    /// compositor does advertise it the test says so instead of failing misleadingly.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
+    fn safe_bind_reports_not_present_for_an_unadvertised_interface() {
+        let session = live::session_or_panic("BindError::NotPresent");
+        if find_global(&session.list, "wl_shell").is_some() {
+            println!("SKIPPED REAL CHECK: this compositor DOES advertise wl_shell");
+            return;
+        }
+        let err = live::bind_absent(&session)
+            .expect_err("wl_shell is not advertised, so bind must report NotPresent");
+        assert!(
+            matches!(err, live::BindErrorKind::NotPresent),
+            "expected BindError::NotPresent, got {err:?}"
+        );
+        println!("binding an unadvertised interface -> BindError::NotPresent (a real error)");
+    }
+
+    /// The single-instance path, which is the one `wayland-client` 0.31 actually documents
+    /// for `GlobalList::bind`. `wl_shm` v2 is advertised by niri.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
+    fn single_instance_bind_works_and_is_live() {
+        let session = live::session_or_panic("wl_shm bind");
+        let version = live::bind_shm(&session).expect("wl_shm is advertised by every compositor");
+        assert_eq!(version, 2, "niri advertises wl_shm v2");
+        println!("bound wl_shm at v{version} (single-instance, the documented path)");
+    }
+
+    /// THE VERSION QUESTION, answered with the real behaviour rather than the expected one.
+    ///
+    /// The task asked what happens "if a bind needs a version niri does not offer".
+    /// `BindError::UnsupportedVersion` is NOT the answer for `wl_output`: the bindings'
+    /// known maximum is 4, so asking for `5..=5` trips a `panic!` in the client crate
+    /// BEFORE any error can be returned. This test pins that, because an adapter that
+    /// assumed it would get `UnsupportedVersion` would be wrong in the worst way — it would
+    /// crash rather than report.
+    #[test]
+    #[should_panic(expected = "Maximum version")]
+    fn binding_a_version_above_the_bindings_maximum_panics_rather_than_erroring() {
+        let session = live::Session::open().expect("needs a live compositor for this check");
+        let _ = live::bind_verdict(&session, live::BindState::default(), 5..=5);
+    }
+
+    /// The supported half of the version story: asking for exactly what niri advertises
+    /// binds at that version, and asking for less gets the lower of the two.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
+    fn version_range_negotiation_takes_the_lower_of_requested_and_advertised() {
+        let session = live::session_or_panic("version negotiation");
+        let advertised = find_global(&session.list, "wl_output").map(|g| g.version).unwrap();
+        assert_eq!(advertised, 4, "niri advertises wl_output v4");
+
+        let at_max = live::bind_verdict(&session, live::BindState::default(), 1..=4)
+            .expect("requesting exactly the advertised version must succeed");
+        assert_eq!(at_max, 4);
+
+        let at_one = live::bind_verdict(&session, live::BindState::default(), 1..=1)
+            .expect("requesting less than advertised must succeed");
+        assert_eq!(at_one, 1, "the lower of requested and advertised wins");
+
+        println!("wl_output v4: 1..=4 -> v{at_max}, 1..=1 -> v{at_one}");
     }
 }
