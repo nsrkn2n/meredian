@@ -248,13 +248,13 @@ mod probe {
         match verdict {
             Verdict::PresentAndBindable { name, version } => {
                 println!("RESULT: PRESENT_AND_BINDABLE (registry name={name} version={version})");
-                if !session_is_hyprland(&env) {
-                    if let Some((key, value)) = named_compositor(&env) {
-                        eprintln!(
-                            "  note: {key}={value} is not Hyprland, so this proves the presence \
-                             check can succeed but says nothing about Hyprland."
-                        );
-                    }
+                if !session_is_hyprland(&env)
+                    && let Some((key, value)) = named_compositor(&env)
+                {
+                    eprintln!(
+                        "  note: {key}={value} is not Hyprland, so this proves the presence \
+                         check can succeed but says nothing about Hyprland."
+                    );
                 }
                 ExitCode::SUCCESS
             }
@@ -262,20 +262,20 @@ mod probe {
                 println!("RESULT: ABSENT_FROM_REGISTRY (no global named {TARGET_INTERFACE})");
                 // The registry verdict above stands on its own; this block is about whether it
                 // MEANS anything, and the two must not be conflated.
-                if !session_is_hyprland(&env) {
-                    if let Some((key, value)) = named_compositor(&env) {
-                        println!();
-                        println!("Q-1 LIVE GATE: NOT DETERMINABLE IN THIS SESSION");
-                        println!(
-                            "  the compositor reports {key}={value}, which implements no \
-                             colour-transform protocol, so {TARGET_INTERFACE} can never appear \
-                             in its wl_registry."
-                        );
-                        println!(
-                            "  this result is NOT evidence for or against the milestone premise."
-                        );
-                        println!("  re-run on a Hyprland session to close BACKEND-15.");
-                    }
+                if !session_is_hyprland(&env)
+                    && let Some((key, value)) = named_compositor(&env)
+                {
+                    println!();
+                    println!("Q-1 LIVE GATE: NOT DETERMINABLE IN THIS SESSION");
+                    println!(
+                        "  the compositor reports {key}={value}, which implements no \
+                         colour-transform protocol, so {TARGET_INTERFACE} can never appear \
+                         in its wl_registry."
+                    );
+                    println!(
+                        "  this result is NOT evidence for or against the milestone premise."
+                    );
+                    println!("  re-run on a Hyprland session to close BACKEND-15.");
                 }
                 ExitCode::from(2)
             }
