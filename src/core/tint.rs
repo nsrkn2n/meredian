@@ -128,6 +128,21 @@ pub fn helland_rgb_255(temp_kelvin: f64) -> (f64, f64, f64) {
 /// sRGB gamut, and a CTM coefficient must be `>= 0` (CORE-4/P-10). Clamping alone
 /// would shift the hue; **dividing by the peak preserves it**, which is why this is
 /// a normalisation and not a clamp of the negative limb.
+///
+/// # ⚠ The Kim fit's valid domain starts at 1667 K, not at our band's 1000 K
+///
+/// The Kim et al. cubic is fitted over 1667-25000 K. Our accepted band is
+/// 1000-10000 K, so the bottom of the band is **outside the fit's domain**, and
+/// below **1189 K** the cubic returns a non-positive `y_c` outright — a chromaticity
+/// coordinate outside the physical locus. The peak normalisation then saturates a
+/// channel and the "divergence" becomes a full-scale `1.0` that says nothing about
+/// colour agreement.
+///
+/// Measured (see `mod crosscheck_tests` and `docs/color-science.md`): over
+/// 1000-1666 K the blue delta reaches the full `1.0`, while over the fit's valid
+/// domain the largest per-channel divergence is `0.049`. The cross-check assertions
+/// are therefore scoped to the valid domain. This is a limitation of the *second
+/// opinion*, not of the shipped path — `TintSpec` never calls this function.
 pub fn planckian_rgb_unit(temp_kelvin: f64) -> [f64; 3] {
     let t = temp_kelvin;
     // --- Kim et al. 2002, CIE 1931 2-degree observer. x_c has TWO ranges; y_c has
@@ -824,6 +839,272 @@ mod regression_tests {
         assert!(
             (g - 0.9869031190668802).abs() < 1e-12,
             "green at 6600 K must be the documented 0.9869031190668802; got {g}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q-8: both prior-art formulas, side by side, with a MEASURED bound
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod crosscheck_tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // The measured divergence bounds. RESEARCH Unverified #5 recorded 0.35 as a
+    // PLACEHOLDER that plan 01-02 "must determine by running the sweep once and
+    // writing the number plus its rationale into docs/color-science.md". These are
+    // those numbers.
+    //
+    // How they were obtained: `planckian_rgb_unit` and `helland_rgb_255` were
+    // compared at every whole kelvin across the fit's valid domain, and the maximum
+    // absolute per-channel difference was recorded:
+    //
+    //   RED    max 0.022083958 at 8081 K
+    //   GREEN  max 0.029381148 at 2990 K
+    //   BLUE   max 0.049308621 at 2058 K
+    //
+    // Each bound below is that maximum rounded up with roughly 2-4 % of headroom, so
+    // a future edit to either formula fails loudly here instead of silently moving
+    // the number. Blue diverges most because Helland's blue is the STEEP branch
+    // between 1900 K and 6600 K while the Planckian blue rises smoothly; red
+    // diverges least because Helland's red is pinned at 1.0 across most of the band.
+    //
+    // WHY THE LOOP IS SCOPED TO 1667 K AND UP - this is a verified fact, not a
+    // convenience. The Kim et al. cubic is fitted over 1667-25000 K. Our accepted
+    // band starts at 1000 K, and below 1189 K the cubic's `y_c` is NEGATIVE, i.e.
+    // off the physical locus; the peak normalisation then saturates a channel and the
+    // raw delta becomes the full 1.0. Asserting a 1.0-ish bound would be vacuous (a
+    // difference of two values in [0,1] cannot exceed 1.0, so the assertion could
+    // never fire) AND it would dress up an extrapolation artifact as a colour-science
+    // disagreement. The out-of-domain behaviour is asserted separately, below, for
+    // what it actually is.
+    // -----------------------------------------------------------------------
+    const MEASURED_RED_BOUND: f64 = 0.023;
+    const MEASURED_GREEN_BOUND: f64 = 0.030;
+    const MEASURED_BLUE_BOUND: f64 = 0.051;
+
+    /// The lowest Kelvin for which the Kim et al. fit is inside its published domain.
+    const PLANCKIAN_FIT_MIN_K: u32 = 1_667;
+
+    /// The second opinion disagrees with the shipped path by a bounded, measured
+    /// amount — and the disagreement is the point, not a defect. Helland is a curve
+    /// fit; the Planckian path is a real CCT -> xy -> XYZ -> linear sRGB conversion.
+    /// They agree closely in the middle of the band and part company at the warm end,
+    /// which is exactly what a cross-check is for.
+    #[test]
+    fn helland_and_planckian_diverge_intentionally() {
+        let mut k = PLANCKIAN_FIT_MIN_K;
+        while k <= 10_000 {
+            let h = helland_rgb_255(f64::from(k));
+            let p = planckian_rgb_unit(f64::from(k));
+            let hr = h.0 / 255.0;
+            let hg = h.1 / 255.0;
+            let hb = h.2 / 255.0;
+            let red_delta = (hr - p[0]).abs();
+            let green_delta = (hg - p[1]).abs();
+            // Helland's blue is the steep one between 1900 K and 6600 K.
+            let blue_delta = (hb - p[2]).abs();
+            assert!(
+                red_delta < MEASURED_RED_BOUND,
+                "kelvin {k}: helland red {hr:.3} vs planckian red {:.3}, delta {red_delta:.3} \
+                 exceeds the reviewed bound - update docs/color-science.md",
+                p[0]
+            );
+            assert!(
+                green_delta < MEASURED_GREEN_BOUND,
+                "kelvin {k}: helland green {hg:.3} vs planckian green {:.3}, delta {green_delta:.3} \
+                 exceeds the reviewed bound - update docs/color-science.md",
+                p[1]
+            );
+            assert!(
+                blue_delta < MEASURED_BLUE_BOUND,
+                "kelvin {k}: helland blue {hb:.3} vs planckian blue {:.3}, delta {blue_delta:.3} \
+                 exceeds the reviewed bound - update docs/color-science.md",
+                p[2]
+            );
+            k += 500;
+        }
+    }
+
+    /// The three channels really do have different divergence profiles, so one shared
+    /// bound would be either vacuous or spuriously tight. This pins the ordering the
+    /// comments above claim.
+    #[test]
+    fn blue_diverges_most_over_the_fitted_domain() {
+        let (mut mr, mut mg, mut mb) = (0.0f64, 0.0f64, 0.0f64);
+        for k in PLANCKIAN_FIT_MIN_K..=10_000 {
+            let h = helland_rgb_255(f64::from(k));
+            let p = planckian_rgb_unit(f64::from(k));
+            mr = mr.max((h.0 / 255.0 - p[0]).abs());
+            mg = mg.max((h.1 / 255.0 - p[1]).abs());
+            mb = mb.max((h.2 / 255.0 - p[2]).abs());
+        }
+        assert!(mb > mg, "blue {mb} must diverge more than green {mg}");
+        assert!(mb > mr, "blue {mb} must diverge more than red {mr}");
+        // All three stay inside their recorded bounds when swept at 1 K, not only at
+        // the 500 K granularity the loop above uses.
+        assert!(mr < MEASURED_RED_BOUND, "red max {mr} at 1 K resolution");
+        assert!(mg < MEASURED_GREEN_BOUND, "green max {mg} at 1 K resolution");
+        assert!(mb < MEASURED_BLUE_BOUND, "blue max {mb} at 1 K resolution");
+    }
+
+    /// What actually happens below the Kim fit's domain, asserted as the artifact it
+    /// is. Two properties matter and both are load-bearing:
+    ///
+    ///  1. The cubic's chromaticity goes non-positive below 1189 K, so the function
+    ///     is outside its published domain there — which is why no divergence bound is
+    ///     asserted over that range.
+    ///  2. Even so the function's OUTPUT stays finite and inside `[0, 1]`. The
+    ///     peak normalisation plus clamp guarantee that, and it is what stops a
+    ///     cross-check-only helper from ever being able to poison the shipped path.
+    #[test]
+    fn planckian_is_outside_its_fit_domain_below_1189_k() {
+        // The artifact itself: chromaticity non-positive somewhere in the band low end.
+        let mut non_positive_found = false;
+        for k in 1_000..=1_200u32 {
+            let t = f64::from(k);
+            let x_c = -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390;
+            let y_c = 3.0817580 * x_c.powi(3) - 5.87338670 * x_c.powi(2) + 3.75112997 * x_c - 0.37001483;
+            if y_c <= 0.0 {
+                non_positive_found = true;
+            }
+            // Safety property: the public function never leaves [0,1] anywhere.
+            let p = planckian_rgb_unit(t);
+            for (n, c) in p.iter().enumerate() {
+                assert!(c.is_finite(), "channel {n} is not finite at {k} K: {c}");
+                assert!((0.0..=1.0).contains(c), "channel {n} = {c} left [0,1] at {k} K");
+            }
+        }
+        assert!(
+            non_positive_found,
+            "the Kim cubic is expected to leave the physical locus below ~1189 K; if a future \\
+             constant change makes that no longer true, revisit the MEASURED_*_BOUND values"
+        );
+        // And the consequence: the raw divergence there saturates, which is exactly why
+        // asserting a bound over this range would be meaningless.
+        let h = helland_rgb_255(1_000.0);
+        let p = planckian_rgb_unit(1_000.0);
+        assert!(
+            (h.0 / 255.0 - p[0]).abs() > 0.99,
+            "at 1000 K the out-of-domain extrapolation saturates red: helland {}, planckian {}",
+            h.0 / 255.0,
+            p[0]
+        );
+        // The shipped path is unaffected: it never calls planckian_rgb_unit.
+        let shipped = TintSpec::kelvin(1_000.0).matrix();
+        assert!(shipped.c.iter().all(|&c| c.is_finite() && c >= 0.0), "the shipped 1000 K tint is a clean band-diagonal");
+        assert_eq!(shipped.c[0], 1.0, "red is pinned at 1.0 at 1000 K");
+        assert_eq!(shipped.c[8], 0.0, "blue is exactly 0 at 1000 K");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q-8's oracle: reviewed .txt goldens the test run CANNOT rewrite
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    /// Golden files live in `tests/fixtures/tint/`. They are `include_str!`-embedded,
+    /// which means the embedding happens at COMPILE time: the test run **cannot
+    /// rewrite the oracle**. An intentional change is therefore a reviewed diff in
+    /// git, sitting next to `docs/color-science.md` where the rationale lives.
+    ///
+    /// This is a deliberately chosen property, not an accident. `insta` 1.49 — the
+    /// obvious alternative — rewrites `.snap` files on mismatch BY DEFAULT, which
+    /// turns a numeric divergence that a human must consciously accept into one the
+    /// test suite approves for itself. For Q-8's oracle that is precisely the wrong
+    /// behaviour: an unexplained colour change must fail loudly.
+    const GOLDEN_1000K: &str = include_str!("../../tests/fixtures/tint/helland_1000k.txt");
+    const GOLDEN_1900K: &str = include_str!("../../tests/fixtures/tint/helland_1900k.txt");
+    const GOLDEN_4500K: &str = include_str!("../../tests/fixtures/tint/helland_4500k.txt");
+    const GOLDEN_6600K: &str = include_str!("../../tests/fixtures/tint/helland_6600k.txt");
+    const GOLDEN_10000K: &str = include_str!("../../tests/fixtures/tint/helland_10000k.txt");
+
+    /// `Mat3`'s derived `Debug` IS the stable serialisation contract, which is why
+    /// `f64`'s shortest-round-trip formatting makes these files deterministic across
+    /// platforms. A different toolchain cannot reformat them.
+    fn dump(m: &Mat3) -> String {
+        format!("{:?}\n", m.c)
+    }
+
+    /// The hand-reviewed default tint. If this one moves, every colour in the product
+    /// has moved, so it is the first golden anyone reads.
+    #[test]
+    fn helland_4500k_matches_golden() {
+        assert_eq!(dump(&TintSpec::kelvin(4500.0).matrix()), GOLDEN_4500K);
+    }
+
+    #[test_case::test_case(1_000.0, GOLDEN_1000K ; "band_low_1000k")]
+    #[test_case::test_case(1_900.0, GOLDEN_1900K ; "helland_blue_zero_branch_1900k")]
+    #[test_case::test_case(4_500.0, GOLDEN_4500K ; "default_4500k")]
+    #[test_case::test_case(6_600.0, GOLDEN_6600K ; "red_green_branch_boundary_6600k")]
+    #[test_case::test_case(10_000.0, GOLDEN_10000K ; "band_high_10000k")]
+    fn helland_goldens_match(kelvin: f64, golden: &str) {
+        assert_eq!(
+            dump(&TintSpec::kelvin(kelvin).matrix()),
+            golden,
+            "{kelvin} K diverged from its reviewed golden - if the change is intended, update \
+             tests/fixtures/tint/helland_{kelvin}k.txt AND docs/color-science.md in the same commit"
+        );
+    }
+
+    /// Every golden is a band-diagonal of non-negative coefficients. This is asserted
+    /// against the EMBEDDED text rather than against the implementation, so the
+    /// property is a claim about the checked-in oracle and not a tautology about the
+    /// code that produced it.
+    #[test]
+    fn every_golden_is_a_non_negative_band_diagonal() {
+        for (kelvin, golden) in [
+            (1_000.0, GOLDEN_1000K),
+            (1_900.0, GOLDEN_1900K),
+            (4_500.0, GOLDEN_4500K),
+            (6_600.0, GOLDEN_6600K),
+            (10_000.0, GOLDEN_10000K),
+        ] {
+            let parsed: Vec<f64> = golden
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|s| s.trim().parse::<f64>().unwrap_or_else(|e| panic!("{kelvin} K golden is unparseable: {e}")))
+                .collect();
+            assert_eq!(parsed.len(), 9, "{kelvin} K golden must have exactly nine coefficients");
+            for (n, &co) in parsed.iter().enumerate() {
+                assert!(co.is_finite(), "{kelvin} K golden coefficient {n} = {co} is not finite");
+                assert!(co >= 0.0, "{kelvin} K golden coefficient {n} = {co} is negative");
+            }
+            assert_eq!(
+                [parsed[1], parsed[2], parsed[3], parsed[5], parsed[6], parsed[7]],
+                [0.0; 6],
+                "{kelvin} K golden is not a band-diagonal"
+            );
+        }
+    }
+
+    /// The two boundary properties the goldens exist to pin, restated so a golden
+    /// edited by hand cannot quietly lose them.
+    #[test]
+    fn goldens_pin_the_helland_branch_boundaries() {
+        // Blue is exactly 0 at both edges of Helland's `t <= 19` zero branch, and
+        // exactly 1 from 6600 K up.
+        for k in [1_000.0_f64, 1_900.0] {
+            assert_eq!(TintSpec::kelvin(k).matrix().c[8], 0.0, "blue must be exactly 0.0 at {k} K");
+        }
+        for k in [6_600.0_f64, 10_000.0] {
+            assert_eq!(TintSpec::kelvin(k).matrix().c[8], 1.0, "blue must be exactly 1.0 at {k} K");
+        }
+        // Red is pinned at exactly 1.0 at and below the 6600 K branch boundary, and
+        // drops above it - the `t <= 66` low branch ends there.
+        for k in [1_000.0_f64, 1_900.0, 4_500.0, 6_600.0] {
+            assert_eq!(TintSpec::kelvin(k).matrix().c[0], 1.0, "red must be exactly 1.0 at {k} K");
+        }
+        assert!(
+            TintSpec::kelvin(10_000.0).matrix().c[0] < 1.0,
+            "red must fall below 1.0 above 6600 K"
         );
     }
 }
