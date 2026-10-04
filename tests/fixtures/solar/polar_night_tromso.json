@@ -1,0 +1,57 @@
+{
+  "request_url": "https://aa.usno.navy.mil/api/rstt/oneday?date=2025-12-21&coords=69.65,18.96&tz=0",
+  "tolerance_seconds": 120,
+  "expected_latitude": 69.65,
+  "expected_longitude": 18.96,
+  "raw_response": {
+    "apiversion": "4.0.1",
+    "geometry": {
+      "coordinates": [
+        18.96,
+        69.65
+      ],
+      "type": "Point"
+    },
+    "properties": {
+      "data": {
+        "closestphase": {
+          "day": 20,
+          "month": 12,
+          "phase": "New Moon",
+          "time": "01:43",
+          "year": 2025
+        },
+        "curphase": "Waxing Crescent",
+        "day": 21,
+        "day_of_week": "Sunday",
+        "fracillum": "2%",
+        "isdst": false,
+        "label": null,
+        "month": 12,
+        "moondata": [
+          {
+            "phen": "Object continuously below the Horizon",
+            "time": null
+          }
+        ],
+        "sundata": [
+          {
+            "phen": "Object continuously below the Horizon",
+            "time": null
+          },
+          {
+            "phen": "Begin Civil Twilight",
+            "time": "08:31"
+          },
+          {
+            "phen": "End Civil Twilight",
+            "time": "12:53"
+          }
+        ],
+        "tz": 0.0,
+        "year": 2025
+      }
+    },
+    "type": "Feature"
+  }
+}

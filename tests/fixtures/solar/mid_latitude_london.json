@@ -1,0 +1,73 @@
+{
+  "request_url": "https://aa.usno.navy.mil/api/rstt/oneday?date=2025-01-01&coords=51.5074,-0.1278&tz=0",
+  "tolerance_seconds": 120,
+  "expected_latitude": 51.5074,
+  "expected_longitude": -0.1278,
+  "raw_response": {
+    "apiversion": "4.0.1",
+    "geometry": {
+      "coordinates": [
+        -0.1278,
+        51.5074
+      ],
+      "type": "Point"
+    },
+    "properties": {
+      "data": {
+        "closestphase": {
+          "day": 30,
+          "month": 12,
+          "phase": "New Moon",
+          "time": "22:27",
+          "year": 2024
+        },
+        "curphase": "Waxing Crescent",
+        "day": 1,
+        "day_of_week": "Wednesday",
+        "fracillum": "3%",
+        "isdst": false,
+        "label": null,
+        "month": 1,
+        "moondata": [
+          {
+            "phen": "Rise",
+            "time": "09:47"
+          },
+          {
+            "phen": "Upper Transit",
+            "time": "13:34"
+          },
+          {
+            "phen": "Set",
+            "time": "17:30"
+          }
+        ],
+        "sundata": [
+          {
+            "phen": "Begin Civil Twilight",
+            "time": "07:26"
+          },
+          {
+            "phen": "Rise",
+            "time": "08:06"
+          },
+          {
+            "phen": "Upper Transit",
+            "time": "12:04"
+          },
+          {
+            "phen": "Set",
+            "time": "16:02"
+          },
+          {
+            "phen": "End Civil Twilight",
+            "time": "16:42"
+          }
+        ],
+        "tz": 0.0,
+        "year": 2025
+      }
+    },
+    "type": "Feature"
+  }
+}
