@@ -39,8 +39,10 @@ mod tests {
     /// A fixed pair of instants to test the boundaries against. Exact coordinates do
     /// not matter here — `phase_at` never looks at a calendar, only at two instants —
     /// so using round numbers keeps the expected values readable.
-    const RISE_S: i64 = 8 * 3600;
-    const SET_S: i64 = 16 * 3600;
+    const RISE_HOUR: i64 = 8;
+    const SET_HOUR: i64 = 16;
+    const RISE_S: i64 = RISE_HOUR * 3600;
+    const SET_S: i64 = SET_HOUR * 3600;
 
     fn base() -> DateTime<Utc> {
         DateTime::from_timestamp(1_735_689_600, 0).expect("2025-01-01T00:00:00Z is representable")
@@ -82,7 +84,7 @@ mod tests {
         assert_eq!(phase_at(at(23 * 3600), rise(), set()), Phase::Night, "well after sunset");
         // And a full sweep of the interior is Day with no hole in the middle.
         for hour in 0..24 {
-            let want = if hour >= 8 && hour < 16 { Phase::Day } else { Phase::Night };
+            let want = if (RISE_HOUR..SET_HOUR).contains(&hour) { Phase::Day } else { Phase::Night };
             assert_eq!(phase_at(at(hour * 3600), rise(), set()), want, "at hour {hour}");
         }
     }

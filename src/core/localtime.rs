@@ -48,20 +48,20 @@ use crate::core::engine::Notice;
 /// — there is no `f64` anywhere in this type. This is the failure mode plan 01-03
 /// warns about: a missing derive on a contained type is a compile error three files
 /// away from the cause.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DstResolutionPolicy {
     EarlierOnAmbiguous,
     LaterOnAmbiguous,
     /// CONTEXT: "Default policy for a spring-forward gap: **first valid instant
     /// after the gap**." Also applied to an *ambiguous* time, where it means the
     /// LATER instant — see [`LocalTimeResolution::choose`].
+    ///
+    /// ⚠️ The `Default` impl is derived with `#[default]` rather than written out. The
+    /// plan spells an explicit `impl Default`, which clippy rejects as
+    /// `derivable_impls`; the two are behaviourally identical and this is the form the
+    /// linter wants.
+    #[default]
     FirstValidAfterGap,
-}
-
-impl Default for DstResolutionPolicy {
-    fn default() -> Self {
-        DstResolutionPolicy::FirstValidAfterGap
-    }
 }
 
 /// What a local wall-clock time actually resolved to.
@@ -225,7 +225,7 @@ fn find_transition<Tz: TimeZone>(
         let mut c = from;
         // Up to +/- 48 h at a 30 min step.
         for _ in 0..96 {
-            c = c + step;
+            c += step;
             if offset_secs(tz, c) != base {
                 let lo = prev.min(c);
                 let hi = prev.max(c);
@@ -278,8 +278,6 @@ fn gap_bracket<Tz: TimeZone>(local: NaiveDateTime, tz: &Tz) -> (DateTime<Utc>, D
         None => (start, start),
     }
 }
-
-#[cfg(test)]
 
 #[cfg(test)]
 mod tests {
