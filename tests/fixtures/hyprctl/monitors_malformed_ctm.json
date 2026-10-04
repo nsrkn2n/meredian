@@ -1,0 +1,17 @@
+[
+  {
+    "id": 0,
+    "name": "DP-1",
+    "description": "Dell Inc. Dell AW3423DW #tBwzGDAYARAZ",
+    "make": "Dell Inc.",
+    "model": "Dell AW3423DW",
+    "width": 3440,
+    "height": 1440,
+    "x": 0,
+    "y": 0,
+    "scale": 1.0,
+    "disabled": false,
+    "mirrorOf": "none",
+    "ctm": [1.0, 0.0, 0.0, 0.0, 0.69921875, 0.0, 0.0, 0.0]
+  }
+]

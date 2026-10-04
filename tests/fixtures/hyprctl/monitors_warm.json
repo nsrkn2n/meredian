@@ -1,0 +1,74 @@
+[
+  {
+    "id": 0,
+    "name": "eDP-1",
+    "description": "Lenovo Group Limited - 0x40BA - eDP-1",
+    "make": "Lenovo Group Limited",
+    "model": "0x40BA",
+    "serial": "#L0V0N0",
+    "width": 2560,
+    "height": 1600,
+    "refreshRate": 60.0,
+    "x": 0,
+    "y": 0,
+    "scale": 1.0,
+    "transform": 0,
+    "focused": true,
+    "dpmsStatus": true,
+    "vrr": false,
+    "disabled": false,
+    "mirrorOf": "none",
+    "availableModes": [
+      "2560x1600@60.00Hz"
+    ],
+    "ctm": [1.0, 0.0, 0.0, 0.0, 0.69921875, 0.0, 0.0, 0.0, 0.44921875]
+  },
+  {
+    "id": 1,
+    "name": "DP-2",
+    "description": "Dell Inc. Dell AW3423DW #tBwzGDAYARAZ",
+    "make": "Dell Inc.",
+    "model": "Dell AW3423DW",
+    "serial": "#tBwzGDAYARAZ",
+    "width": 3440,
+    "height": 1440,
+    "refreshRate": 174.96001,
+    "x": 2560,
+    "y": 0,
+    "scale": 1.0,
+    "transform": 0,
+    "focused": false,
+    "dpmsStatus": true,
+    "vrr": true,
+    "disabled": false,
+    "mirrorOf": "none",
+    "availableModes": [
+      "3440x1440@174.96Hz"
+    ],
+    "ctm": [1.0, 0.0, 0.0, 0.0, 0.69921875, 0.0, 0.0, 0.0, 0.44921875]
+  },
+  {
+    "id": 2,
+    "name": "DP-3",
+    "description": "Stale Inc. Never Lit #D1aD",
+    "make": "Stale Inc.",
+    "model": "Never Lit",
+    "serial": "#D1aD",
+    "width": 1280,
+    "height": 1024,
+    "refreshRate": 60.0,
+    "x": 0,
+    "y": 0,
+    "scale": 1.0,
+    "transform": 0,
+    "focused": false,
+    "dpmsStatus": false,
+    "vrr": false,
+    "disabled": true,
+    "mirrorOf": "none",
+    "availableModes": [
+      "1280x1024@60.00Hz"
+    ],
+    "ctm": [1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.125]
+  }
+]
