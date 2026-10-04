@@ -1109,7 +1109,9 @@ mod tests {
     #[ignore = "needs a live Wayland compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
     fn version_range_negotiation_takes_the_lower_of_requested_and_advertised() {
         let session = live::session_or_panic("version negotiation");
-        let advertised = find_global(&session.list, "wl_output").map(|g| g.version).unwrap();
+        let advertised = find_global(&session.list, "wl_output")
+            .map(|g| g.version)
+            .unwrap();
         assert_eq!(advertised, 4, "niri advertises wl_output v4");
 
         let at_max = live::bind_verdict(&session, live::BindState::default(), 1..=4)
@@ -1121,5 +1123,394 @@ mod tests {
         assert_eq!(at_one, 1, "the lower of requested and advertised wins");
 
         println!("wl_output v4: 1..=4 -> v{at_max}, 1..=1 -> v{at_one}");
+    }
+}
+
+/// Gap 4 — the spawn-a-JSON-process path, exercised against niri instead of hyprctl.
+///
+/// `hyprctl` is NOT installed on this machine and the compositor is niri, so this module
+/// cannot validate hyprctl's schema and does not pretend to. What it DOES establish is the
+/// half of `MonitorInspector` that has nothing to do with hyprctl's field names: spawn a
+/// compositor IPC binary, capture stdout, parse it as JSON, and get a per-output record.
+///
+/// The error taxonomy is modelled on what 02-04 says `InspectError` needs — distinct
+/// variants for "not installed" vs "would not run" vs "printed something unparseable" —
+/// because that distinction is the part a different program name does not change.
+#[cfg(test)]
+pub mod ipc {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    /// The seven fields `ObservedMonitor` (plan 02-04) requires from `hyprctl monitors -j`.
+    /// Spelled out here so the overlap against any real payload is computed, not asserted
+    /// from memory.
+    pub const OBSERVED_MONITOR_FIELDS: &[&str] = &[
+        "id",
+        "name",
+        "make",
+        "model",
+        "description",
+        "disabled",
+        "ctm",
+    ];
+
+    /// The DISTINCT failure modes 02-04 must keep apart. Four variants, because "hyprctl is
+    /// not installed" is a different user problem from "hyprctl printed something this
+    /// version cannot read".
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum SpawnError {
+        /// The binary is not on `PATH`. Not a meredian bug and not a verdict.
+        NotFound { program: String },
+        /// Spawned, but exited non-zero.
+        Failed { program: String, code: Option<i32> },
+        /// Ran and succeeded, but stdout was not UTF-8.
+        NotUtf8 { program: String },
+    }
+
+    impl std::fmt::Display for SpawnError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                SpawnError::NotFound { program } => {
+                    write!(f, "{program}: not found on PATH")
+                }
+                SpawnError::Failed { program, code } => {
+                    write!(f, "{program}: exited with {code:?}")
+                }
+                SpawnError::NotUtf8 { program } => {
+                    write!(f, "{program}: stdout was not valid UTF-8")
+                }
+            }
+        }
+    }
+
+    /// ONE spawn. Never per tick — the same discipline 02-04 mandates for `hyprctl`.
+    pub fn run_json(program: &str, args: &[&str]) -> Result<String, SpawnError> {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => SpawnError::NotFound {
+                    program: program.to_string(),
+                },
+                // Everything else (permissions, ENOEXEC, EACCES) is "would not run", which
+                // is a different problem from "not installed".
+                _ => SpawnError::Failed {
+                    program: program.to_string(),
+                    code: None,
+                },
+            })?;
+        if !out.status.success() {
+            return Err(SpawnError::Failed {
+                program: program.to_string(),
+                code: out.status.code(),
+            });
+        }
+        String::from_utf8(out.stdout).map_err(|_| SpawnError::NotUtf8 {
+            program: program.to_string(),
+        })
+    }
+
+    /// What shape the payload turned out to have. Kept as a VALUE, not a panic, so both
+    /// shapes can be asserted on the same terms.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Shape {
+        /// An object keyed by connector, as `niri msg -j outputs` emits.
+        ObjectKeyedByConnector,
+        /// An array of monitor objects, as `hyprctl monitors -j` is documented to emit.
+        ArrayOfMonitors,
+        /// Valid JSON, but neither shape.
+        Other,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Listing {
+        pub shape: Shape,
+        /// One entry per output. For the object shape, the connector names.
+        pub entries: Vec<String>,
+        /// The union of field names seen on the first entry.
+        pub fields: BTreeSet<String>,
+        pub bytes: usize,
+    }
+
+    /// The ONE fact that decides whether a payload can drive a read-back: does it carry
+    /// `ctm`? Everything else in `ObservedMonitor` is cosmetic by comparison — BACKEND-9's
+    /// whole point is confirming the compositor's own CTM state.
+    pub fn carries_ctm(listing: &Listing) -> bool {
+        listing.fields.contains("ctm")
+    }
+
+    /// Which of `ObservedMonitor`'s required fields this payload actually supplies.
+    pub fn overlap(listing: &Listing) -> Vec<&'static str> {
+        OBSERVED_MONITOR_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| listing.fields.contains(*f))
+            .collect()
+    }
+
+    pub fn missing(listing: &Listing) -> Vec<&'static str> {
+        OBSERVED_MONITOR_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| !listing.fields.contains(*f))
+            .collect()
+    }
+
+    pub fn parse_listing(raw: &str) -> Result<Listing, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|err| format!("invalid JSON: {err}"))?;
+        match value {
+            serde_json::Value::Object(map) => {
+                let entries: Vec<String> = map.keys().cloned().collect();
+                let mut fields = BTreeSet::new();
+                // Union across outputs: a compositor that reports `ctm` on one monitor and
+                // not another must not read as "the payload has no ctm".
+                for v in map.values() {
+                    if let Some(obj) = v.as_object() {
+                        for k in obj.keys() {
+                            fields.insert(k.clone());
+                        }
+                    }
+                }
+                Ok(Listing {
+                    shape: Shape::ObjectKeyedByConnector,
+                    entries,
+                    fields,
+                    bytes: raw.len(),
+                })
+            }
+            serde_json::Value::Array(items) => {
+                // An array is only "an array of monitors" if every entry IS an object. An
+                // array of arrays, or of strings, must not be mislabelled: the shape name
+                // is what a caller switches on, so a wrong one sends it down the wrong
+                // parse path. Caught by `ipc_parser_refuses_to_invent_a_shape`.
+                if !items.iter().all(|v| v.is_object()) {
+                    return Ok(Listing {
+                        shape: Shape::Other,
+                        entries: Vec::new(),
+                        fields: BTreeSet::new(),
+                        bytes: raw.len(),
+                    });
+                }
+                let mut fields = BTreeSet::new();
+                for v in &items {
+                    if let Some(obj) = v.as_object() {
+                        for k in obj.keys() {
+                            fields.insert(k.clone());
+                        }
+                    }
+                }
+                Ok(Listing {
+                    shape: Shape::ArrayOfMonitors,
+                    entries: (0..items.len()).map(|i| i.to_string()).collect(),
+                    fields,
+                    bytes: raw.len(),
+                })
+            }
+            _ => Ok(Listing {
+                shape: Shape::Other,
+                entries: Vec::new(),
+                fields: BTreeSet::new(),
+                bytes: raw.len(),
+            }),
+        }
+    }
+
+    /// The exact bytes `niri msg -j outputs` printed on this machine, recorded so the live
+    /// test's shape assertions have a checked-in reference and so a human can diff a future
+    /// run against it. Trimmed of nothing — this is verbatim.
+    pub const NIRI_OUTPUTS_SAMPLE: &str = r#"{"eDP-1":{"name":"eDP-1","make":"Lenovo Group Limited","model":"0x40BA","serial":null,"physical_size":[340,190],"modes":[{"width":1920,"height":1080,"refresh_rate":60030,"is_preferred":true}],"current_mode":0,"is_custom_mode":false,"vrr_supported":true,"vrr_enabled":false,"logical":{"x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":"Normal"},"max_bpc":16}}"#;
+
+    /// The shape `hyprctl monitors -j` is DOCUMENTED to emit — unverified on this machine,
+    /// since hyprctl is not installed. Kept beside `NIRI_OUTPUTS_SAMPLE` so the two shapes
+    /// are compared as data rather than as recollection.
+    pub const HYPRCTL_MONITORS_DOCUMENTED_SAMPLE: &str = r#"[{"id":0,"name":"DP-1","make":"Dell Inc.","model":"DELL U2720Q","description":"DELL U2720Q","width":3840,"height":2160,"refreshRate":60.0,"x":0,"y":0,"active":true,"disabled":false,"transform":0,"scale":1.0,"mirrorOf":"none","ctm":[1,0,0,0,1,0,0,0,1]}]"#;
+}
+#[cfg(all(test, feature = "backend-hyprland"))]
+mod ipc_tests {
+    use super::ipc;
+    use std::process::Command;
+
+    // ───────────────── Gap 4: spawn-and-parse-a-JSON-process ─────────────────
+    //
+    // Pure-parser tests run with no process and no compositor, so the parsing half is
+    // verifiable here and now. The spawn half is one `#[ignore]`d live test.
+
+    /// The parser must distinguish the two shapes by MEASUREMENT, because they are not
+    /// interchangeable: one is an object keyed by connector, the other an array.
+    #[test]
+    fn ipc_parser_tells_the_two_documented_shapes_apart() {
+        let niri = ipc::parse_listing(ipc::NIRI_OUTPUTS_SAMPLE).expect("sample is valid JSON");
+        assert_eq!(niri.shape, ipc::Shape::ObjectKeyedByConnector);
+        assert_eq!(niri.entries, vec!["eDP-1".to_string()]);
+
+        let hypr = ipc::parse_listing(ipc::HYPRCTL_MONITORS_DOCUMENTED_SAMPLE)
+            .expect("documented sample is valid JSON");
+        assert_eq!(hypr.shape, ipc::Shape::ArrayOfMonitors);
+        assert_eq!(hypr.entries, vec!["0".to_string()]);
+
+        // And they are NOT the same payload: only the hyprctl-shaped one carries `ctm`.
+        assert!(
+            !ipc::carries_ctm(&niri),
+            "niri's payload must not be credited with a ctm field it does not have"
+        );
+        assert!(ipc::carries_ctm(&hypr));
+    }
+
+    /// THE MEASURED OVERLAP, pinned as an assertion about reality.
+    ///
+    /// This is the honest core of Gap 4: niri's real output satisfies 3 of the 7 fields
+    /// `ObservedMonitor` needs, and the one that decides read-back — `ctm` — is absent.
+    /// If a future niri grows a colour-management field, this test goes red and a human
+    /// gets told, rather than the gap silently closing itself.
+    #[test]
+    fn niri_output_overlaps_only_three_of_seven_observed_monitor_fields() {
+        let niri = ipc::parse_listing(ipc::NIRI_OUTPUTS_SAMPLE).expect("valid JSON");
+        assert_eq!(
+            ipc::overlap(&niri),
+            vec!["name", "make", "model"],
+            "niri supplies name/make/model and nothing else meredian needs"
+        );
+        assert_eq!(
+            ipc::missing(&niri),
+            vec!["id", "description", "disabled", "ctm"],
+            "id, description, disabled and ctm are absent from niri's payload"
+        );
+        assert_eq!(ipc::overlap(&niri).len(), 3);
+        assert_eq!(ipc::OBSERVED_MONITOR_FIELDS.len(), 7);
+
+        // The documented hyprctl shape, for contrast, covers all seven.
+        let hypr = ipc::parse_listing(ipc::HYPRCTL_MONITORS_DOCUMENTED_SAMPLE).expect("valid JSON");
+        assert_eq!(ipc::overlap(&hypr).len(), 7);
+        assert!(ipc::missing(&hypr).is_empty());
+    }
+
+    /// A payload that is valid JSON but neither shape must be classified, not guessed at.
+    #[test]
+    fn ipc_parser_refuses_to_invent_a_shape() {
+        for (raw, why) in [
+            ("42", "a bare number"),
+            ("\"outputs\"", "a bare string"),
+            ("null", "null"),
+            ("[[1,2],[3,4]]", "an array of arrays"),
+        ] {
+            let listing = ipc::parse_listing(raw).unwrap_or_else(|e| panic!("{why}: {e}"));
+            assert_eq!(listing.shape, ipc::Shape::Other, "{why}");
+            assert!(listing.entries.is_empty(), "{why}");
+        }
+    }
+
+    /// Malformed output is a distinct, nameable failure — the third `SpawnError` shape 02-04
+    /// must keep separate from "not installed".
+    #[test]
+    fn ipc_parser_reports_invalid_json_as_such() {
+        let err = ipc::parse_listing("{not json").expect_err("must not parse");
+        assert!(err.starts_with("invalid JSON:"), "got: {err}");
+        // Truncated output — the classic half-flushed pipe — must not parse either.
+        assert!(ipc::parse_listing(r#"{"eDP-1":{"name":"eDP""#).is_err());
+    }
+
+    /// The field union spans every entry, so a payload carrying `ctm` on ONE monitor is not
+    /// misread as a payload with no `ctm`.
+    #[test]
+    fn ipc_field_union_spans_all_entries() {
+        let raw =
+            r#"{"DP-1":{"name":"DP-1","ctm":[1,0,0,0,1,0,0,0,1]},"HDMI-A-1":{"name":"HDMI-A-1"}}"#;
+        let listing = ipc::parse_listing(raw).expect("valid JSON");
+        assert_eq!(listing.entries.len(), 2);
+        assert!(ipc::carries_ctm(&listing));
+        assert!(listing.fields.contains("name"));
+        assert!(listing.fields.contains("ctm"));
+    }
+
+    /// Missing binary and non-zero exit are DIFFERENT problems, and the taxonomy says so.
+    #[test]
+    fn ipc_spawn_distinguishes_missing_from_failed() {
+        let missing = ipc::run_json("meredian-no-such-json-program", &["-j"])
+            .expect_err("a program that does not exist cannot succeed");
+        assert_eq!(
+            missing,
+            ipc::SpawnError::NotFound {
+                program: "meredian-no-such-json-program".to_string()
+            }
+        );
+        assert!(missing.to_string().contains("not found on PATH"));
+
+        // A real binary that exits non-zero must be a DIFFERENT variant.
+        let failed = ipc::run_json("false", &[]).expect_err("`false` exits 1");
+        assert!(
+            matches!(failed, ipc::SpawnError::Failed { .. }),
+            "expected Failed, got {failed:?}"
+        );
+        assert!(!failed.to_string().contains("not found"));
+
+        // And a real success is a real success.
+        let ok = ipc::run_json("true", &[]).expect("`true` exits 0");
+        assert!(ok.is_empty());
+    }
+
+    /// THE LIVE SPAWN. Does the binary exist, does it reach the compositor, does it emit
+    /// parseable JSON?
+    ///
+    /// `#[ignore]`d for the same reason as the Wayland tests: cargo reports `ignored`
+    /// rather than a fake pass, and an opted-in run against a stopped compositor fails
+    /// loudly. `niri msg` reaches the compositor over `NIRI_SOCKET` rather than
+    /// `WAYLAND_DISPLAY`, so "niri is running" and "a Wayland client can connect" are
+    /// separate facts and this one only needs the former.
+    #[test]
+    #[ignore = "needs a live niri compositor; run: cargo test -p meredian --bin meredian-spike -- --ignored"]
+    fn ipc_niri_msg_outputs_spawns_and_emits_parseable_json() {
+        // Step 1: does it exist? Recorded, not asserted, because a machine without niri is
+        // a legitimate environment and this gap is an ATTEMPT.
+        let probe = Command::new("niri").arg("--version").output();
+        let version = match probe {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            Err(err) => panic!("LIVE IPC CHECK COULD NOT RUN: cannot spawn `niri`: {err}"),
+        };
+        println!("niri --version -> {version}");
+
+        // Step 2: plain (non-JSON) output, so both modes are on the record.
+        let plain = ipc::run_json("niri", &["msg", "outputs"]).unwrap_or_else(|e| {
+            panic!("LIVE IPC CHECK COULD NOT RUN: `niri msg outputs` failed: {e}")
+        });
+        assert!(
+            plain.contains("Current mode"),
+            "expected human-readable output, got: {plain}"
+        );
+        println!("niri msg outputs -> {} bytes, human-readable", plain.len());
+
+        // Step 3: THE PATH THAT MATTERS — one spawn, capture stdout, parse JSON.
+        let raw = ipc::run_json("niri", &["msg", "-j", "outputs"]).unwrap_or_else(|e| {
+            panic!("LIVE IPC CHECK COULD NOT RUN: `niri msg -j outputs` failed: {e}")
+        });
+        println!("niri msg -j outputs -> {} bytes of JSON", raw.len());
+
+        let listing = ipc::parse_listing(&raw).expect("niri's JSON must parse");
+        assert_eq!(
+            listing.shape,
+            ipc::Shape::ObjectKeyedByConnector,
+            "measured on this machine: niri emits an object keyed by connector"
+        );
+        assert!(
+            !listing.entries.is_empty(),
+            "the compositor reported no outputs, so the IPC path proved nothing"
+        );
+        println!("connectors: {:?}", listing.entries);
+
+        // Step 4: the honest boundary. This proves the MECHANISM and refutes the schema.
+        assert!(
+            !ipc::carries_ctm(&listing),
+            "MEASURED: niri emits no ctm field, so this CANNOT validate hyprctl's schema"
+        );
+        println!(
+            "ObservedMonitor field overlap: {:?} (missing {:?})",
+            ipc::overlap(&listing),
+            ipc::missing(&listing)
+        );
+        assert_eq!(
+            ipc::overlap(&listing).len(),
+            3,
+            "MEASURED: exactly name/make/model overlap on niri"
+        );
     }
 }
