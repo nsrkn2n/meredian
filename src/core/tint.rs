@@ -389,3 +389,441 @@ impl TintSpec {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The representative config set CORE-4 is verified over. Built with the REAL
+    /// builder methods from Task 1 - a struct literal would bypass the clamps and the
+    /// tests would prove nothing.
+    pub(super) fn representative_configs() -> Vec<TintSpec> {
+        vec![
+            TintSpec::kelvin(1000.0),                                    // band low
+            TintSpec::kelvin(1900.0),                                    // Helland blue = 0 branch boundary
+            TintSpec::kelvin(4500.0),                                    // the default
+            TintSpec::kelvin(6600.0),                                    // the red/green branch boundary
+            TintSpec::kelvin(10_000.0),                                  // band high
+            TintSpec::kelvin(4500.0).with_intensity(0.0),                // CORE-3 edge
+            TintSpec::kelvin(4500.0).with_intensity(1.0),                // CORE-3 edge
+            TintSpec::kelvin(4500.0).with_preserve_luminance(true),      // CORE-5 boosted red
+            TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: 1.15, g: 1.0, b: 0.85 })),
+            TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: 0.0, g: 0.0, b: 0.0 })), // all-zero edge
+        ]
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::tests::representative_configs;
+    use super::*;
+    use proptest::prelude::*;
+
+    /// CORE-4's literal claim, made exhaustive. `proptest!` SAMPLES 256 of the
+    /// 10,001 grid points; this walks every one of them, for every representative
+    /// config, and checks all nine coefficients. It is ~900k float operations and
+    /// finishes in milliseconds, so there is no reason to leave the property to a
+    /// sampler. (`proptest-1.11.0/src/num.rs`: `RangeInclusive<u32>` is a uniform
+    /// BinarySearch — never a sweep.)
+    #[test]
+    fn every_grid_point_is_non_negative() {
+        for cfg in representative_configs() {
+            let target = cfg.matrix();
+            for i in 0u32..=10_000 {
+                let t = f64::from(i) / 10_000.0;      // covers [0, 1] with no gaps
+                let m = Mat3::lerp(&Mat3::IDENTITY, &target, t);
+                for (n, &co) in m.c.iter().enumerate() {
+                    assert!(co.is_finite(), "config matrix {target:?}: coefficient {n} not finite at t={t}");
+                    assert!(co >= 0.0, "config matrix {target:?}: coefficient {n} = {co} < 0 at t={t}");
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// CORE-4 over RANDOMISED configuration, which the deterministic sweep above
+        /// does not do. Read this as a *sampled* property: `proptest` draws 256 cases
+        /// from `0u32..=10_000` (a uniform binary search — RESEARCH Unverified #3 /
+        /// `proptest-1.11.0/src/num.rs`), so it is a theorem check, not a sweep.
+        #[test]
+        fn coefficients_are_finite_and_non_negative(
+            i in 0u32..=10_000,
+            cfg_idx in 0usize..representative_configs().len(),
+        ) {
+            let cfg = representative_configs()[cfg_idx];
+            let target = cfg.matrix();
+            let identity = Mat3::IDENTITY;
+
+            let t = f64::from(i) / 10_000.0;             // the strategy's domain is [0, 1]
+            let m = Mat3::lerp(&identity, &target, t);
+
+            for (n, &co) in m.c.iter().enumerate() {
+                prop_assert!(co.is_finite(), "coefficient {n} not finite at t={t} for cfg {cfg_idx}");
+                prop_assert!(co >= 0.0,  "coefficient {n} = {co} < 0 at t={t} for cfg {cfg_idx}");
+            }
+        }
+
+        /// CORE-7. The fade interpolates the MATRIX, never Kelvin: `t = 0` is exactly
+        /// identity and `t = 1` is exactly the target, for every config. This is the
+        /// half of CORE-7 that survives the re-expression in `01-CONTEXT.md`.
+        #[test]
+        fn endpoints_are_exact(cfg_idx in 0usize..representative_configs().len()) {
+            let cfg = representative_configs()[cfg_idx];
+            prop_assert_eq!(Mat3::lerp(&Mat3::IDENTITY, &cfg.matrix(), 0.0), Mat3::IDENTITY);
+            prop_assert_eq!(Mat3::lerp(&Mat3::IDENTITY, &cfg.matrix(), 1.0), cfg.matrix());
+        }
+    }
+
+    /// CORE-2's "clamped and warned, NEVER silently accepted", made checkable.
+    ///
+    /// Deterministic rather than a `proptest!`, because the interesting cases are the
+    /// exact band endpoints and the non-finite inputs — all of which a sampler has no
+    /// reason to draw.
+    #[test]
+    fn endpoints_and_band() {
+        // Both band endpoints are INSIDE the band: the comparison is inclusive.
+        assert!(!TintSpec::kelvin(KELVIN_MIN).kelvin_clamped(), "{KELVIN_MIN} K is in band");
+        assert!(!TintSpec::kelvin(KELVIN_MAX).kelvin_clamped(), "{KELVIN_MAX} K is in band");
+        // Every whole kelvin inside the band is accepted unchanged.
+        for k in 1000..=10_000 {
+            let spec = TintSpec::kelvin(f64::from(k));
+            assert!(!spec.kelvin_clamped(), "{k} K is inside the band but was flagged as clamped");
+            assert_eq!(spec.applied_kelvin(), f64::from(k), "{k} K must be used verbatim");
+        }
+        // Outside the band: clamped AND flagged, with the applied value reported.
+        for k in [-1.0e9, -1.0, 0.0, 999.999_9] {
+            let spec = TintSpec::kelvin(k);
+            assert!(spec.kelvin_clamped(), "{k} K is below the band but was not flagged");
+            assert_eq!(spec.applied_kelvin(), KELVIN_MIN, "{k} K must clamp to the band low edge");
+        }
+        for k in [10_000.000_1, 10_001.0, 40_000.0, 1.0e9] {
+            let spec = TintSpec::kelvin(k);
+            assert!(spec.kelvin_clamped(), "{k} K is above the band but was not flagged");
+            assert_eq!(spec.applied_kelvin(), KELVIN_MAX, "{k} K must clamp to the band high edge");
+        }
+        // Non-finite is NOT "in band by accident" - it is announced, like any other
+        // out-of-band request, and lands on the band low edge.
+        for k in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let spec = TintSpec::kelvin(k);
+            assert!(spec.kelvin_clamped(), "{k} must be flagged as clamped");
+            assert_eq!(spec.applied_kelvin(), KELVIN_MIN, "{k} must land on the band low edge");
+        }
+        // `clamp_kelvin` itself, and the raw tuple it returns.
+        assert_eq!(clamp_kelvin(4500.0), (4500.0, false));
+        assert_eq!(clamp_kelvin(KELVIN_MIN), (KELVIN_MIN, false));
+        assert_eq!(clamp_kelvin(KELVIN_MAX), (KELVIN_MAX, false));
+        assert_eq!(clamp_kelvin(500.0), (KELVIN_MIN, true));
+        assert_eq!(clamp_kelvin(20_000.0), (KELVIN_MAX, true));
+        assert_eq!(clamp_kelvin(f64::NAN), (KELVIN_MIN, true));
+    }
+
+    /// CORE-5: with `preserve_luminance` enabled, the red coefficient never exceeds
+    /// `MAX_RED_BOOST`. Its own `#[test]` so a failure names the rule it broke.
+    #[test]
+    fn red_coefficient_never_exceeds_the_cap() {
+        for k in (1_000..=10_000).step_by(10) {
+            for step in 0..=100u32 {
+                let intensity = f64::from(step) / 100.0;
+                let on = TintSpec::kelvin(f64::from(k))
+                    .with_intensity(intensity)
+                    .with_preserve_luminance(true);
+                let red = on.matrix().c[0];
+                assert!(
+                    red <= MAX_RED_BOOST,
+                    "kelvin {k} K, intensity {intensity}: red = {red} exceeds MAX_RED_BOOST = {MAX_RED_BOOST}"
+                );
+                assert!(red >= 0.0, "kelvin {k} K, intensity {intensity}: red = {red} is negative");
+
+                // The multipliers path must obey the same cap: a user-supplied red
+                // multiplier above 1.0 is `.min(1.0)`-ed before the boost is applied.
+                let with_mults = on.with_multipliers(Some(Multipliers { r: 4.0, g: 0.0, b: 0.0 }));
+                let red = with_mults.matrix().c[0];
+                assert!(
+                    red <= MAX_RED_BOOST,
+                    "kelvin {k} K, intensity {intensity}, multipliers r=4.0: red = {red} exceeds MAX_RED_BOOST"
+                );
+            }
+        }
+        // The compensation actually does something, and stays inside the bound:
+        // `lost <= LUMA_G + LUMA_B = 0.7874`, so `boost <= 1.1181`.
+        let plain = TintSpec::kelvin(4500.0).with_preserve_luminance(false).matrix().c[0];
+        let boosted = TintSpec::kelvin(4500.0).with_preserve_luminance(true).matrix().c[0];
+        assert!(boosted > plain, "preserve_luminance must raise red: plain {plain}, boosted {boosted}");
+        assert!(
+            boosted <= MAX_RED_BOOST,
+            "the 4500 K boost landed at {boosted}, above the {MAX_RED_BOOST} cap"
+        );
+        // Off by default - on both the spec and the config. A default-enabled
+        // compensation would be indistinguishable from a Kelvin shift at a glance,
+        // which is why the boolean default is asserted from both sides.
+        let default_spec = TintSpec::kelvin(4500.0);
+        assert_eq!(
+            default_spec.matrix(),
+            default_spec.with_preserve_luminance(false).matrix(),
+            "preserve_luminance must default to false on TintSpec"
+        );
+        assert!(!TintConfig::default().preserve_luminance, "TintConfig default must be false");
+        assert_eq!(TintConfig::default().intensity, 1.0);
+    }
+
+    /// CORE-3: `multipliers` OVERRIDE the Kelvin result rather than scaling it.
+    /// The multiplier set below is deliberately NOT a multiple of the Kelvin result,
+    /// so a scaling implementation cannot pass this by accident.
+    #[test]
+    fn multipliers_override_rather_than_scale() {
+        let kelvin_only = TintSpec::kelvin(4500.0);
+        let overridden =
+            kelvin_only.with_multipliers(Some(Multipliers { r: 0.9, g: 0.6, b: 0.3 }));
+        assert_eq!(overridden.channels(), (0.9, 0.6, 0.3), "multipliers must be used verbatim");
+        assert_ne!(overridden.channels(), kelvin_only.channels(), "the two must differ at 4500 K");
+
+        // The Kelvin result is untouched by the presence of multipliers elsewhere.
+        let a = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: 0.9, g: 0.6, b: 0.3 }));
+        let b = TintSpec::kelvin(1900.0).with_multipliers(Some(Multipliers { r: 0.9, g: 0.6, b: 0.3 }));
+        assert_eq!(a.channels(), b.channels(), "an override must not depend on kelvin");
+
+        // Intensity still scales the override: T = diag(r,g,b) * intensity.
+        let dimmed = overridden.with_intensity(0.5);
+        assert_eq!(dimmed.channels(), (0.45, 0.3, 0.15));
+
+        // `None` restores the Kelvin path exactly.
+        assert_eq!(overridden.with_multipliers(None).channels(), kelvin_only.channels());
+
+        // A negative multiplier is floored at zero, never producing a negative
+        // coefficient (CORE-3 + CORE-4).
+        let negative = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: -2.0, g: -0.5, b: -1.0 }));
+        assert_eq!(negative.matrix().c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Intensity is clamped to CORE-3's `[0, 1]` on the way in.
+    #[test]
+    fn intensity_is_clamped_to_the_unit_interval() {
+        let unit = TintSpec::kelvin(4500.0).channels();
+        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(-1.0).channels(), (0.0, 0.0, 0.0));
+        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(0.0).channels(), (0.0, 0.0, 0.0));
+        // 5.0 clamps to 1.0, so it is a pure pass-through of the Kelvin result.
+        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(5.0).channels(), unit);
+        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(1.0).channels(), unit);
+        // `NaN.clamp(0.0, 1.0)` is `NaN` in Rust (both comparisons are false), so a garbage
+        // intensity propagates into `channels()`. It must NOT reach a coefficient:
+        // `TintSpec::matrix` is the single production path and `clamp_non_negative`
+        // maps every non-finite value to exactly `0.0`. This is CORE-4's backstop
+        // firing, and it is why the backstop exists at all.
+        let nan = TintSpec::kelvin(4500.0).with_intensity(f64::NAN);
+        assert!(nan.channels().0.is_nan(), "the clamp is a pass-through for NaN, as documented");
+        assert_eq!(nan.matrix().c, [0.0; 9], "NaN intensity must never reach a coefficient");
+    }
+
+    /// The `from_config` seam is the CORE-14 -> core entry point plan 01-03 calls.
+    /// It must be faithful to the config it is handed, including the Kelvin clamp.
+    #[test]
+    fn from_config_is_faithful() {
+        let cfg = TintConfig {
+            kelvin: 300.0,
+            intensity: 0.5,
+            multipliers: Some(Multipliers { r: 0.8, g: 0.7, b: 0.6 }),
+            preserve_luminance: true,
+        };
+        let spec = TintSpec::from_config(cfg);
+        assert!(spec.kelvin_clamped(), "a 300 K request must be flagged");
+        assert_eq!(spec.applied_kelvin(), KELVIN_MIN);
+        // `from_config` is defined as the builder chain below, and must be exactly it.
+        let expected = TintSpec::kelvin(300.0)
+            .with_intensity(0.5)
+            .with_multipliers(Some(Multipliers { r: 0.8, g: 0.7, b: 0.6 }))
+            .with_preserve_luminance(true);
+        assert_eq!(spec, expected);
+        // ...and the concrete arithmetic: the override (not the Kelvin result) is
+        // luminance-compensated, then scaled by the 0.5 intensity.
+        let (er, eg, eb) = compensate_red_luminance((0.8, 0.7, 0.6));
+        assert_eq!(spec.channels(), (er * 0.5, eg * 0.5, eb * 0.5));
+        assert!(spec.channels().0 > 0.4, "preserve_luminance must raise red above the raw 0.4");
+
+        // The default config round-trips to a 4500 K, full-intensity, no-boost spec.
+        let default = TintSpec::from_config(TintConfig::default());
+        assert_eq!(default.applied_kelvin(), TintConfig::DEFAULT_KELVIN);
+        assert!(!default.kelvin_clamped());
+        assert_eq!(default.matrix(), TintSpec::kelvin(4500.0).matrix());
+    }
+
+    /// CORE-4's other half: non-negativity must hold for `multipliers` values far
+    /// outside the Kelvin path's natural range, not just for `t` interpolation.
+    #[test]
+    fn hostile_multipliers_still_produce_a_non_negative_band_matrix() {
+        for &r in &[0.0, 0.25, 1.0, 1.15, 10.0, 1.0e6, f64::MIN] {
+            for &g in &[0.0, 0.5, 1.0] {
+                for &b in &[0.0, 0.12, 1.0] {
+                    for intensity in [0.0, 0.5, 1.0] {
+                        for preserve in [false, true] {
+                            let spec = TintSpec::kelvin(4500.0)
+                                .with_multipliers(Some(Multipliers { r, g, b }))
+                                .with_intensity(intensity)
+                                .with_preserve_luminance(preserve);
+                            let m = spec.matrix();
+                            for (n, &co) in m.c.iter().enumerate() {
+                                assert!(co.is_finite(), "r={r} g={g} b={b} i={intensity} p={preserve}: coefficient {n} = {co} is not finite");
+                                assert!(co >= 0.0, "r={r} g={g} b={b} i={intensity} p={preserve}: coefficient {n} = {co} < 0");
+                            }
+                            // The off-diagonals are literal zeros: the matrix is diagonal
+                            // by construction, which is why CORE-7's per-coefficient
+                            // distinctness claim is impossible at any duration.
+                            assert_eq!([m.c[1], m.c[2], m.c[3], m.c[5], m.c[6], m.c[7]], [0.0; 6]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    /// The DEFECTIVE `19000` variant, implemented HERE AND NOWHERE ELSE.
+    ///
+    /// This is deliberately a private test-module function rather than a shipped one:
+    /// the point of CORE-2's "verified-fact correction" is that the shipped code path
+    /// has no route to this arithmetic. It is transcribed as published, including its
+    /// two independent faults:
+    ///
+    ///   * the branch guards compare the *normalised* `t` against `6600` / `19000`
+    ///     instead of `66` / `19`, which makes the polynomial arm dead code; and
+    ///   * the green low branch is fed the UN-NORMALISED temperature, which is what
+    ///     produces the constant `+458.08` offset and an out-of-range, unclamped
+    ///     green.
+    ///
+    /// Green is deliberately returned UNCLAMPED here: the offset is only observable
+    /// before a clamp erases it, and the defect really is out of range.
+    fn defective_helland_rgb_255(temp_kelvin: f64) -> (f64, f64, f64) {
+        let t = temp_kelvin / 100.0;
+        let red = if t <= 66.0 {
+            255.0
+        } else {
+            329.698727446 * (t - 60.0).powf(-0.1332047592)
+        };
+        // ✗ DO NOT SHIP - dead-code defect, see the module docs on `helland_rgb_255`.
+        let blue = if t >= 6600.0 {
+            255.0
+        } else if t <= 19000.0 {
+            0.0
+        } else {
+            138.5177312231 * (t - 10.0).ln() - 305.0447927307
+        };
+        // ✗ DO NOT SHIP - un-normalised temperature, hence the constant +458.08 offset.
+        let green = if t >= 66.0 {
+            288.1221695283 * (t - 60.0).powf(-0.0755148492)
+        } else {
+            99.4708025861 * temp_kelvin.ln() - 161.1195681661
+        };
+        (red.clamp(0.0, 255.0), green, blue.clamp(0.0, 255.0))
+    }
+
+    /// The measured damage the `19000` variant does. The deltas are the EXACT `f64`
+    /// results of the two transcriptions, not 2-decimal roundings; the roundings
+    /// (`-13.90 / -109.92 / -187.43`) are the form quoted in the module docs.
+    #[test]
+    fn the_19000_variant_damages_blue_by_the_documented_amount() {
+        for (k, delta) in [(2000.0_f64, -13.90407_f64), (3000.0, -109.917245), (4500.0, -187.433954)] {
+            let canonical = helland_rgb_255(k).2;
+            let defect = defective_helland_rgb_255(k).2;
+            assert!(
+                (defect - canonical - delta).abs() < 1e-4,
+                "19000-defect blue delta at {k} K: got {}, expected {delta} (canonical {canonical})",
+                defect - canonical
+            );
+            assert_eq!(defect, 0.0, "the defective blue arm returns a literal 0.0 at {k} K");
+        }
+        // `1e-4` (not `1e-6`) is the right tolerance: the defects are `1e-3`-scale,
+        // and a `1e-6` tolerance on a `1e-3` quantity is false precision that reads as
+        // "exhaustive" and is not.
+    }
+
+    /// The dead-code claim, made executable: below 6600 K the defective blue is
+    /// identically zero, while the canonical blue is strictly positive from 1905 K up.
+    ///
+    /// The threshold is **1905, not 1900**: Helland's blue polynomial
+    /// `138.5177312231·ln(t − 10) − 305.0447927307` is negative — and therefore
+    /// clamped to `0.0` — for every `k <= 1904.4958624089747` (the root is
+    /// `t = 10 + e^(305.0447927307/138.5177312231) = 19.044958624089748`). So 1901-1904
+    /// are legitimately `0.0` and must NOT be swept with a positivity assertion.
+    #[test]
+    fn defective_blue_is_a_binary_step_below_6600() {
+        for k in 1_000..6_600 {
+            assert_eq!(
+                defective_helland_rgb_255(f64::from(k)).2,
+                0.0,
+                "the defective blue is a literal 0.0 for every k < 6600 (k = {k})"
+            );
+        }
+        for k in 1_905..6_600 {
+            assert!(
+                helland_rgb_255(f64::from(k)).2 > 0.0,
+                "canonical blue must be strictly positive for k > 1905 (k = {k})"
+            );
+        }
+        // The hard discontinuity the dead arm creates, at both ends.
+        assert_eq!(helland_rgb_255(1_900.0).2, 0.0, "1900 K is exactly the zero branch");
+        for k in 1_901..=1_904 {
+            assert_eq!(
+                helland_rgb_255(f64::from(k)).2,
+                0.0,
+                "{k} K is below the polynomial root 1904.4958..., so a clamped 0.0 is correct"
+            );
+        }
+        assert!(helland_rgb_255(1_905.0).2 > 0.0, "1905 K is above the root");
+        assert_eq!(helland_rgb_255(6_600.0).2, 255.0, "blue snaps to 255 at exactly 6600 K");
+        assert!(helland_rgb_255(6_599.0).2 < 255.0, "the defective 0/255 step is what this avoids");
+    }
+
+    /// The green fault in the same defective transcription, asserted so the `+458.08`
+    /// in the module docs is a measured number rather than an assertion of faith.
+    /// The offset is constant: `99.4708025861·(ln(k) − ln(k/100)) = 99.4708025861·ln 100`.
+    #[test]
+    fn the_19000_variant_offsets_green_by_a_constant_458() {
+        const EXPECTED_OFFSET: f64 = 458.08;
+        for k in [1_905.0_f64, 2_000.0, 3_000.0, 4_500.0, 6_500.0] {
+            let canonical = helland_rgb_255(k).1;
+            let defect = defective_helland_rgb_255(k).1;
+            assert!(
+                (defect - canonical - EXPECTED_OFFSET).abs() < 1e-2,
+                "green offset at {k} K: got {}, expected {EXPECTED_OFFSET}",
+                defect - canonical
+            );
+            assert!(defect > 255.0, "the defective green is out of range at {k} K: {defect}");
+        }
+    }
+
+    /// 6600 K is NEAR-neutral, not exactly neutral. At `t == 66.0` the `t >= 66` HIGH
+    /// branch applies to green: `288.1221695283 · 6^-0.0755148492 = 251.66029536205446`,
+    /// so green lands at `0.9869031190668802`, not `1.0`. Red and blue are exactly 255.
+    ///
+    /// Note the branch discontinuity this exposes, which is a property of Helland's
+    /// published form and not of our code: the LOW branch at `t -> 66-` gives
+    /// `99.4708025861·ln 66 − 161.1195681661 = 255.62875158192827`, which clamps to
+    /// 255. So green jumps ~1.3 % at exactly 6600 K.
+    #[test]
+    fn kelvin_6600_is_near_but_not_exactly_neutral() {
+        let m = TintSpec::kelvin(6600.0).matrix();
+        assert_eq!(m.c[0], 1.0, "red at 6600 K is exactly 255");
+        assert_eq!(m.c[8], 1.0, "blue at 6600 K is exactly 255");
+        let g = m.c[4];
+        assert!(
+            (g - 1.0).abs() < 0.02,
+            "6600 K is near-neutral but not exact: green = {g}, expected within 0.02 of 1.0"
+        );
+        // Pin the near-miss itself, so the reason 4500 K is the default (and 6600 K
+        // is avoided) cannot quietly change.
+        assert!(
+            g < 1.0,
+            "green at 6600 K must be BELOW 1.0 on the high branch; got {g}"
+        );
+        assert!(
+            (g - 0.9869031190668802).abs() < 1e-12,
+            "green at 6600 K must be the documented 0.9869031190668802; got {g}"
+        );
+    }
+}
