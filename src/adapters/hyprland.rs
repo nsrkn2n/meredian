@@ -597,3 +597,779 @@ impl CtmBackend for HyprlandBackend {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// The harness-backed tests — BACKEND-4, 5, 6 and 8, all at the wire
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::harness::{FakeCompositor, Recorded};
+
+    // ⚠️ PREFIX. `02-03-PLAN.md` spells this prefix two ways in the same task — §"Count the
+    // tests" and its own verification command filter on `hyland_`, while §"Shape every test"
+    // says `hyprland_*`. `hyprland_` does NOT match the regex `hyland_`, so the two spellings
+    // cannot both be satisfied by one name. This module picks `hyland_` uniformly, because it
+    // is the spelling the plan's *checkable* command counts, and because a prefix that matches
+    // every test in the file is worth more than one that matches half. `s24_8_` is kept for
+    // BACKEND-5, where plan 02-02 already established the convention.
+
+    /// The exact nine coefficients the server must decode for `warm()`. Written as literals, not
+    /// recomputed — `0.7 * 256 = 179.2`, truncates to `179`, and `179 / 256 = 0.69921875`.
+    const WARM_WIRE: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 0.69921875, 0.0, 0.0, 0.0, 0.44921875];
+    /// Identity is bit-exact on the wire: 1.0 and 0.0 are both dyadic rationals, so `256/256`
+    /// and `0/256` come back as exactly 1.0 and 0.0 with no rounding anywhere.
+    const IDENTITY_WIRE: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    fn linear(matrix: Mat3) -> Frame {
+        Frame { matrix, domain: ColorDomain::LinearLight, progress: 1.0 }
+    }
+
+    /// The warm diagonal the research's worked table predicts.
+    fn warm() -> Frame {
+        linear(Mat3::diagonal(1.0, 0.7, 0.45))
+    }
+
+    /// Start a fixture and bind an adapter over its client socket — the production
+    /// `from_connection` path, not a transcription of it.
+    fn adapter_over(fx: &FakeCompositor) -> HyprlandBackend {
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+        HyprlandBackend::from_connection(conn).expect("from_connection over the fake compositor")
+    }
+
+    /// Every per-output write the server decoded, as `(server-side wl_output id, coefficients)`.
+    fn sets(recorded: &[Recorded]) -> Vec<(u32, [f64; 9])> {
+        recorded
+            .iter()
+            .filter_map(|entry| match entry {
+                Recorded::Set { output, coeffs } => Some((*output, *coeffs)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn commits(recorded: &[Recorded]) -> usize {
+        recorded.iter().filter(|entry| matches!(entry, Recorded::Commit)).count()
+    }
+
+    /// The write sequence with the fixture's own bind bookkeeping removed, so a test can compare
+    /// an exact expected vector against it rather than merely looking for a `Commit` somewhere.
+    fn wire_sequence(recorded: &[Recorded]) -> Vec<Recorded> {
+        recorded
+            .iter()
+            .filter(|entry| {
+                !matches!(entry, Recorded::ManagerBound { .. } | Recorded::BlockedSent { .. })
+            })
+            .cloned()
+            .collect()
+    }
+
+    // -- BACKEND-4 --------------------------------------------------------------------
+
+    /// N writes, then **exactly one** commit, in that order — asserted as a sequence.
+    #[test]
+    fn hyland_a_frame_sends_n_writes_then_exactly_one_commit() {
+        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2", "HDMI-A-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("apply one warm frame");
+        be.pump().expect("pump");
+
+        let recorded = fx.recorded();
+        let sequence = wire_sequence(&recorded);
+
+        // The EXACT sequence: three writes and then one commit. Asserted positionally, so a
+        // commit in slot 0, a fourth write, or a second commit all fail here rather than
+        // passing as "a commit happened".
+        assert_eq!(sequence.len(), 4, "expected 3 writes + 1 commit, got {sequence:?}");
+        for (index, entry) in sequence.iter().take(3).enumerate() {
+            assert!(
+                matches!(entry, Recorded::Set { .. }),
+                "slot {index} must be a per-output write, got {entry:?} in {sequence:?}"
+            );
+        }
+        assert_eq!(sequence[3], Recorded::Commit, "the single commit must come LAST: {sequence:?}");
+
+        // Three DISTINCT wl_outputs, in ascending registry-name order. `BTreeMap` iterates in
+        // key order, so this also pins determinism (ARCHITECTURE.md's claim).
+        let addressed: Vec<u32> = sequence
+            .iter()
+            .take(3)
+            .map(|entry| match entry {
+                Recorded::Set { output, .. } => *output,
+                other => panic!("not a write: {other:?}"),
+            })
+            .collect();
+        let mut ascending = addressed.clone();
+        ascending.sort_unstable();
+        ascending.dedup();
+        assert_eq!(ascending.len(), 3, "each write must address a DIFFERENT wl_output: {addressed:?}");
+        assert_eq!(addressed, ascending, "writes must go out in ascending registry-name order: {addressed:?}");
+
+        // Every write carried the same, exact, row-major payload.
+        for (output, coeffs) in sets(&recorded) {
+            assert_eq!(coeffs, WARM_WIRE, "output {output} got the wrong payload");
+        }
+        assert_eq!(commits(&recorded), 1, "exactly ONE commit per frame — BACKEND-4");
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// Row-major orientation and `output`-first argument order, proved by construction.
+    ///
+    /// ⚠️ The diagonal alone CANNOT prove row-major, and this test was strengthened because a
+    /// mutation proved it. `Mat3::diagonal(1.0, 0.7, 0.45)` is invariant under transposition —
+    /// its transpose is itself — so a column-major encoder passes a diagonal-only assertion
+    /// unchanged. Verified: transposing `[1, 0, 0, 0, 0.7, 0, 0, 0, 0.45]` yields the identical
+    /// vector, and the column-major mutation of this file stayed GREEN against a diagonal-only
+    /// test. Hence the **asymmetric** frame below, whose nine distinct values fix the order.
+    #[test]
+    fn hyland_matrix_is_row_major_with_output_first() {
+        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("apply one warm frame");
+        be.pump().expect("pump");
+
+        let writes = sets(&fx.recorded());
+        assert_eq!(writes.len(), 2, "two outputs, two writes");
+
+        // OUTPUT FIRST. The server resolved the `output` argument of BOTH writes to two
+        // different real object ids. That is only possible if it was decoded where the XML puts
+        // it — ahead of the nine coefficients. Had the generated client emitted the arguments
+        // in any other order, the server would have read a `fixed` where an object id belongs
+        // and could not have produced these two distinct ids.
+        assert_ne!(writes[0].0, writes[1].0, "the two writes addressed two different wl_output objects");
+
+        // ROW-MAJOR, first pass: a diagonal lands on indices 0/4/8, and only a row-major
+        // encoding is consistent with that. Asserted as exact literals, never as `≈ 0.7`.
+        for (output, coeffs) in &writes {
+            assert_eq!(*coeffs, WARM_WIRE, "output {output}: not the row-major diagonal");
+            assert_eq!(coeffs[0], 1.0, "mat0 carries the red gain in row-major order");
+            assert_eq!(coeffs[4], 0.69921875, "0.7 truncates to wire code 179, which decodes to 179/256");
+            assert_eq!(coeffs[8], 0.44921875, "0.45 truncates to wire code 115, which decodes to 115/256");
+            assert_eq!(
+                [coeffs[1], coeffs[2], coeffs[3], coeffs[5], coeffs[6], coeffs[7]],
+                [0.0; 6],
+                "the six off-diagonal coefficients stay exactly zero"
+            );
+        }
+
+        // ROW-MAJOR, decisive pass: nine DISTINCT values, so column-major cannot pass. Every
+        // value is a small integer, hence exactly representable in both f64 and s24.8, so the
+        // expected wire vector is the identity permutation — no rounding to reason about.
+        let asymmetric = Mat3 { c: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0] };
+        be.apply(&linear(asymmetric)).expect("apply the asymmetric frame");
+        be.pump().expect("pump after the asymmetric frame");
+
+        let asymmetric_writes = sets(&fx.recorded());
+        assert_eq!(asymmetric_writes.len(), 4, "two more writes");
+        for (output, coeffs) in asymmetric_writes.iter().skip(2) {
+            assert_eq!(
+                *coeffs,
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+                "output {output}: mat0..mat8 arrived in SOURCE order, so the wire order is \
+                 row-major. A column-major encoder would have produced [1, 4, 7, 2, 5, 8, 3, 6, 9]"
+            );
+        }
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// `destroy` takes **zero arguments** and reaches the server as its own request.
+    ///
+    /// This test exists to pin a trap: the pre-0.31 idiom `mgr.destroy(&qh, ())` does not
+    /// compile, and "fixing" it back in is a two-second mistake.
+    #[test]
+    fn hyland_destroy_takes_no_arguments() {
+        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("apply before the reset");
+        be.pump().expect("pump after apply");
+        be.reset();
+        be.pump().expect("pump after reset — a destructor is only a byte on the socket until dispatched");
+
+        assert_eq!(
+            fx.recorded().last(),
+            Some(&Recorded::Destroy),
+            "destroy must reach the server as its own request, not be folded into the commit"
+        );
+
+        drop(be);
+        fx.stop();
+    }
+
+    // -- BACKEND-5 --------------------------------------------------------------------
+
+    /// The protocol-level half of the s24.8 round trip: what the SERVER decoded.
+    ///
+    /// Plan 02-02 owns the pure-codec cases (truncation toward zero, saturation, NaN, the
+    /// exact `1/256` round trip). This is the complementary end-to-end proof and deliberately
+    /// asserts literals rather than recomputing them, so a codec change cannot quietly move
+    /// both sides at once.
+    #[test]
+    fn s24_8_warm_tint_survives_the_real_protocol() {
+        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("apply the warm frame");
+        be.pump().expect("pump");
+
+        let recorded = fx.recorded();
+        let writes = sets(&recorded);
+        assert_eq!(writes.len(), 1, "one output, one write");
+        assert_eq!(
+            writes[0].1,
+            WARM_WIRE,
+            "0.7 -> 179 -> 0.69921875 and 0.45 -> 115 -> 0.44921875, as exact decimals"
+        );
+        assert_eq!(commits(&recorded), 1);
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// Identity must survive the wire bit-exactly — not approximately.
+    #[test]
+    fn s24_8_identity_reaches_the_wire_exactly_unchanged() {
+        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&linear(Mat3::IDENTITY)).expect("apply an identity frame");
+        be.pump().expect("pump");
+
+        let recorded = fx.recorded();
+        let writes = sets(&recorded);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, IDENTITY_WIRE, "1.0 and 0.0 are dyadic: no rounding can occur");
+        assert_eq!(commits(&recorded), 1);
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// A negative or non-finite coefficient is NEVER sent.
+    ///
+    /// Hyprland answers `invalid_matrix` and does **not** clamp, and because its stored matrix
+    /// is only ever assigned, a rejected frame leaves the previous frame's value silently in
+    /// force. So this is a hard precondition, not tidiness. The matrix is built by hand
+    /// because `core::tint` would never produce one — which is exactly why the guarantee has to
+    /// live in the adapter instead of being assumed of every caller.
+    #[test]
+    fn hyland_never_sends_a_negative_coefficient() {
+        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2"]);
+        let mut be = adapter_over(&fx);
+
+        let hostile = Mat3 {
+            c: [-1.0, -0.5, -1e-30, -12345.678, -f64::MIN_POSITIVE, -0.0, -1.0 / 512.0, -7.0, -1e300],
+        };
+        be.apply(&linear(hostile)).expect("clamping is not an error — apply must still succeed");
+
+        be.pump().expect("pump");
+        let writes = sets(&fx.recorded());
+        assert_eq!(writes.len(), 2);
+        for (output, coeffs) in &writes {
+            for (index, coefficient) in coeffs.iter().enumerate() {
+                assert!(
+                    *coefficient >= 0.0,
+                    "output {output} coefficient {index} is {coefficient}: Hyprland raises \
+                     invalid_matrix for a negative and does not clamp, so the PREVIOUS frame \
+                     would silently stay in force"
+                );
+            }
+        }
+
+        drop(be);
+        fx.stop();
+    }
+
+    // -- BACKEND-6 --------------------------------------------------------------------
+
+    /// Every commit writes EVERY live output — counted, repeated, and for the identity case.
+    #[test]
+    fn hyland_every_commit_writes_every_live_output() {
+        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2", "HDMI-A-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("frame 1");
+        be.pump().expect("pump 1");
+        let first = fx.recorded();
+        assert_eq!(sets(&first).len(), 3, "three live outputs => three writes");
+        assert_eq!(commits(&first), 1);
+
+        // A second frame writes all three AGAIN: the write is not a one-shot that establishes
+        // state and then goes quiet.
+        be.apply(&warm()).expect("frame 2");
+        be.pump().expect("pump 2");
+        let second = fx.recorded();
+        assert_eq!(sets(&second).len(), 6, "a second frame writes all three outputs again");
+        assert_eq!(commits(&second), 2);
+
+        // The case that makes the requirement worth writing: an IDENTITY frame still writes
+        // three times, carrying identity. Skipping is the bug — Hyprland's commit handler resets
+        // every output not set in the frame, so "nothing to say" must be SAID as identity.
+        be.apply(&linear(Mat3::IDENTITY)).expect("frame 3");
+        be.pump().expect("pump 3");
+        let third = fx.recorded();
+        assert_eq!(sets(&third).len(), 9, "the identity case is three writes, not zero writes");
+        assert_eq!(commits(&third), 3);
+        for (output, coeffs) in sets(&third).iter().skip(6) {
+            assert_eq!(
+                *coeffs,
+                IDENTITY_WIRE,
+                "output {output}: the 'nothing to say' frame must carry identity, never a skip"
+            );
+        }
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// The invariant is about **live** outputs, and a test that never removes one has not
+    /// tested the word "live".
+    ///
+    /// The withdrawal is driven by calling exactly what the registry's `GlobalRemove` arm calls,
+    /// because `FakeCompositor` has no API for a server to *retract* a global and adding one
+    /// would mean editing `src/protocol/harness.rs` — 02-02's file, and a stop condition here.
+    /// What this therefore proves is the half that is the adapter's: after an output leaves the
+    /// live set, the next frame writes only what remains and never re-applies a stale entry.
+    /// The one-line delegation from the arm to `remove_output` is covered by the same test.
+    #[test]
+    fn hyland_a_removed_output_stops_being_written_on_the_next_frame() {
+        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2", "HDMI-A-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("frame 1");
+        be.pump().expect("pump 1");
+        let first = sets(&fx.recorded());
+        assert_eq!(first.len(), 3);
+        let withdrawn_id = first[1].0;
+
+        let withdrawn_name = be.outputs()[1].registry_name;
+        be.state.remove_output(withdrawn_name);
+        be.refresh();
+
+        assert_eq!(be.outputs().len(), 2, "the withdrawn output leaves the published list");
+        assert!(
+            !be.state.outputs.contains_key(&withdrawn_name),
+            "the live proxy must be dropped too, so its destructor goes out"
+        );
+        assert!(
+            !be.state.meta.contains_key(&withdrawn_name),
+            "metadata must be dropped with it, or a stale name would outlive the output it described"
+        );
+
+        be.apply(&warm()).expect("frame 2");
+        be.pump().expect("pump 2");
+        let second = sets(&fx.recorded());
+
+        assert_eq!(second.len(), 5, "frame 2 wrote the two LIVE outputs only");
+        let written: Vec<u32> = second.iter().skip(3).map(|(id, _)| *id).collect();
+        assert!(
+            !written.contains(&withdrawn_id),
+            "the removed output must not be re-applied: {written:?} still contains {withdrawn_id}"
+        );
+        for (output, coeffs) in second.iter().skip(3) {
+            assert_eq!(*coeffs, WARM_WIRE, "output {output} got the wrong payload");
+        }
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// No live outputs means `Absent`, and — the part that is easy to get wrong — **no commit**.
+    #[test]
+    fn hyland_with_no_outputs_is_absent_and_commits_nothing() {
+        let mut fx = FakeCompositor::start(2, &[]);
+        let mut be = adapter_over(&fx);
+
+        assert_eq!(be.probe(), ProbeResult::Absent, "no wl_output means nothing to tint — not a failure");
+        assert!(be.outputs().is_empty());
+
+        be.apply(&warm()).expect("applying to an empty output set is not an error");
+        be.pump().expect("pump");
+
+        let recorded = fx.recorded();
+        assert!(sets(&recorded).is_empty(), "nothing to write, so nothing was written");
+        assert_eq!(
+            commits(&recorded),
+            0,
+            "a commit with no preceding write would RESET every output — the opposite of 'nothing to do'"
+        );
+
+        drop(be);
+        fx.stop();
+    }
+
+    // -- BACKEND-8 --------------------------------------------------------------------
+
+    /// A rival client: binds the manager FIRST, so the harness treats the adapter as the second
+    /// binder and sends it the v2 `blocked` event. That is precisely the situation BACKEND-8 is
+    /// about, and it cannot be staged without a second binder.
+    struct Rival;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Rival {
+        fn event(
+            _state: &mut Rival,
+            _registry: &wl_registry::WlRegistry,
+            _event: wl_registry::Event,
+            _data: &GlobalListContents,
+            _conn: &Connection,
+            _qh: &QueueHandle<Rival>,
+        ) {
+        }
+    }
+
+    impl Dispatch<cli::HyprlandCtmControlManagerV1, ()> for Rival {
+        fn event(
+            _state: &mut Rival,
+            _manager: &cli::HyprlandCtmControlManagerV1,
+            _event: cli::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Rival>,
+        ) {
+        }
+    }
+
+    /// `blocked` becomes a `Conflict` that NAMES the conflict, and then the adapter stops writing.
+    #[test]
+    fn hyland_blocked_event_becomes_a_conflict() {
+        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+
+        {
+            let (globals, mut queue) = registry_queue_init::<Rival>(&conn).expect("rival registry");
+            let _rival = globals
+                .bind::<cli::HyprlandCtmControlManagerV1, Rival, ()>(&queue.handle(), 2..=2, ())
+                .expect("the rival binds at v2 and takes the manager first");
+            queue.roundtrip(&mut Rival).expect("rival roundtrip");
+        }
+
+        // Second binder: the harness marks this one blocked and sends the event, which
+        // `from_connection`'s own round trip dispatches before it returns.
+        let mut be = HyprlandBackend::from_connection(conn).expect("from_connection as the second binder");
+        assert_eq!(be.manager_version(), 2);
+
+        let rx = be.events();
+        let seen: Vec<BackendEvent> = rx.try_iter().collect();
+        let conflicts: Vec<&String> = seen
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::Conflict { holder } => Some(holder),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conflicts.len(), 1, "exactly one Conflict event, got {seen:?}");
+        assert!(
+            !conflicts[0].is_empty(),
+            "BACKEND-8 requires exit 3 to NAME the conflict; an empty holder fails the \
+             requirement even though the variant matches"
+        );
+        assert!(
+            conflicts[0].contains("hyprsunset"),
+            "the holder must be actionable, not a restatement of the symptom: {}",
+            conflicts[0]
+        );
+
+        // …and it STOPS. Hyprland's handler opens with `if (m_blocked) return;`, so writing
+        // anyway would be this phase's second silent-failure mode.
+        let before = fx.recorded().len();
+        match be.apply(&warm()) {
+            Err(AdapterError::Unavailable { ref detail }) => {
+                assert!(detail.contains("blocked"), "the refusal must say why: {detail}");
+            }
+            other => panic!("a blocked adapter must refuse to apply, got {other:?}"),
+        }
+        be.pump().expect("pump after the refusal");
+        assert_eq!(
+            fx.recorded().len(),
+            before,
+            "a blocked adapter must write NOTHING at all — the assertion that catches the second silent-failure mode"
+        );
+
+        // …and `probe` says so, with a remediation the user can act on.
+        match be.probe() {
+            ProbeResult::PresentButDisabled { ref reason, ref remediation } => {
+                assert!(reason.contains("another client"), "reason: {reason}");
+                assert!(remediation.contains("hyprsunset"), "remediation: {remediation}");
+            }
+            other => panic!("a blocked manager must probe as PresentButDisabled, got {other:?}"),
+        }
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// The manager is bound at `2..=2`, which is the only reason `blocked` is observable at all.
+    ///
+    /// ⚠️ This test alone CANNOT tell `2..=2` from `1..=2`, and that was measured, not assumed:
+    /// `GlobalList::bind` binds `min(advertised, requested_max)`, so against a compositor that
+    /// advertises v2 both ranges yield a v2 manager and a mutation to `1..=2` stayed GREEN here.
+    /// The range's lower bound is what matters, and the case that exercises it is a compositor
+    /// advertising **v1** — which is [`hyland_refuses_a_v1_manager`] below. Both are kept: this
+    /// one pins the negotiated version, that one pins the refusal.
+    #[test]
+    fn hyland_binds_at_version_two_so_blocked_is_observable() {
+        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let be = adapter_over(&fx);
+
+        assert_eq!(
+            be.manager_version(),
+            2,
+            "a v1 manager can never receive `blocked` (since=2) and would be blocked SILENTLY and forever"
+        );
+        assert_eq!(be.capability(), TintCapability::Matrix, "this protocol carries a general 3x3 and nothing else");
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// A compositor advertising manager **v1** is REFUSED, not quietly accepted.
+    ///
+    /// This is the assertion that stops someone "fixing" `2..=2` down to `1..=2`. The bind
+    /// itself would succeed and hand back a perfectly healthy v1 manager — nothing about the
+    /// return value reveals the mistake — and that manager could never be told it is blocked.
+    /// Refusing turns a permanent silent failure into an actionable error at startup.
+    #[test]
+    fn hyland_refuses_a_v1_manager() {
+        let mut fx = FakeCompositor::start(1, &["DP-1"]);
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+
+        let detail = match HyprlandBackend::from_connection(conn) {
+            Err(AdapterError::Unavailable { detail }) => detail,
+            Err(other) => panic!("a v1 manager must be refused as Unavailable, got {other:?}"),
+            Ok(_) => panic!(
+                "a v1 manager must be REFUSED: `blocked` is since=2, so a v1 bind is blocked \
+                 SILENTLY and forever"
+            ),
+        };
+        assert!(detail.contains("bind refused"), "the refusal must name the bind: {detail}");
+        assert!(
+            detail.contains('1'),
+            "the refusal must report the manager version it was offered, so a user can tell an \
+             old compositor from a broken one: {detail}"
+        );
+
+        fx.stop();
+    }
+
+    // -- P-11 / CORE-1: the domain guard -------------------------------------------------
+
+    /// A `GammaEncoded` frame is REFUSED, never silently reinterpreted. That is P-11's whole
+    /// point, and it is why `ColorDomain` travels on the matrix at all.
+    #[test]
+    fn hyland_a_gamma_encoded_frame_is_refused_never_reinterpreted() {
+        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        let gamma = Frame {
+            matrix: Mat3::diagonal(1.0, 0.7, 0.45),
+            domain: ColorDomain::GammaEncoded,
+            progress: 1.0,
+        };
+        assert_eq!(
+            be.apply(&gamma),
+            Err(AdapterError::UnsupportedDomain { got: ColorDomain::GammaEncoded }),
+            "the same Mat3 must never be read as linear by one backend and gamma by another"
+        );
+
+        be.pump().expect("pump");
+        let recorded = fx.recorded();
+        assert!(
+            sets(&recorded).is_empty() && commits(&recorded) == 0,
+            "a refused frame must put NOTHING on the wire, not even a commit: {recorded:?}"
+        );
+
+        drop(be);
+        fx.stop();
+    }
+
+    // -- the published shape -------------------------------------------------------------
+
+    /// `probe` and `outputs` describe what the bind actually established.
+    #[test]
+    fn hyland_probe_is_present_and_names_every_output() {
+        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2"]);
+        let mut be = adapter_over(&fx);
+
+        assert_eq!(be.probe(), ProbeResult::Present);
+        let published = be.outputs().to_vec();
+        assert_eq!(published.len(), 2);
+        assert!(
+            published.windows(2).all(|pair| pair[0].registry_name < pair[1].registry_name),
+            "published in ascending registry-name order: {published:?}"
+        );
+        for info in &published {
+            assert_eq!(
+                info.bound_version, 4,
+                "the fixture advertises v4 and the adapter must bind 4, or the identity events cannot arrive"
+            );
+            assert_eq!(
+                info.selector_quality,
+                SelectorQuality::Stable,
+                "name AND description arrived, which is exactly what Stable means"
+            );
+            assert!(!info.output_name.is_empty(), "the v4 name event must be recorded: {info:?}");
+        }
+
+        drop(be);
+        fx.stop();
+    }
+
+    // -- LIVE tests: the parts that need a real compositor, not a real CTM protocol ---------
+    //
+    // Everything else in this module runs against an in-process `wayland_server`, which is a
+    // real server but NOT a real compositor. These two tests close the gap for the part of this
+    // file that needs neither Hyprland nor a CTM protocol: the **registry presence check**, the
+    // **`wl_output` v4 bind**, and the identity events. Only Hyprland implements
+    // `hyprland_ctm_control_v1`, so on any other compositor the honest answer is `Unavailable`
+    // — and that answer is itself worth testing live, because it is exactly what BACKEND-15's
+    // detector must produce.
+    //
+    // ⚠️ SKIP DISCIPLINE — cargo's, not this file's. Both are `#[ignore]`, so `cargo test`
+    // reports them under `ignored` and never counts one as a pass. Opting in with
+    // `-- --ignored` makes an unreachable compositor FAIL LOUDLY:
+    //   WAYLAND_DISPLAY=meredian-no-such-socket cargo test --lib -- --ignored
+    //     -> exit 101, "could not connect to the compositor"
+    // There is no skip-and-pass path and no environment variable that turns one on.
+
+    /// Open the compositor's socket or fail loudly. Never returns a fallback.
+    fn live_connection() -> Connection {
+        Connection::connect_to_env().expect(
+            "LIVE CHECK COULD NOT RUN (negative control). This test needs a live Wayland \
+             compositor on WAYLAND_DISPLAY. On a session that cannot answer it must FAIL, not be \
+             skipped into a pass.",
+        )
+    }
+
+    /// The registry presence check, against whatever compositor is actually running.
+    ///
+    /// The decisive part is the **positive control**: the same lookup that reports Hyprland's
+    /// manager absent must FIND the globals that really are there. A detector hardcoded to
+    /// `None` would sail through an absence-only assertion — which is precisely how the
+    /// milestone's blocking gate came to rest on a single absence with no counterweight.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; opt in with `cargo test --lib -- --ignored`"]
+    fn hyland_live_the_presence_check_works_on_a_real_compositor() {
+        let conn = live_connection();
+        let (globals, _queue) = registry_queue_init::<State>(&conn).expect("registry_queue_init");
+        let list = globals.contents().clone_list();
+        println!("LIVE registry: {} global(s)", list.len());
+
+        let found = |interface: &str| list.iter().find(|g| g.interface == interface);
+
+        for interface in ["wl_compositor", "wl_output", "wl_seat"] {
+            match found(interface) {
+                Some(global) => println!(
+                    "  found {interface} v{} (registry name={})",
+                    global.version, global.name
+                ),
+                None => panic!(
+                    "the POSITIVE CONTROL FAILED: no live global is named {interface}, so an \
+                     absence verdict below would be vacuous"
+                ),
+            }
+        }
+
+        match found(MANAGER_INTERFACE) {
+            None => println!(
+                "  {MANAGER_INTERFACE} correctly absent from this compositor's registry \
+                 (expected unless this session is Hyprland)"
+            ),
+            Some(global) => println!(
+                "  {MANAGER_INTERFACE} IS PRESENT (registry name={} version={}) — this session \
+                 can exercise the write path",
+                global.name, global.version
+            ),
+        }
+
+        // The adapter's own entry point must agree with the lookup, whichever the answer is.
+        match HyprlandBackend::connect() {
+            Ok(backend) => {
+                println!(
+                    "  HyprlandBackend::connect() SUCCEEDED — manager v{}, {} output(s)",
+                    backend.manager_version(),
+                    backend.outputs().len()
+                );
+                assert_eq!(backend.manager_version(), 2, "the adapter only ever binds 2..=2");
+            }
+            Err(AdapterError::Unavailable { ref detail }) => {
+                println!("  HyprlandBackend::connect() -> Unavailable: {detail}");
+                assert!(
+                    detail.contains("wl_registry") || detail.contains("bind refused"),
+                    "an Unavailable from connect() must distinguish 'the GLOBAL was missing' from \
+                     'the BIND was refused' — different answers, different fixes: {detail}"
+                );
+            }
+            Err(other) => panic!("connect() refused with something other than Unavailable: {other:?}"),
+        }
+    }
+
+    /// The adapter's real `wl_output` v4 bind, against a real compositor's real outputs.
+    ///
+    /// This drives `State::add_output` — the adapter's one and only bind site — and then reports
+    /// what the compositor actually sent. It is the live counterpart of the harness fixture, and
+    /// it is the only way to find out whether this compositor sends the v4 identity events at
+    /// all. If it does not, `selector_quality` degrades to `Index` — a fact about the world,
+    /// which is recorded rather than asserted away.
+    #[test]
+    #[ignore = "needs a live Wayland compositor; opt in with `cargo test --lib -- --ignored`"]
+    fn hyland_live_wl_output_binds_v4_and_reports_its_identity() {
+        let conn = live_connection();
+        let (globals, mut queue) = registry_queue_init::<State>(&conn).expect("registry_queue_init");
+
+        let advertised: Vec<(u32, u32)> = globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+            .map(|g| (g.name, g.version))
+            .collect();
+        assert!(!advertised.is_empty(), "a live compositor with no wl_output would prove nothing");
+        println!("LIVE wl_output globals (name, advertised version): {advertised:?}");
+
+        let (_events_tx, _events_rx) = channel();
+        let mut state = State::new(_events_tx);
+        let qh = queue.handle();
+        for (name, version) in &advertised {
+            state.add_output(globals.registry(), *name, *version, &qh);
+        }
+        queue.roundtrip(&mut state).expect("roundtrip for the v4 identity events");
+
+        let mut published = Vec::new();
+        state.rebuild_info(&mut published);
+        assert_eq!(published.len(), advertised.len(), "every live wl_output must be collected");
+
+        for info in &published {
+            println!(
+                "  output {} bound at v{} name={:?} description={:?} quality={:?}",
+                info.registry_name, info.bound_version, info.output_name, info.description,
+                info.selector_quality
+            );
+            let expected = advertised
+                .iter()
+                .find(|(name, _)| *name == info.registry_name)
+                .map(|(_, version)| *version)
+                .expect("published a registry name that was never advertised");
+            assert_eq!(
+                info.bound_version,
+                expected.min(MAX_WL_OUTPUT_VERSION),
+                "the bound version must be min(advertised, 4): 4 is where name/description live"
+            );
+        }
+
+        assert!(
+            published.windows(2).all(|pair| pair[0].registry_name < pair[1].registry_name),
+            "published in ascending registry-name order: {published:?}"
+        );
+        println!(
+            "LIVE: {} output(s) bound; selector_quality = {:?}",
+            published.len(),
+            published.iter().map(|info| info.selector_quality).collect::<Vec<_>>()
+        );
+    }
+}

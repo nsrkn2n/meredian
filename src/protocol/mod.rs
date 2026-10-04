@@ -165,5 +165,17 @@ pub mod hyprland_ctm_control_v1 {
 /// tidy: without it the `#[no-default-features]` test build would compile this module with
 /// neither the generated `client`/`server` halves nor `wayland_client` present, and fail with
 /// `E0433`. Verified red — see 02-02-SUMMARY.md.
+///
+/// ⚠️ **`pub(crate)`, widened by plan 02-03 and only for this.** 02-02 declared the module
+/// private, which is right for its own tests (they live in this subtree) but leaves plan
+/// 02-03's adapter tests unable to name it: measured `error[E0603]: module `harness` is
+/// private` / ``struct `FakeCompositor` is not publicly re-exported`` at
+/// `src/adapters/hyprland.rs`. `02-03-PLAN.md`'s `key_links` require exactly this edge — its
+/// harness-backed BACKEND-4/5/6/8 tests must drive the adapter from `src/adapters/`, and a
+/// scratch transcription of the fixture would duplicate 625 lines of 02-02's work and prove
+/// nothing about the real one. So the visibility is widened and NOTHING else changes: the gate
+/// above still compiles this out of every shipped build, and no item inside was made more
+/// public than it already was (`FakeCompositor`, `Recorded` were already `pub`). This is the only
+/// edit any plan after 02-02 makes to this file.
 #[cfg(all(test, feature = "backend-hyprland"))]
-mod harness;
+pub(crate) mod harness;
