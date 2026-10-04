@@ -18,4 +18,5 @@ pub mod core;
 //   reconcile.rs -> quantise -> compare quantised matrices -> invoke trait [02-06]
 //   adapters/    -> protocol implementations                            [02-03/02-04/02-06]
 //   detect.rs    -> runtime compositor detection + nesting refusal       [02-05]
+pub mod backend;
 pub mod protocol;
