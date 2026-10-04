@@ -263,7 +263,11 @@ fn ctm_from_value(raw: &Option<serde_json::Value>) -> Option<[f64; 9]> {
 }
 
 /// Pure: bytes → observations. No process, no filesystem.
-fn parse_monitors_json(program: &str, stdout: &str) -> Result<Vec<ObservedMonitor>, InspectError> {
+///
+/// **Public** so [`crate::adapters::probe`]'s tests can run the *real* chain — fixture bytes
+/// through this parser into [`MonitorInspector::monitors`] — instead of hand-building an
+/// `ObservedMonitor` and asserting on a value the parser could never have produced.
+pub fn parse_monitors_json(program: &str, stdout: &str) -> Result<Vec<ObservedMonitor>, InspectError> {
     let raw: Vec<RawMonitor> =
         serde_json::from_str(stdout).map_err(|e| InspectError::InvalidJson {
             program: program.to_string(),
