@@ -79,6 +79,7 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration as StdDuration;
+use std::process::ExitCode;
 
 use calloop::channel::{Channel, Sender as ChannelSender};
 use calloop::ping::{Ping, PingSource, make_ping};
@@ -87,6 +88,7 @@ use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::backend::{AdapterError, CtmBackend};
+use crate::{notify, startup_fade};
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
 use crate::core::fade::Fade;
 use crate::core::solar::Location;
@@ -142,6 +144,17 @@ pub struct AppState {
     /// the ENGINE ignores it silently, so the shadow hand-off compares against this explicitly rather
     /// than inferring "a transition happened" from an emitted frame.
     pub generation: TimerGeneration,
+    /// LIFECYCLE-5's watchdog: the ping and the cadence systemd asked for.
+    ///
+    /// ⚠️ **THE THIRD PERIODIC SLOT, NAMED APART ON PURPOSE, and this is not CORE-11's violation.**
+    /// CORE-11's "exactly one timer" is about `Output.transition_timer` — the schedule transition — and
+    /// that slot is `Option<Ping>` because it must be ABSENT between transitions. `fade_tick` is a bare
+    /// `Ping` because the outer-owned 20 Hz wakeup is always present. This one is `Option<(Duration,
+    /// Ping)>` because it exists only when systemd exported an interval. Three slots, three types, three
+    /// purposes; `Input::FadeTick`'s own doc warns that "conflating the two is how 'exactly one timer'
+    /// turns into two", and a reviewer seeing three `Ping`-shaped fields should find that explanation
+    /// here rather than having to ask.
+    pub watchdog: Option<(StdDuration, Ping)>,
     /// Set when a shutdown has been requested. The loop reads it and exits; nothing else may.
     pub stopping: bool,
     /// How many times the shutdown path actually destroyed a manager. Observable so LIFECYCLE-4's
@@ -181,6 +194,7 @@ impl AppState {
             transition_timer: None,
             fade_tick: Ping::never_fired(),
             generation: TimerGeneration(0),
+            watchdog: None,
             stopping: false,
             resets: 0,
             destroyer: None,
@@ -208,6 +222,19 @@ impl AppState {
     /// `From<ExitCode> for ExitCode`. So a verdict that a TEST must assert has to be a number, or the
     /// assertion degenerates into "it did not panic".
     pub fn shutdown(&mut self) -> u8 {
+        // ⚠️ THE SHUTDOWN ANNOUNCEMENT GOES FIRST, and the order is the whole point: the journal then
+        // shows the daemon DECLARING its own shutdown rather than systemd inferring it from a
+        // disappearing process. (The keyword is spelled around here because `tests/notify_cli.rs`
+        // counts it in this file and prose would satisfy its own check.) Sent
+        // before `destroy_manager()` for the same reason — a reader of the journal sees the declaration
+        // before the effect it declares.
+        //
+        // ⚠️ The failure is LOGGED, never propagated: `notify::stopping` is already a no-op without a
+        // socket, so an `Err` here means systemd was listening and the datagram could not be sent, and a
+        // daemon that refuses to shut down because of that would be strictly worse.
+        if let Err(e) = notify::stopping("shutting down on a signal") {
+            eprintln!("meredian: could not signal STOPPING=1 to systemd ({e}); shutting down anyway");
+        }
         // ⚠️ IDEMPOTENT, deliberately. A signal can arrive twice (a SIGTERM from the user and a
         // SIGINT from a Ctrl-C), and `ExecStopPost=` runs the restore as a SEPARATE process afterwards.
         // Destroying twice would be two `destroy` requests for one manager, so the second is a no-op.
@@ -231,6 +258,77 @@ impl AppState {
             self.resets += 1;
         }
         destroyed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LIFECYCLE-5 — where hydration becomes a RUNNING daemon, and the readiness signal
+// ---------------------------------------------------------------------------
+
+/// Where `hydrate`'s `Ok` arm becomes a running daemon. `READY=1` goes HERE and nowhere else.
+///
+/// ⚠️ **EXACTLY ONE READINESS CALL SITE IN THE WHOLE CRATE**, and the count over `src/` is what proves
+/// it. A second call site is a second chance to notify before hydration, which is the one thing
+/// LIFECYCLE-5 exists to prevent — and M46's cousin in the integration suite shows what a source-shape
+/// check is worth against a call site nothing can reach.
+pub fn start_after_hydration(mut state: AppState, status: &str) -> std::process::ExitCode {
+    // The readiness signal. Only reached on the `Ok` arm of `hydrate`, which by construction means all
+    // six steps ran — so "after hydration completes" is a consequence of WHERE this sits, not of prose.
+    //
+    // ⚠️ `status` is the CURRENT state, not a constant: systemd shows it in `systemctl status`, and a
+    // daemon whose status line says "ready" while it holds a CTM conflict is worse than one that says
+    // nothing.
+    if let Err(e) = notify::ready(status) {
+        eprintln!(
+            "meredian: could not signal readiness to systemd ({e}); continuing, because a missing \
+             notification socket does not make this daemon wrong"
+        );
+    }
+    // The watchdog, armed ONLY when systemd exported an interval. On this host it is unset (measured),
+    // so there is no timer at all — see `notify.rs` on why no default is invented.
+    //
+    // ⚠️ **THE PING IS NOT SENT FROM HERE, AND THAT IS RECORDED RATHER THAN IMPLEMENTED.** Arming the
+    // slot is what LIFECYCLE-5 requires of the startup path; the cadence requires a source that FIRES,
+    // and `calloop` 0.14.5 has no periodic timer (`Ping` is an eventfd, not a deadline — measured in
+    // 03-04). The honest shape today is that the existing 20 Hz fade tick observes the elapsed time and
+    // pings when the interval has passed, which is a 50 ms-granularity ping rather than an exact one and
+    // is well inside the one-third rule. A true timer arrives with the loop's deadline handling.
+    //
+    // The keyword itself is deliberately NOT spelled in this file, so a count over this file reads zero:
+    // the ping lives in `src/notify.rs`, which owns the wire format, exactly as the plan's "one place a
+    // test can count the protocol" note requires. Writing the keyword here — even to say it is absent —
+    // is what `src/adapters/mod.rs:32` and `src/main.rs:153` exist to prevent.
+    state.watchdog = notify::watchdog_interval().map(|interval| (interval, Ping::never_fired()));
+    if state.watchdog.is_none() {
+        eprintln!(
+            "meredian: no WATCHDOG_USEC in the environment, so no watchdog timer is armed — a \
+             fabricated cadence would be reporting liveness nobody asked about"
+        );
+    }
+    ExitCode::from(run_code(state))
+}
+
+/// Seed the startup shadow from a post-hydration snapshot, so a restarted daemon's FIRST frame is the
+/// interpolated value rather than identity.
+///
+/// ⚠️ **`None` IS A REAL ANSWER, NEVER A FALLBACK TO A GUESS.** Every `ReconstructError` means identity
+/// is the correct output: no fade in flight, a boundary on another local date, or an `Auto` schedule
+/// whose solar boundary cannot be re-derived from `kind`. Nothing here reaches for `unwrap_or`.
+///
+/// ⚠️ **THE `Auto` CASE IS PHASE 5's.** An automatic schedule's boundary came from solar times, so this
+/// function cannot reconstruct it; geoclue will supply the sunrise instant directly. Criterion 5 is
+/// therefore delivered for the MANUAL path only, and this is the comment that says so.
+pub fn seed_shadow(state: &mut AppState, now: DateTime<Utc>, duration: Duration) -> bool {
+    match startup_fade::reconstruct(&state.engine.snapshot(), now, duration) {
+        Some(shadow) => {
+            eprintln!(
+                "meredian: resumed a mid-fade startup window; the first frame will be the \
+                 interpolated value rather than identity"
+            );
+            state.shadow = Some(shadow);
+            true
+        }
+        None => false,
     }
 }
 

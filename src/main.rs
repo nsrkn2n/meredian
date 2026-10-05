@@ -216,16 +216,6 @@ fn built_in_config() -> meredian::core::CoreConfig {
     }
 }
 
-/// The event loop's `u8` verdict as an `ExitCode`, in one place.
-///
-/// ⚠️ `std::process::ExitCode` has **no** value accessor (measured: `code()` and `success()` are both
-/// `E0599`, and there is no `From<ExitCode> for ExitCode`), so `src/daemon.rs` returns a plain `u8` and
-/// this is the single conversion. Naming it means `run_loop` contains no exit-code literal of any form,
-/// which is what makes the "no literal here" assertion in `tests/hydration_order.rs` possible at all.
-fn loop_exit_code(code: u8) -> ExitCode {
-    ExitCode::from(code)
-}
-
 /// The user-facing message for a hydration failure. Split from [`hydration_exit_code`] so the two
 /// decisions — what to SAY and what to RETURN — are visibly separate, and so a wording edit cannot
 /// touch the exit code.
@@ -245,6 +235,22 @@ fn report_hydration_failure(e: &meredian::hydration::HydrationError) {
             eprintln!("meredian: hydration failed: {inner}");
         }
     }
+}
+
+/// The `STATUS=` string sent with the readiness signal, and the only place it is written.
+///
+/// ⚠️ The CURRENT state, not a constant. systemd shows it in `systemctl status`, and a daemon whose
+/// status line says "ready" while it holds a CTM conflict is worse than one that says nothing. Both
+/// halves are read from what is already in memory — the engine's snapshot and the backend's output list
+/// — because a second probe would be a second compositor round trip on the startup path.
+fn status_line(state: &meredian::daemon::AppState) -> String {
+    let snap = state.engine.snapshot();
+    format!(
+        "phase={:?} outputs={} resumed_mid_fade={}",
+        snap.schedule.phase,
+        state.backend.outputs().len(),
+        state.shadow.is_some()
+    )
 }
 
 /// THE hydration-failure → exit-code mapping, as one pure function of the error.
@@ -398,9 +404,8 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
 /// offline by `tests/daemon_lifecycle.rs` against `FakeBackend`; running it against the REAL adapter
 /// is needs-human, because it needs a compositor that implements `hyprland_ctm_control_manager_v1`.
 ///
-/// ⚠️ **This plan does NOT send `READY=1`.** LIFECYCLE-5 requires it AFTER hydration completes, and
-/// hydration is 03-05/03-06. Sending it here would be sending it before the thing it certifies. Plan
-/// 03-06 owns it; if this plan's summary claims otherwise, that is a defect.
+/// ⚠️ **The readiness signal is sent by `daemon::start_after_hydration`, not here.** LIFECYCLE-5 requires
+/// it AFTER hydration completes, so it must not be sent on this path — this function IS the hydration.
 fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
     // `mut` because hydration drives the BARE `CtmBackend::probe` on it, and a probe is `&mut self`.
     //
@@ -470,6 +475,21 @@ fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
         fade_duration,
     );
     state.reconciler = hydrated.reconciler;
+
+    // ---- ROADMAP CRITERION 5: reconstruct the in-fade state a RESTARTED daemon must resume from,
+    // AFTER hydration and BEFORE the loop, because the whole point is that the first frame the
+    // compositor sees is the interpolated one rather than identity.
+    //
+    // ⚠️ MEASURED: a daemon that only does the startup input and then ticks emits `frame == None`
+    // FOREVER, because `Fade`'s anchor is private and nothing seeds it — checked 15 minutes into a
+    // 30-minute fade. The shadow is what makes that frame exist.
+    //
+    // ⚠️ `seed_shadow` returning `false` is a REAL ANSWER, not a failure: no fade in flight, a boundary
+    // on another local date, or an `Auto` schedule. **The `Auto` half is PHASE 5's** — an automatic
+    // schedule's boundary came from solar times and cannot be re-derived here — so criterion 5 is
+    // delivered for the MANUAL path only, and this is the comment that says so.
+    meredian::daemon::seed_shadow(&mut state, sample.utc_now, fade_duration);
+
     // ⚠️ **THE NAMED BLOCKER, recorded at the site.** `CtmBackend` has no destroy method
     // (`src/backend.rs:216`) and `HyprlandBackend::reset()` is inherent, so a `Box<dyn CtmBackend>`
     // cannot carry LIFECYCLE-4's restore and no destroyer can be supplied here. `AppState::destroyer`
@@ -482,10 +502,14 @@ fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
     // `tests/daemon_lifecycle.rs` proves the SHUTDOWN PATH works via `AppState::with_destroyer`, so
     // only the production wiring is outstanding.
     // ⚠️ MEASURED: `std::process::ExitCode` exposes NO accessor for its value — `code.code()` is
-    // `E0599`, and there is no `From<ExitCode> for ExitCode`. So the loop's verdict is converted with
-    // `meredian::daemon::run`'s own numeric form rather than smuggled through `ExitCode`.
-    // The loop's own numeric verdict — 0 on a clean shutdown — wrapped once, here.
-    loop_exit_code(meredian::daemon::run_code(state))
+    // `E0599`, and there is no `From<ExitCode> for ExitCode`, which is why `src/daemon.rs` returns a
+    // plain `u8` and `loop_exit_code` below is the single conversion.
+    //
+    // LIFECYCLE-5. `start_after_hydration` sends the readiness signal and arms the watchdog, and only
+    // THEN runs the loop — so the signal is structurally AFTER all six hydration steps, because this
+    // line is downstream of the `hydrate` call above. Nothing here sends it.
+    let status = status_line(&state);
+    meredian::daemon::start_after_hydration(state, &status)
 }
 
 
