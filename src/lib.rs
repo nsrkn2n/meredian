@@ -57,3 +57,8 @@ pub mod daemon;
 // sibling of `core/`, NOT a member, and it re-implements nothing core already does: steps 4/5/6 are ONE
 // `Engine::handle` call.
 pub mod hydration;
+
+// ⚠️ `notify` is a SIXTH such departure (plan 03-06): LIFECYCLE-5's `READY=1` / watchdog / `STOPPING=1`
+// surface. A top-level sibling of `core/`, NOT a member. It exists as its own module precisely so the
+// "harmless when there is no systemd" policy is stated ONCE rather than at three call sites.
+pub mod notify;
