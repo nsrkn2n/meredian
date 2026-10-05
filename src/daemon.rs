@@ -586,7 +586,21 @@ pub const SECONDARY_THREAD_NAME: &str = "meredian-dbus";
 /// `[dependencies]`, which `meredian-ci`'s `BANNED_DEPS` and two needles in `tests/core_boundary.rs`
 /// all contest. So the thread exists, is named, is started, and parks on a receiver that owns
 /// nothing. Phase 4 inherits a named thread rather than a redesign.
-pub fn start_secondary_thread() -> (Sender<String>, std::thread::JoinHandle<()>) {
+///
+/// 🔴 **`_inward` IS THE LOOP'S OWN SENDER, NOT A SECOND CHANNEL.** `run_code` already builds one
+/// `calloop::channel::channel()` for `CoreMsg` and hands the sender out; thread 2 now receives that
+/// same sender rather than making another one. A second inward channel would be two paths into one
+/// `override_state`, which is the "exactly one timer turns into two" shape `AppState`'s own doc warns
+/// about — the failure mode LIFECYCLE-1 exists to prevent.
+///
+/// ⚠️ It is accepted and deliberately UNUSED in this task. The stop mechanism is established FIRST,
+/// on purpose: the park loop returns when the stop sender drops, so by the time any zbus code is
+/// added to this thread there is already a verified way to stop it. Adding the connection to a
+/// thread that could not yet be stopped would make a later regression a HANG at `join()`, which is
+/// strictly worse than the bug being fixed.
+pub fn start_secondary_thread(
+    _inward: ChannelSender<CoreMsg>,
+) -> (Sender<String>, std::thread::JoinHandle<()>) {
     let (tx, rx): (Sender<String>, Receiver<String>) = channel();
     let handle = std::thread::Builder::new()
         .name(SECONDARY_THREAD_NAME.to_string())
@@ -723,7 +737,9 @@ pub fn run_code(mut state: AppState) -> u8 {
     kicker.ping();
 
     // Thread 2: started, named, and carrying nothing. See the module doc for why.
-    let (_tx2, thread2) = start_secondary_thread();
+    // ⚠️ `_outward` is the sender built at the `calloop::channel::channel()` line above — the loop's
+    // ONE inward channel, handed out rather than duplicated. It is still parked-on-nothing here.
+    let (_tx2, thread2) = start_secondary_thread(_outward);
 
     let mut running = true;
     while running {
