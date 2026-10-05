@@ -169,7 +169,10 @@ fn refuse_or_exit(
         Ok(()) => None,
         Err(e) => {
             eprintln!("meredian: {e}");
-            Some(ExitCode::from(EXIT_REFUSED)) // 5, asserted specifically
+            // The SAME function, so the two refusal sites cannot disagree about the code.
+            Some(hydration_exit_code(&meredian::hydration::HydrationError::RefusedNested {
+                ancestor: e.to_string(),
+            }))
         }
     }
 }
@@ -210,6 +213,63 @@ fn built_in_config() -> meredian::core::CoreConfig {
         tint: meredian::core::TintConfig::default(),
         fade: meredian::core::FadeConfig { duration_secs: 1800, curve: meredian::core::CurveKind::Smoothstep },
         schedule: meredian::core::ScheduleConfig::default(),
+    }
+}
+
+/// The event loop's `u8` verdict as an `ExitCode`, in one place.
+///
+/// ⚠️ `std::process::ExitCode` has **no** value accessor (measured: `code()` and `success()` are both
+/// `E0599`, and there is no `From<ExitCode> for ExitCode`), so `src/daemon.rs` returns a plain `u8` and
+/// this is the single conversion. Naming it means `run_loop` contains no exit-code literal of any form,
+/// which is what makes the "no literal here" assertion in `tests/hydration_order.rs` possible at all.
+fn loop_exit_code(code: u8) -> ExitCode {
+    ExitCode::from(code)
+}
+
+/// The user-facing message for a hydration failure. Split from [`hydration_exit_code`] so the two
+/// decisions — what to SAY and what to RETURN — are visibly separate, and so a wording edit cannot
+/// touch the exit code.
+fn report_hydration_failure(e: &meredian::hydration::HydrationError) {
+    match e {
+        // LIFECYCLE-3 step 2: no usable colour surface. A CAPABILITY verdict, and its code is decided
+        // by the mapping, not here.
+        meredian::hydration::HydrationError::NoCapability { detail } => {
+            eprintln!("meredian: hydration stopped at step 2 (probe): {detail}");
+        }
+        // ⚠️ A DEFENSIVE arm in this position, not the live path: position 3 above already returns 5
+        // BEFORE `run_loop` is reached, so a nested session never gets this far from the CLI.
+        meredian::hydration::HydrationError::RefusedNested { ancestor } => {
+            eprintln!("meredian: refused to hydrate inside `{ancestor}`");
+        }
+        meredian::hydration::HydrationError::Backend(inner) => {
+            eprintln!("meredian: hydration failed: {inner}");
+        }
+    }
+}
+
+/// THE hydration-failure → exit-code mapping, as one pure function of the error.
+///
+/// ⚠️ **THIS FUNCTION EXISTS BECAUSE OF TWO MEASURED MUTATION SURVIVALS, and they are why.**
+///
+/// With the arms inlining `ExitCode::from(...)` at the call site, changing the refusal arm to return
+/// **3** left the integration suite **and** this file's own in-binary tests **green** — every assertion
+/// pinned the CONSTANT's declaration rather than the value the arm returned. Routing the arms through
+/// a named *function* was not enough either: a mutation that bypassed the function with a literal went
+/// green again, because no test CALLED the function with the refusal error.
+///
+/// So the mapping is a pure function of the ERROR, and the test below drives it with
+/// `HydrationError::RefusedNested`. The arms call it and cannot bypass it without failing the
+/// "every arm delegates" check. A test that reads a declaration cannot observe a call site's behaviour;
+/// a test that calls a function nobody routes through cannot either.
+fn hydration_exit_code(e: &meredian::hydration::HydrationError) -> ExitCode {
+    match e {
+        // A refusal is not a capability verdict and not a config error: it is BACKEND-13's own code.
+        meredian::hydration::HydrationError::RefusedNested { .. } => ExitCode::from(EXIT_REFUSED),
+        // No usable colour surface is the SAME verdict `meredian probe` gives: exit 2.
+        meredian::hydration::HydrationError::NoCapability { .. } => ExitCode::from(2),
+        // Everything else is the adapter or the reconciler refusing to write — 4, the crate's
+        // established "this will not work here" code.
+        meredian::hydration::HydrationError::Backend(_) => ExitCode::from(4),
     }
 }
 
@@ -342,21 +402,74 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
 /// hydration is 03-05/03-06. Sending it here would be sending it before the thing it certifies. Plan
 /// 03-06 owns it; if this plan's summary claims otherwise, that is a defect.
 fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
-    let Some(backend) = hyprland_backend_concrete() else {
+    // `mut` because hydration drives the BARE `CtmBackend::probe` on it, and a probe is `&mut self`.
+    //
+    // ⚠️ A backend that cannot even be constructed is the SAME verdict as a backend that reports no
+    // colour surface — no capability — so it routes through the ONE mapping rather than carrying its own
+    // literal. `tests/hydration_order.rs` asserts that `run_loop` contains no literal exit code at all,
+    // and this is the reason the assertion can be made at all.
+    let Some(mut backend) = hyprland_backend_concrete() else {
         // Spelled literally, not as a `{}` substitution: clippy's `print_literal` rejects a format
         // string whose only argument is a literal.
         eprintln!(
             "meredian: hyprland_ctm_control_manager_v1 is not available, so this build cannot tint \
              anything; not starting a daemon that could only sit idle"
         );
-        return ExitCode::from(2);
+        return hydration_exit_code(&meredian::hydration::HydrationError::NoCapability {
+            detail: "the Hyprland CTM protocol is not in this compositor's registry".into(),
+        });
     };
     let fade_duration = chrono::Duration::seconds(cfg.fade.duration_secs as i64);
-    let state = meredian::daemon::AppState::new(
-        meredian::core::engine::Engine::new(cfg),
+
+    // HYDRATION, then the loop. The order is `hydrate`'s, not this function's: `hydrate` emits the six
+    // steps through its sink and this only supplies the sink, the backend and the ONE clock read.
+    //
+    // ⚠️ The `JournalSink` is created ONCE and handed in. `hydrate` takes `&mut dyn HydrationSink`, so
+    // there is exactly one place the journal is written and no way to hand it a different sink
+    // mid-sequence.
+    //
+    // ⚠️ THE OFFSET IS A NAMED PLACEHOLDER, and the literal is deliberate rather than clever. Plan
+    // 03-07 owns the timezone resolver (`src/timezone.rs`, LIFECYCLE-7) and is a LATER WAVE, so it
+    // cannot have landed here and there is no race to wait on: a partial state would be worse than a
+    // recorded placeholder. `chrono::Local` is NOT used as a stand-in — `03-CONTEXT.md` records that it
+    // follows `$TZ` and returns `+00:00` for an EMPTY `TZ` on this `America/Detroit` machine, which
+    // would silently run every schedule on UTC. The value is read ONCE here and threaded through
+    // `hydrate`, so a second read inside it is impossible by construction.
+    //
+    // 2026-10-04 offset for `America/Detroit` is UTC-4 (EDT). REPLACED by plan 03-07 with a filesystem
+    // resolution; see the SUMMARY for that handoff.
+    let offset = chrono::FixedOffset::west_opt(4 * 3600)
+        .expect("4 * 3600 seconds is a valid whole-hour offset");
+    let sample = meredian::daemon::sample_now(offset);
+
+    let mut sink = meredian::hydration::JournalSink;
+    let hydrated = match meredian::hydration::hydrate(&mut sink, cfg, &mut backend, sample) {
+        Ok(h) => h,
+        Err(e) => {
+            // ⚠️ ONE mapping, ONE return. The code is obtained from `hydration_exit_code` and nothing
+            // else in this function decides it — see that function's doc for the two mutation
+            // survivals that produced this shape. The message is chosen here and the code there, so a
+            // reviewer can see the user-facing wording and the machine-facing number separately.
+            report_hydration_failure(&e);
+            return hydration_exit_code(&e);
+        }
+    };
+
+    // ⚠️ THE OWNERSHIP SHAPE, decided and recorded: `Hydrated` OWNS the engine and the reconciler, and
+    // BOTH are moved into `AppState`. The reconciler is the load-bearing half — a caller that built a
+    // second one would start with an EMPTY applied-state map, so the first real tint would be written
+    // even when it matched identity. `AppState::new` builds one, so it is replaced rather than kept.
+    // ⚠️ The reconciler is moved onto the field `AppState::new` already populated, rather than through
+    // a constructor this file cannot add: `src/daemon.rs` is NOT in plan 03-05's `files_modified`, so
+    // the seam is the existing `pub` field. `AppState::new` builds a fresh reconciler with an EMPTY
+    // applied map, and adopting the hydrated one is what stops the first tick re-issuing the identity
+    // write that step 4 already committed.
+    let mut state = meredian::daemon::AppState::new(
+        hydrated.engine,
         Box::new(backend),
         fade_duration,
     );
+    state.reconciler = hydrated.reconciler;
     // ⚠️ **THE NAMED BLOCKER, recorded at the site.** `CtmBackend` has no destroy method
     // (`src/backend.rs:216`) and `HyprlandBackend::reset()` is inherent, so a `Box<dyn CtmBackend>`
     // cannot carry LIFECYCLE-4's restore and no destroyer can be supplied here. `AppState::destroyer`
@@ -371,7 +484,8 @@ fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
     // ⚠️ MEASURED: `std::process::ExitCode` exposes NO accessor for its value — `code.code()` is
     // `E0599`, and there is no `From<ExitCode> for ExitCode`. So the loop's verdict is converted with
     // `meredian::daemon::run`'s own numeric form rather than smuggled through `ExitCode`.
-    ExitCode::from(meredian::daemon::run_code(state))
+    // The loop's own numeric verdict — 0 on a clean shutdown — wrapped once, here.
+    loop_exit_code(meredian::daemon::run_code(state))
 }
 
 
@@ -844,6 +958,43 @@ mod tests {
     /// `meredian run` cannot be nested and no `tests/daemon_cli.rs` assertion can observe this code
     /// at all. Plan 03-03's mutation `EXIT_REFUSED: u8 = 5` → `2` therefore left the whole suite
     /// GREEN. This test is what makes it red.
+    /// The exit-code mapping, driven by the ERROR — the only form that survives M46.
+    ///
+    /// ⚠️ MEASURED TWICE. Asserting the CONSTANT is 5 did nothing: a mutation changing a refusal arm
+    /// to return 3 left every test green. Extracting a named function was not enough either — a
+    /// mutation BYPASSING the function with a literal went green again, because no test called it with
+    /// the refusal error. So this calls the mapping with the real error variants.
+    #[test]
+    fn the_refusal_call_site_returns_five_not_just_the_constant_declares_it() {
+        let refusal = meredian::hydration::HydrationError::RefusedNested { ancestor: "Hyprland".into() };
+        assert_eq!(
+            format!("{:?}", hydration_exit_code(&refusal)),
+            format!("{:?}", ExitCode::from(5)),
+            "the refusal arm must RETURN 5, not merely declare 5 somewhere"
+        );
+        for wrong in [2u8, 3, 4] {
+            assert_ne!(
+                hydration_exit_code(&refusal),
+                ExitCode::from(wrong),
+                "a refusal must never be reported as {wrong} — that is a different failure"
+            );
+        }
+        // And the other two variants map where the exit-code contract says they do, so the three can
+        // never be confused with one another.
+        assert_eq!(
+            format!("{:?}", hydration_exit_code(&meredian::hydration::HydrationError::NoCapability { detail: "x".into() })),
+            format!("{:?}", ExitCode::from(2)),
+            "no capability is exit 2, the same verdict `meredian probe` gives"
+        );
+        assert_eq!(
+            format!("{:?}", hydration_exit_code(&meredian::hydration::HydrationError::Backend(
+                meredian::backend::AdapterError::Unavailable { detail: "x".into() },
+            ))),
+            format!("{:?}", ExitCode::from(4)),
+            "an adapter refusal is exit 4, the crate's 'this will not work here' code"
+        );
+    }
+
     #[test]
     fn a_nested_session_is_refused_with_five() {
         let nested = refuse_or_exit(
