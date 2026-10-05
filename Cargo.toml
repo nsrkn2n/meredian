@@ -49,6 +49,37 @@ wayland-client  = { version = "0.31.15", optional = true }
 wayland-backend = { version = "0.3.17",  optional = true }
 wayland-scanner = { version = "0.31.11", optional = true }
 
+# PHASE 3 / LIFECYCLE-1 ([G-1]). `signals` folds SIGTERM/SIGINT/SIGHUP into the SAME event loop as
+# everything else — one mechanism, which is what P-17 demands. Do NOT enable `executor` or
+# `async-task`: an async runtime is not this daemon's shape.
+calloop = { version = "0.14", features = ["signals"] }
+
+# PHASE 3 / LIFECYCLE-1. The Wayland `EventQueue` is `!Send`, which is precisely why [G-1] chose
+# calloop; this is the named fix for P-17's hand-rolled `wl_display_prepare_read` busy-spin.
+# No features: `log` is the only one and it would pull a logging facade this crate does not have.
+calloop-wayland-source = "0.4"
+
+# PHASE 3 / LIFECYCLE-5. In NO needle list (measured: a fixture manifest carrying `sd-notify`
+# passes `core-boundary` rc=0), which is why it was chosen over `calloop`-adjacent alternatives.
+sd-notify = "0.5"
+
+# PROMOTED from [dev-dependencies] in Phase 3 (LIFECYCLE-7): the daemon must turn an IANA zone NAME
+# read out of /etc/localtime into a FixedOffset, and hand-parsing a TZif is Don't-Hand-Roll.
+#
+# ⚠️ The old "DEV-ONLY / never a src/core runtime dependency" note is SUPERSEDED, and the precise
+# claim that survives is about CORE, not about this crate: the import lives in `src/timezone.rs`
+# (plan 03-07), NEVER under `src/core/`. That is what `meredian-ci core-boundary` still enforces —
+# this crate appears in no needle list precisely so it may be a runtime dependency while remaining
+# absent from `src/core/`. A crate in [dependencies] is visible to test targets, so `src/core/solar.rs`'s
+# golden-fixture code keeps compiling unchanged.
+#
+# ⚠️ PLAN-DEFECT FIX (03-01 executor): this comment block is written so the crate name appears on the
+# DECLARATION line ONLY. Plan 03-01's own count check is a bare substring grep on this file, and the
+# prose it prescribed named the crate a second time — a `grep -c` over a file that documents itself
+# measures the documentation. Same trap as `src/adapters/mod.rs:32` and `src/main.rs:153`. Both the
+# literal count and the declaration-form count are therefore asserted.
+chrono-tz = "0.10.4"
+
 [features]
 default = ["backend-hyprland"]
 backend-hyprland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner"]
@@ -65,4 +96,3 @@ wayland-server = "0.31.14"
 tempfile   = "3"
 test-case  = "=3.4.0"                                      # PINNED EXACTLY — upstream "latest stable only" MSRV policy
 proptest   = { version = "1.11", default-features = false, features = ["std"] }
-chrono-tz  = "0.10.4"                                      # DEV-ONLY: DST tests. Never a src/core runtime dependency.
