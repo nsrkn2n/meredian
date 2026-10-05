@@ -30,13 +30,327 @@ use meredian::config;
 use meredian::detect;
 use meredian::status::{self, ChosenCapability, FamilySignals, StatusView};
 
-const USAGE: &str = "usage: meredian <check-config|probe|status> [args]\n\
+const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-session> [args]\n\
                      \n\
                        meredian check-config <path.toml>   parse and validate a config file\n\
                        meredian probe                      graded probe: capability, settings, self-test\n\
                        meredian probe --registry-dump      list wl_registry and report whether\n\
                                                            hyprland_ctm_control_manager_v1 is there\n\
-                       meredian status                     report capability, write path and CTM verdict\n";
+                       meredian status                     report capability, write path and CTM verdict\n\
+                       meredian run [--config <path>]      run the daemon: fade on the schedule\n\
+                       meredian reset [--quiet]            destroy the CTM manager and leave identity\n\
+                       meredian check-session              ExecCondition self-check: is there a session?\n";
+
+// THE EXIT-CODE CONTRACT, PHASE 3. `config::exit_code_for` (4), `probe::exit_code_for` (0/2) and
+// `probe::exit_code_for_conflict` (3) live in their own modules and are NOT re-derived here; only the
+// three genuinely new codes are named below.
+//
+//   1  EXIT_NO_DISPLAY           `check-session` only. NOT a failure: `systemd.service(5)` says an
+//                                ExecCondition exiting 1-254 SKIPS the remaining commands and does
+//                                NOT mark the unit failed. This is the "clean skip" code.
+//   2  EXIT_NOTHING_TO_RESTORE  `reset` bound no CTM manager, so there was nothing to restore.
+//   5  EXIT_REFUSED             refused to run at all (nested compositor).
+//
+// ⚠️ 5 is asserted SPECIFICALLY, never as "non-zero": non-zero is satisfied by the usage error 2 and
+// the config error 4, i.e. by the two failures that are supposed to happen INSTEAD of the refusal.
+const EXIT_NO_DISPLAY: u8 = 1;
+const EXIT_NOTHING_TO_RESTORE: u8 = 2;
+const EXIT_REFUSED: u8 = 5;
+
+
+// ---------------------------------------------------------------------------
+// `meredian run` / `meredian reset` / `meredian check-session` — PHASE 3
+// ---------------------------------------------------------------------------
+
+/// How `--config` was supplied. A distinct type rather than an `Option<PathBuf>` because the two
+/// cases have DIFFERENT rules and conflating them is how an absent default becomes an error.
+enum ConfigArg {
+    /// The user named a file. If it cannot be read that IS an error — exit 4.
+    Explicit(PathBuf),
+    /// No `--config`. The default path, and an ABSENT default file is not an error.
+    Default,
+}
+
+fn config_arg(args: &[std::ffi::OsString]) -> ConfigArg {
+    let mut iter = args.iter();
+    while let Some(raw) = iter.next() {
+        let Some(a) = raw.to_str() else { continue };
+        if a == "--config" {
+            return match iter.next() {
+                Some(p) => ConfigArg::Explicit(PathBuf::from(p)),
+                None => ConfigArg::Explicit(PathBuf::new()),
+            };
+        }
+        if let Some(p) = a.strip_prefix("--config=") {
+            return ConfigArg::Explicit(PathBuf::from(p));
+        }
+    }
+    ConfigArg::Default
+}
+
+/// LIFECYCLE-2: load config and fail fast with exit 4, BEFORE touching the compositor.
+///
+/// The ordering is STRUCTURAL — this arm's first failure-capable statement is the config load, and
+/// nothing above it opens a socket, spawns a process, or reads the clock.
+/// `tests/daemon_cli.rs` proves it by reading THIS FILE and comparing line numbers, so "the code looks
+/// ordered" is never the evidence.
+fn run_daemon(args: &[std::ffi::OsString]) -> ExitCode {
+    // 1. UNKNOWN FLAGS -> 2 (usage), never 4. Reusing the shape of `run_probe`'s loop, so a bad flag
+    //    and a bad config stay distinguishable exactly as `config::exit_code_for`'s doc requires.
+    //
+    // ⚠️ **BUG FOUND BY THE PLAN'S OWN LIVE CHECK, and it is the exact trap `config_arg` avoids.** My
+    // first version iterated `args` directly and rejected anything that was not `--config`, so the
+    // VALUE (`/tmp/bad.toml`) read as an unknown flag and `meredian run --config <bad>` exited **2**
+    // where the plan requires **4**. Measured before the fix: `badconfig_exit=2`,
+    // `missing_exit=2`. The flag name consumes the next argument, so the scan must be a consuming
+    // iterator, not a `for` over the whole slice.
+    let mut scan = args.iter();
+    while let Some(raw) = scan.next() {
+        let Some(a) = raw.to_str() else { continue };
+        if a == "--config" {
+            let _ = scan.next(); // the VALUE belongs to the flag, not to the flag set
+            continue;
+        }
+        if a.starts_with("--config=") {
+            continue;
+        }
+        eprintln!("meredian run: unknown flag `{a}`");
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    match config_arg(args) {
+        ConfigArg::Explicit(path) => load_and_run(&path),
+        // No --config: the default path, and an ABSENT default file is NOT an error.
+        ConfigArg::Default => match default_config_path() {
+            Some(p) if p.exists() => load_and_run(&p),
+            _ => load_and_run_from_defaults(),
+        },
+    }
+}
+
+fn load_and_run(path: &std::path::Path) -> ExitCode {
+    // 2. CONFIG — the FIRST failure-capable statement, and the only thing above it that can fail.
+    let cfg = match config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("meredian: invalid configuration in {}: {e}", path.display());
+            return config::exit_code_for(&e); // 4, from the ONE mapping — never re-derived
+        }
+    };
+    // 3. NESTING REFUSAL. Position 3 by REQUIREMENTS.md's own BACKEND-13 row. `refuse_if_nested` is
+    //    already `pub` and already tested; this is the one-line wiring Phase 2 left for this phase.
+    //    Measured at `f2630ad`: it had NO caller anywhere outside src/detect.rs.
+    //    ⚠️ REQUIREMENTS.md's BACKEND-13 cites `backend_gate.rs` for that grep. The citation is WRONG —
+    //    src/backend_gate.rs contains zero occurrences. The conclusion is right; the evidence names
+    //    the wrong file.
+    if let Some(code) = refuse_or_exit(&detect::ProcEnvironment, &detect::ProcTree) {
+        return code;
+    }
+    // 4. ONLY NOW may anything touch the compositor. Because the refusal is ABOVE this line, "exits
+    //    without writing a single CTM" follows from control flow rather than from discipline.
+    run_loop(cfg)
+}
+
+/// The nesting refusal, as a SEPARATE step so it can be driven with injected reads.
+///
+/// ⚠️ WHY THIS IS FACTORED OUT, measured: on an ordinary non-nested session `detect::ProcTree` finds
+/// no compositor ancestor, so the refusal NEVER fires from the CLI — and a `#[test]` in
+/// `tests/daemon_cli.rs` therefore cannot observe `EXIT_REFUSED` at all. Plan 03-03 named
+/// `EXIT_REFUSED: u8 = 2` as a mutation that must go red, and it did NOT: 21 passed. With the reads
+/// behind parameters, `detect`'s own `Environment`/`ProcessTree` seams are reusable and the code is
+/// reachable offline.
+///
+/// Returns `None` when the run may proceed, and the exit code when it may not.
+fn refuse_or_exit(
+    env: &dyn detect::Environment,
+    tree: &dyn detect::ProcessTree,
+) -> Option<ExitCode> {
+    match detect::refuse_if_nested(env, tree) {
+        Ok(()) => None,
+        Err(e) => {
+            eprintln!("meredian: {e}");
+            Some(ExitCode::from(EXIT_REFUSED)) // 5, asserted specifically
+        }
+    }
+}
+
+/// `XDG_CONFIG_HOME/meredian/config.toml`, falling back to `~/.config/meredian/config.toml`.
+///
+/// ⚠️ THIS IS A RECORDED RECOMMENDATION, NOT AN INHERITED DECISION. No project document fixes a
+/// default path; `03-CONTEXT.md` flags it rather than inventing one silently. If a requirement text
+/// later names a different path, THAT wins and this changes.
+///
+/// An ABSENT default file is NOT an error: the built-in `CoreConfig` describes a daemon that will not
+/// tint — its `ScheduleConfig::default()` is `mode: Auto` with no location, and `src/core/mod.rs:129`
+/// carries its own "PLANNING-TIME PLACEHOLDER, NOT a product decision" note about the `on`/`off`
+/// defaults. An EXPLICITLY named `--config` that cannot be read stays exit 4 via `ConfigError::Read` —
+/// the user asked for a file and it is not there, which is a different thing from not asking.
+///
+/// This function composes a path and `exists()`s it. It OPENS NOTHING: `config::load` remains the
+/// crate's only filesystem read, and that is what makes LIFECYCLE-8's read-only guarantee structural.
+pub fn default_config_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("meredian").join("config.toml"))
+}
+
+/// The absent-default branch: a `CoreConfig` built from its three sub-structs' `Default` impls.
+///
+/// ⚠️ MEASURED, and this is the question plan 03-03 told the executor to resolve by reading
+/// `src/core/mod.rs:100-160` first: `CoreConfig` is NOT `#[derive(Default)]`, and only
+/// `ScheduleConfig` and `TintConfig` have a hand-written `impl Default` — `FadeConfig` does NOT.
+/// So there is no whole-struct default to call, and none may be added (frozen file). Composing the
+/// three explicitly is therefore the only in-scope shape, and `FadeConfig`'s two fields are spelled
+/// out here for that reason. A crate in `[dependencies]` would NOT have helped: `Default` derives are
+/// per-type, not per-table.
+fn built_in_config() -> meredian::core::CoreConfig {
+    meredian::core::CoreConfig {
+        tint: meredian::core::TintConfig::default(),
+        fade: meredian::core::FadeConfig { duration_secs: 1800, curve: meredian::core::CurveKind::Smoothstep },
+        schedule: meredian::core::ScheduleConfig::default(),
+    }
+}
+
+fn load_and_run_from_defaults() -> ExitCode {
+    let cfg = built_in_config();
+    if let Some(code) = refuse_or_exit(&detect::ProcEnvironment, &detect::ProcTree) {
+        return code;
+    }
+    run_loop(cfg)
+}
+
+/// The `ExecCondition=` self-check. Its exit code is INVERTED from what `ROADMAP.md` and
+/// `REQUIREMENTS.md` LIFECYCLE-6 both say, and the correction is measured against
+/// `systemd.service(5)` on systemd 261.3, quoted in `03-CONTEXT.md`:
+///
+///   "when an ExecCondition= command exits with exit code 1 through 254 (inclusive), the remaining
+///    commands are skipped and the unit is NOT marked as failed. … Exit code of 0 … will continue
+///    execution to the next commands."
+///
+/// So exit 0 means "condition satisfied, proceed to ExecStart". A self-check exiting 0 with NO display
+/// would start the daemon in precisely the conditions it exists to prevent — and because the skip path
+/// is not a failure, `systemctl --user start` would still return 0 and nothing would restart-loop to
+/// reveal it. The failure would be SILENT, which is the worst shape available.
+///
+/// CORRECT: exit 1 (EXIT_NO_DISPLAY) when there is no display — a clean skip, unit goes inactive
+/// without being marked failed — and 0 when one is present.
+///
+/// `wayland_env_present()` is reused VERBATIM so this and `probe` agree about what "no session"
+/// means, including its deliberate refusal to consult `DISPLAY` (set by XWayland on ordinary
+/// sessions, so it distinguishes nothing).
+fn check_session(args: &[std::ffi::OsString]) -> ExitCode {
+    let _ = args;
+    if wayland_env_present() {
+        println!("meredian: a Wayland session is present (WAYLAND_DISPLAY or XDG_RUNTIME_DIR is set)");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "meredian: no Wayland session (neither WAYLAND_DISPLAY nor XDG_RUNTIME_DIR is set); \
+             skipping rather than starting a daemon that cannot reach a compositor"
+        );
+        ExitCode::from(EXIT_NO_DISPLAY)
+    }
+}
+
+/// The ONE place the reset exit code is decided, as a pure function of "did a manager bind".
+///
+/// 0 = restored (a manager was bound and `destroy` was called on it). 2 = there was nothing to
+/// restore. Exit 0 unconditionally would be a restore path reporting success where there was none —
+/// and `ExecStopPost=meredian reset --quiet` in the unit READS this code, so a wrong answer here is
+/// invisible forever. Factored as a pure function because `CtmBackend` has no `reset` method
+/// (`src/backend.rs:216`) and `FakeCompositor` is `pub(crate)`, so an integration test cannot reach
+/// either arm through the trait.
+fn reset_exit_code(bound: bool) -> std::process::ExitCode {
+    if bound { ExitCode::SUCCESS } else { ExitCode::from(EXIT_NOTHING_TO_RESTORE) }
+}
+
+/// LIFECYCLE-4's standalone restore path. Works with NO daemon running: it owns its own connection.
+///
+/// ⚠️ `reset` DELIBERATELY DOES NOT CALL the nesting refusal, and that asymmetry is load-bearing. A
+/// nested session is precisely the session where the OUTER compositor still holds a tint that needs
+/// clearing; refusing to run because we are nested would make the recovery path unavailable in the
+/// one case that needs it. `reset` is the one subcommand that must work BECAUSE it ignores ancestry.
+/// Test `reset_does_not_perform_the_nesting_refusal` pins it.
+///
+/// ⚠️ `CtmBackend` has NO `reset` method (src/backend.rs:216), and `HyprlandBackend::reset()` is
+/// inherent — so `Box<dyn CtmBackend>` cannot carry it. That is why this calls a `#[cfg]`-paired
+/// helper returning the CONCRETE type, rather than reusing `hyprland_backend()`.
+fn run_reset(args: &[std::ffi::OsString]) -> ExitCode {
+    let mut quiet = false;
+    for flag in args {
+        let Some(a) = flag.to_str() else { continue };
+        match a {
+            "--quiet" => quiet = true,
+            "--help" | "-h" => {
+                eprintln!("usage: meredian reset [--quiet]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("meredian reset: unknown flag `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match hyprland_backend_concrete() {
+        Some(mut backend) => {
+            backend.reset(); // -> mgr.destroy(); the vendored XML guarantees identity on all outputs
+            if !quiet {
+                println!("meredian: CTM manager destroyed; every output is back to identity");
+            }
+            reset_exit_code(true)
+        }
+        None => {
+            if !quiet {
+                eprintln!("meredian: no CTM manager is bound, so there was nothing to restore");
+            }
+            reset_exit_code(false) // ⚠️ `quiet` is NOT threaded in here. Ever.
+        }
+    }
+}
+
+/// The CONCRETE backend, for the one call site that needs an inherent method.
+///
+/// ⚠️ **Both `cfg` arms have the SAME return type**, deliberately. `hyprland_backend()` above records
+/// in place that an earlier version returned `Option<HyprlandBackend>` under the feature and
+/// `Option<()>` without it, and the two arms then disagreed in a way the default build,
+/// `cargo build --all-targets` and the whole test suite could not see — `cargo check
+/// --no-default-features` failed on eight of sixteen BACKEND-11 combinations and only the powerset
+/// found it. This is the second instance of that shape in this file, so it is stated again here.
+#[cfg(feature = "backend-hyprland")]
+fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandBackend> {
+    meredian::adapters::hyprland::HyprlandBackend::connect().ok()
+}
+
+/// No Hyprland adapter is compiled in, so there is no concrete type to return. `None` in BOTH the
+/// value and the type position, matching the feature arm exactly.
+#[cfg(not(feature = "backend-hyprland"))]
+fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandBackend> {
+    None
+}
+
+/// Placeholder until plan 03-04 lands the event loop. Exits 2 with a named message rather than
+/// pretending to run: a stub that returns 0 is a check that cannot fail.
+fn run_loop(_cfg: meredian::core::CoreConfig) -> ExitCode {
+    match hyprland_backend_concrete() {
+        Some(backend) => {
+            drop(backend);
+            eprintln!("meredian: the event loop is not wired yet; refusing to pretend to run");
+            ExitCode::from(2)
+        }
+        None => {
+            // ⚠️ Spelled literally, not as a `{}` substitution: clippy's `print_literal` rejects a
+            // format string whose only argument is a literal (`warning: literal with an empty format
+            // string`, and `-D warnings` makes it an error).
+            eprintln!(
+                "meredian: hyprland_ctm_control_manager_v1 is not available, so this build cannot \
+                 tint anything; not starting a daemon that could only sit idle"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
 
 fn main() -> ExitCode {
     // ⚠️ INDEX 0 IS THE SUBCOMMAND, NOT INDEX 1. `.skip(1)` has already dropped
@@ -76,6 +390,18 @@ fn main() -> ExitCode {
         Some("probe") => run_probe(&args[1..]),
         // BACKEND-2's second named reporting surface. It grades nothing and writes nothing.
         Some("status") => run_status(&args[1..]),
+        // ⚠️ CORRECTION to `ROADMAP.md`'s Phase-3 exit gate, step 3. It reads:
+        //
+        //     meredian run --config /tmp/bad.toml ; echo "exit=$?"      # expect exit=4, no CTM written
+        //
+        // Two problems. (1) The `; echo "exit=$?"` form asserts NOTHING — whatever comes out passes —
+        // and measured at `f2630ad` it yielded 2, because `run` did not exist and fell through to
+        // usage. (2) On niri "no CTM written" is VACUOUS: niri implements no CTM protocol, so
+        // nothing could be written even if the ordering were wrong. The falsifiable halves are the
+        // exit code and the ORDERING, both asserted in tests/daemon_cli.rs. See 03-CONTEXT.md.
+        Some("run") => run_daemon(&args[1..]),
+        Some("reset") => run_reset(&args[1..]),
+        Some("check-session") => check_session(&args[1..]),
         Some("--help") | Some("-h") | Some("help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -451,4 +777,178 @@ fn registry_dump() -> ExitCode {
     println!("{}", probe::format_registry_dump(&listed).trim_end());
     eprintln!("meredian: this build has no CTM backend compiled in (rebuild with --features backend-hyprland)");
     probe::RegistryVerdict::of(&listed).exit_code()
+}
+
+// ---------------------------------------------------------------------------
+// In-binary tests. These live HERE, not in `tests/`, for two measured reasons.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+
+    /// A `detect::Environment` over a literal map, so the refusal is drivable offline.
+    struct MapEnv(HashMap<String, String>);
+
+    impl detect::Environment for MapEnv {
+        fn var(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+    }
+
+    /// A `detect::ProcessTree` whose ancestry is exactly the given names, NEAREST FIRST — the order
+    /// `detect::ProcessTree::ancestors` documents.
+    struct ListTree(Vec<String>);
+
+    impl detect::ProcessTree for ListTree {
+        fn ancestors(&self) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    fn env_with(key: &str, value: &str) -> MapEnv {
+        let mut m = HashMap::new();
+        m.insert(key.to_string(), value.to_string());
+        MapEnv(m)
+    }
+
+    /// LIFECYCLE-2 / BACKEND-13: a NESTED session is refused with exit **5** specifically.
+    ///
+    /// ⚠️ This is the coverage the CLI cannot provide, and its absence is a measured finding rather
+    /// than a gap in effort: on this host `ProcTree` finds no compositor ancestor, so
+    /// `meredian run` cannot be nested and no `tests/daemon_cli.rs` assertion can observe this code
+    /// at all. Plan 03-03's mutation `EXIT_REFUSED: u8 = 5` → `2` therefore left the whole suite
+    /// GREEN. This test is what makes it red.
+    #[test]
+    fn a_nested_session_is_refused_with_five() {
+        let nested = refuse_or_exit(
+            &env_with("HYPRLAND_INSTANCE_SIGNATURE", "abc"),
+            &ListTree(vec!["Hyprland".into(), "systemd".into(), "init".into()]),
+        );
+        let code = nested.expect("a nested session must be refused");
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", ExitCode::from(5)),
+            "the refusal must be exit 5 SPECIFICALLY. A 'non-zero' assertion would be satisfied by              the usage error 2 and the config error 4 — the two failures that are supposed to happen              INSTEAD of this one."
+        );
+    }
+
+    /// The POSITIVE CONTROL for the test above: an ordinary session proceeds.
+    ///
+    /// Without it, `refuse_or_exit` returning `Some(5)` unconditionally would pass.
+    #[test]
+    fn an_ordinary_session_is_not_refused() {
+        assert!(
+            refuse_or_exit(
+                &env_with("XDG_CURRENT_DESKTOP", "Hyprland"),
+                &ListTree(vec!["systemd".into(), "init".into()]),
+            )
+            .is_none(),
+            "a plain, non-nested session must be allowed to proceed"
+        );
+    }
+
+    /// LIFECYCLE-4: `reset`'s two arms, which no integration test can reach because
+    /// `CtmBackend` has no `reset` method and `FakeCompositor` is `pub(crate)`.
+    #[test]
+    fn reset_exit_code_distinguishes_restored_from_nothing_to_restore() {
+        assert_eq!(
+            format!("{:?}", reset_exit_code(true)),
+            format!("{:?}", ExitCode::SUCCESS),
+            "a bound manager means the screen really was restored -> 0"
+        );
+        assert_eq!(
+            format!("{:?}", reset_exit_code(false)),
+            format!("{:?}", ExitCode::from(2)),
+            "no manager means there was nothing to restore -> 2, NOT 0"
+        );
+    }
+
+    /// `--config` in both spellings, and the flag's VALUE is not itself a flag.
+    #[test]
+    fn config_arg_reads_both_spellings() {
+        let v = |s: &str| vec![std::ffi::OsString::from(s)];
+        assert!(
+            matches!(config_arg(&[]), ConfigArg::Default),
+            "no --config at all is the default path"
+        );
+        // A bare `--config` with no value must be EXPLICIT, never Default: falling back to the
+        // default path would silently ignore what the user typed. (The first version of this
+        // assertion was `X == false || true` — a tautology, caught by clippy's `bool_comparison`.)
+        match config_arg(&v("--config")) {
+            ConfigArg::Explicit(p) => assert!(
+                p.as_os_str().is_empty(),
+                "a valueless --config must not invent a path, got {}",
+                p.display()
+            ),
+            ConfigArg::Default => panic!("a bare --config must NOT fall back to the default path"),
+        }
+        let mut both = v("--config");
+        both.push(std::ffi::OsString::from("/tmp/a.toml"));
+        match config_arg(&both) {
+            ConfigArg::Explicit(p) => assert_eq!(p, PathBuf::from("/tmp/a.toml")),
+            ConfigArg::Default => panic!("`--config <path>` must be an EXPLICIT config"),
+        }
+        match config_arg(&v("--config=/tmp/b.toml")) {
+            ConfigArg::Explicit(p) => assert_eq!(p, PathBuf::from("/tmp/b.toml")),
+            ConfigArg::Default => panic!("`--config=<path>` must be an EXPLICIT config"),
+        }
+    }
+
+    /// The default path is `$XDG_CONFIG_HOME/meredian/config.toml`, with a `~/.config` fallback — and
+    /// it composes a path WITHOUT opening anything.
+    #[test]
+    fn default_config_path_composes_without_opening() {
+        // `default_config_path` reads the ambient env, so this asserts the SHAPE of the path it
+        // composes rather than pretending to control the environment.
+        if let Some(p) = default_config_path() {
+            assert!(
+                p.ends_with("meredian/config.toml"),
+                "the default path must end in meredian/config.toml, got {}",
+                p.display()
+            );
+        }
+        // The structural half, which does not depend on the environment at all.
+        //
+        // ⚠️ The needle is assembled at RUNTIME, and this is a SELF-REFERENCE: `include_str!` here
+        // embeds this very file, so any literal spelling of the searched path written anywhere in
+        // this test — INCLUDING IN ITS OWN COMMENT — matches itself. Measured twice: first with a
+        // literal in the assertion (`left: 1, right: 0`), then with the literal merely present in the
+        // comment beside it (still `left: 1`). So neither the needle NOR this comment may spell it.
+        // Same trap as `src/lib.rs`'s module count, one level more vicious because the file is
+        // reading itself.
+        let src = include_str!("main.rs");
+        let needle = format!("std::fs::{}", "read");
+        assert_eq!(
+            src.matches(&needle).count(),
+            0,
+            "this file composes and `exists()`s paths; it must not open files"
+        );
+    }
+
+    /// `CoreConfig` is NOT `#[derive(Default)]`, and `FadeConfig` has no `Default` impl either — so
+    /// the absent-default branch MUST compose the three explicitly. This test is the record of the
+    /// measurement that decided it.
+    #[test]
+    fn the_built_in_config_is_composed_because_core_config_has_no_default() {
+        let cfg = built_in_config();
+        assert_eq!(
+            cfg.fade.duration_secs, 1800,
+            "the built-in fade length is 1800 s"
+        );
+        assert_eq!(
+            cfg.schedule.mode,
+            meredian::core::ScheduleMode::Auto,
+            "the built-in schedule is Auto with no location, i.e. a daemon that will not tint"
+        );
+        // And the frozen file really has no `Default` for `CoreConfig`, which is why this exists.
+        let core_src = include_str!("core/mod.rs");
+        assert!(
+            !core_src.contains("impl Default for CoreConfig"),
+            "`src/core/mod.rs` must still have no hand-written Default for CoreConfig; if one has \
+             been added, this composition can be revisited"
+        );
+    }
 }
