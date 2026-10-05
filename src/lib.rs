@@ -32,6 +32,15 @@ pub mod core;
 // of `core/`, NOT a member of it, and `src/adapters/mod.rs` stays frozen at exactly four module
 // declarations — the feature gate is read at RUNTIME from `backend_gate::compiled_backends()`
 // instead.
+//
+// ⚠️ `startup_fade` is a THIRD such departure (plan 03-02). It is a top-level sibling of `core/`, NOT
+// a member of it: ROADMAP Phase-3 criterion 5's mechanism, reconstructing the in-fade state a
+// restarted daemon must resume from, and `src/core/` is FROZEN so the shadow is built through
+// `pub` core API rather than by editing core. Its absence from `src/core/mod.rs`'s module map is
+// deliberate and re-verified by that plan.
+//
+// ⚠️ `daemon` is a FOURTH such departure (plan 03-04): LIFECYCLE-1's `calloop` loop, its `AppState`
+// owned BY VALUE, and the two named timer slots. Also a top-level sibling of `core/`, NOT a member.
 pub mod backend;
 pub mod protocol;
 pub mod adapters;
@@ -39,3 +48,4 @@ pub mod backend_gate;
 pub mod detect;
 pub mod reconcile;
 pub mod status;
+pub mod startup_fade;
