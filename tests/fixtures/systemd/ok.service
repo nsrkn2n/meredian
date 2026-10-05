@@ -1,0 +1,12 @@
+# FIXTURE: a unit that MUST pass the gate. This is the POSITIVE CONTROL — without it, a gate which
+# rejects every input is indistinguishable from a working one.
+#
+# ⚠️ `ExecStart` names a path that EXISTS on this host. `/bin/true` does NOT exist on NixOS (measured),
+# and a fixture pointing at it reports `Command /bin/true is not executable` with rc=1 — a false failure
+# about a unit that is fine. `systemd-analyze verify` exits 1 for a missing binary and 0 for everything
+# else that is wrong, which is why the gate needs its own negative control.
+[Unit]
+Description=meredian fixture (must pass)
+[Service]
+Type=simple
+ExecStart=/run/current-system/sw/bin/sh -c 'exit 0'

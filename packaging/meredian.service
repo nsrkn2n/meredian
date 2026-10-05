@@ -1,0 +1,82 @@
+# meredian — night-light daemon, systemd USER unit.
+#
+# ⚠️ THIS FILE IS VERIFIED, NOT INSTALLED. This phase never runs `systemctl --user enable` or
+# `systemctl --user start`: the unit's purpose is to tint the user's screen, and starting it is a change
+# to a running environment that was not requested. The proof that nothing was installed is a TEST in
+# `tests/unit_file.rs` (`nothing_was_installed_or_started`), not a promise in this comment.
+
+[Unit]
+Description=Meredian night-light daemon
+Documentation=https://github.com/meredian/meredian
+
+# ⚠️ ONE ordering mechanism, deliberately.
+#
+# `PartOf=` is a STOP-PROPAGATION relationship: when graphical-session stops or restarts, so does
+# meredian, and — unlike `After=` — meredian is taken DOWN with it rather than merely ordered after it.
+# That is the correct single directive for a per-session service. Adding `After=` + `Wants=` would give
+# three sources of truth for "when does this start" and no way for a reader to tell which is
+# load-bearing; MEASURED, `systemd-analyze verify` exits **0** for a doubled ordering directive, so
+# nothing but a parsed-directive check would notice.
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+# ⚠️ Set EXPLICITLY. `systemd.service(5)` says this "will be implicitly set to `main`" — and implicit is
+# not the same as verified. A `Type=notify` service whose notifications come from a process systemd does
+# not trust is a service systemd kills after a timeout for no visible reason.
+NotifyAccess=main
+WatchdogSec=30s
+
+ExecStart=/usr/bin/meredian run
+
+# ⚠️ THE EXIT CODE HERE IS INVERTED FROM ROADMAP.md AND REQUIREMENTS.md LIFECYCLE-6, AND THE
+# CORRECTION IS MEASURED against `systemd.service(5)` on systemd 261.3:
+#
+#   "when an ExecCondition= command exits with exit code 1 through 254 (inclusive), the remaining
+#    commands are skipped and the unit is NOT marked as failed. … Exit code of 0 … will continue
+#    execution to the next commands."
+#
+# So exit 0 means "condition satisfied, proceed to ExecStart". A self-check that exited 0 with NO display
+# would start the daemon in exactly the conditions the check exists to prevent — and because the skip
+# path is not a failure, `systemctl --user start` would still return 0 and nothing would restart-loop to
+# reveal the mistake. The failure would be SILENT, which is the worst shape a defect can take.
+#
+# `meredian check-session` therefore exits 1 with no display (a clean skip: the unit goes inactive and is
+# NOT marked failed) and 0 with one. `src/main.rs` pins both codes.
+ExecCondition=/usr/bin/meredian check-session
+
+# Restores a neutral screen after the daemon stops, INCLUDING after a crash. `meredian reset` owns its own
+# connection, so it works with the daemon already gone. `--quiet` suppresses the message and never the
+# exit code: systemd READS this directive's exit status, and a quiet success would hide a failed restore
+# permanently.
+ExecStopPost=/usr/bin/meredian reset --quiet
+
+Restart=on-failure
+
+# ⚠️ DERIVED FROM MAN-PAGE SEMANTICS, NOT OBSERVED. `RestartPreventExitStatus=` "will prevent automatic
+# restarts, regardless of the restart setting". Exit 5 is the nested-compositor refusal: refusing is a
+# correct, permanent answer, so restarting it forever would be wrong. ⚠️ The restart-loop itself was
+# NEVER OBSERVED — starting a live unit is out of scope for this phase. Treat this line as derived.
+#
+# MEASURED, and worth knowing: a unit missing this directive entirely still passes
+# `systemd-analyze verify` with rc=0 and empty output, so the parsed-directive test is its only witness.
+RestartPreventExitStatus=5
+
+# ⚠️ NO `ExecReload=`. SIGHUP means "shut down cleanly" in v0.1 ([Q-19]), and declaring `ExecReload=`
+# would make systemd use SIGHUP for a reload that does not exist.
+#
+# ⚠️ NO `Condition…=` DIRECTIVE OF ANY KIND. The obvious candidate tests the MANAGER's environment, not
+# the service's, so it would silently test the wrong thing; and a failed `Condition…=` prevents
+# activation entirely — since graphical-session.target is already active by the time a `WantedBy=`
+# symlink exists, the unit would never run for the rest of the session with no diagnostic. The
+# condition check is spelled out in this paragraph rather than written as a directive, which is why
+# `tests/unit_file.rs` asserts it on PARSED keys: a grep would match this sentence.
+# `ExecCondition=` is the right instrument because it runs AS the service.
+#
+# ⚠️ NO `CollectMode=`. ROADMAP.md and REQUIREMENTS.md LIFECYCLE-6 both ask for it; systemd 261.3 answers
+# `Unknown key 'CollectMode' in section [Service], ignoring.` and EXITS 0. It is not a directive. The
+# mechanism actually wanted — do not restart-loop on a permanent refusal — is
+# `RestartPreventExitStatus=5` above, together with `ExecStopPost=`.
+
+[Install]
+WantedBy=graphical-session.target

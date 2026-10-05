@@ -1,0 +1,12 @@
+# FIXTURE: a unit that MUST FAIL the gate. This is the NEGATIVE CONTROL, and it is the reason the gate
+# has teeth: `systemd-analyze verify` EXITS 0 on an unknown key while printing a warning, so without
+# this fixture the rc-only form of the check would pass a broken unit and nobody would know.
+#
+# `CollectMode` is here because it is the directive ROADMAP.md and REQUIREMENTS.md LIFECYCLE-6 actually
+# ask for, and it is not a systemd directive. That is why the shipped unit must not contain it.
+[Unit]
+Description=meredian fixture (must fail: bogus key below)
+[Service]
+Type=simple
+ExecStart=/run/current-system/sw/bin/sh -c 'exit 0'
+CollectMode=inactive-or-failed
