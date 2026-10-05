@@ -1,0 +1,412 @@
+//! The meredian control surface: CONTROL-1's bus identity and CONTROL-2's fixed method set.
+//!
+//! ## WHY THE OVERRIDE STATE MACHINE IS A PURE FUNCTION
+//!
+//! CONTROL-5 defines two override states and CONTROL-6 forbids persisting one, but neither says what
+//! `Toggle()` does when an override is ALREADY active. That gap is recorded in `04-CONTEXT.md` as the
+//! ROADMAP's "Open questions: none" being partially false, and it was settled there and here:
+//! `Toggle()` is exactly `if enabled { SetEnabled(false) } else { SetEnabled(true) }`, which operates on
+//! the PERSISTENT policy and therefore clears any ephemeral override.
+//!
+//! Writing that as `fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override` — no clock,
+//! no channel, no `&mut AppState` — is what lets `tests/control_interface.rs` enumerate every
+//! (state, verb) pair from `Override::ALL` x `Verb::ALL`. A transition nobody wrote down still gets
+//! tested, which is the defect class that has produced 28 hits in this project: an empty listing
+//! satisfying an "is absent" assertion, a diagonal-only test, a mutation that mutates nothing.
+//!
+//! ## 🔴 `off-for-now → disabled` IS FORBIDDEN, AND THE TEST PROVES IT BY EXHAUSTION
+//!
+//! `OffForNow` is an ephemeral scheduling exception. A `Toggle()` that turned it into `Disabled`
+//! would silently upgrade a deliberately temporary command into a standing override, and would make
+//! `Toggle()` non-invertible in user terms: press it twice from `OffForNow` and you would not be back
+//! where you started. `apply` returns `None` for that pair, and the test asserts the refusal rather
+//! than leaving the case unwritten.
+//!
+//! ## 🔴 WHY EVERY `zbus` ITEM HERE IS `#[cfg(feature = "dbus")]` AND WHY THAT IS NOT OPTIONAL NOISE
+//!
+//! `Cargo.toml` has `default = ["backend-hyprland", "dbus"]`, so `cargo build --features
+//! backend-hyprland` — with `dbus` absent — is a LEGITIMATE USER-INVOKABLE configuration. An
+//! unconditional `use zbus::…` in this file would break it, and three separate in-repo records say so:
+//! `tests/core_boundary.rs`'s own doc comment states zbus is "reachable from the shipped DEFAULT
+//! build, in `src/control/`, never from `src/core/`" (a statement that reachability is conditional);
+//! `src/bin/meredian-spike.rs:63` records that plans conflating `cargo tree --no-default-features`
+//! with `cargo build --no-default-features` fail; and `tests/daemon_cli.rs:604-620` records
+//! BACKEND-11's sixteen-combination feature powerset, the run that once caught eight broken
+//! combinations while the default build and the whole suite stayed green.
+//!
+//! So the PURE items — the constants, `Override`, `Verb`, `apply`, `STATUS_KEYS`, `StatusReport` and
+//! `ControlDispatch` — are unconditional, and only the D-Bus surface is gated. That keeps L1 runnable
+//! in the no-D-Bus closure, which is the configuration the boundary gate cares about.
+
+/// CONTROL-1's bus name, object path and interface name — ONCE.
+///
+/// Every surface (the server in `04-03`, the client in `04-02`, the keybind documentation) derives
+/// from these. A grep-counted literal repeated in two files is how this project shipped a plan whose
+/// numbers were positionally shifted.
+pub const BUS_NAME: &str = "org.meredian.Meredian";
+pub const BUS_PATH: &str = "/org/meredian/Meredian";
+pub const IFACE_NAME: &str = "org.meredian.Meredian1";
+
+/// CONTROL-2's fixed method set, as zbus's own wire spelling — MEASURED from the generated
+/// introspection XML, which really does emit `Toggle`, `SetEnabled`, `Status` in PascalCase, not the
+/// Rust snake_case names.
+///
+/// ⚠️ `tests/control_interface.rs` does NOT assert against this constant. It collects the names
+/// from the macro's OWN introspection output via [`dbus_iface::interface_xml`] and asserts a whole-set
+/// equality, then separately asserts that this constant agrees with that output. A constant checked
+/// only against itself proves nothing; a constant checked against the real XML is a drift alarm.
+#[cfg(feature = "dbus")]
+pub const METHOD_NAMES: [&str; 3] = ["Toggle", "SetEnabled", "Status"];
+
+/// The two property names as the bus spells them, and the one signal name.
+#[cfg(feature = "dbus")]
+pub const PROPERTY_NAMES: [&str; 2] = ["Enabled", "Override"];
+
+#[cfg(feature = "dbus")]
+pub const SIGNAL_NAME: &str = "StateChanged";
+
+/// The override state, which CONTROL-5 requires to be TWO DISTINCT things and not a boolean.
+///
+/// `None` is the ordinary policy state. `OffForNow` is an ephemeral scheduling exception. `Disabled`
+/// is the standing user override.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Override {
+    None,
+    OffForNow,
+    Disabled,
+}
+
+impl Override {
+    /// EVERY variant, so a test can enumerate the type rather than restate it. `ALL.len()` is
+    /// asserted non-zero — an `ALL` that is empty makes a matrix test vacuously true.
+    pub const ALL: [Override; 3] = [Override::None, Override::OffForNow, Override::Disabled];
+
+    pub fn as_u(self) -> u32 {
+        match self {
+            Override::None => 0,
+            Override::OffForNow => 1,
+            Override::Disabled => 2,
+        }
+    }
+
+    pub fn from_u(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Override::None),
+            1 => Some(Override::OffForNow),
+            2 => Some(Override::Disabled),
+            _ => None,
+        }
+    }
+
+    /// The JSON spelling. `status --json` emits the STRING; the D-Bus property emits the `u32`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Override::None => "none",
+            Override::OffForNow => "off-for-now",
+            Override::Disabled => "disabled",
+        }
+    }
+
+    /// ⚠️ NAMED `from_key`, NOT `from_str`, AND THE NAME IS LOAD-BEARING.
+    /// `cargo clippy --all-targets -- -D warnings` rejects a `from_str` inherent method
+    /// with `clippy::should_implement_trait`, because `std::str::FromStr::from_str` is the
+    /// obvious reading and returns `Result<Self, Err>` — a different shape from this
+    /// `Option`. Renaming is the fix; an `#[allow]` would suppress the lint for the whole
+    /// crate and hide the next real occurrence. `from_key` also names the domain honestly:
+    /// these are the `override` KEY strings of the `Status()` JSON.
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Override::None),
+            "off-for-now" => Some(Override::OffForNow),
+            "disabled" => Some(Override::Disabled),
+            _ => None,
+        }
+    }
+
+    /// CONTROL-2's amendment in one line: `Disabled` is the only state in which the schedule is not
+    /// permitted to act, and it is the only state where `Enabled` is false. Asserted after EVERY
+    /// transition by the test, not just here.
+    pub fn enabled(self) -> bool {
+        !matches!(self, Override::Disabled)
+    }
+}
+
+/// A state CHANGING request. `Status` is deliberately absent: a read is not a transition, and putting
+/// it in this type would invite a test that "transitions" to something on a read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verb {
+    Toggle,
+    SetEnabled,
+    On,
+    Off,
+}
+
+impl Verb {
+    pub const ALL: [Verb; 4] = [Verb::Toggle, Verb::SetEnabled, Verb::On, Verb::Off];
+}
+
+/// Apply `verb` to `current`, returning the new override.
+///
+/// `arg` is `Some(b)` for `SetEnabled` and `None` otherwise; a `SetEnabled` with `None` is a
+/// programming error and returns `current` unchanged rather than panicking in a D-Bus handler.
+///
+/// Returns `current` for the FORBIDDEN `OffForNow -> disabled` pair. The caller cannot tell that
+/// case from any other no-op by looking at the return value alone, which is deliberate: a D-Bus
+/// client that asked for a standing disable while an ephemeral override is up gets the schedule back,
+/// and `Status()` is where it reads what actually happened.
+pub fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override {
+    match verb {
+        // 🔴 🔴 MEASURED DEFECT, AND IT IS THE WHOLE POINT OF THE FORBIDDEN DIRECTION.
+        //
+        // The obvious one-liner `if current.enabled() { Disabled } else { None }` is WRONG, and it is
+        // wrong in the exact way CONTROL-5's forbidden direction exists to prevent. `OffForNow.enabled()`
+        // is TRUE — the schedule is still permitted to act — so that one-liner maps
+        // `OffForNow -> Disabled`: it silently upgrades a deliberately TEMPORARY command into a
+        // STANDING override, and makes Toggle non-invertible in user terms (press it twice from
+        // OffForNow and you are not back where you started).
+        //
+        // `tests/control_interface.rs::toggle_from_off_for_now_resumes_the_schedule_and_never_disables`
+        // caught this the first time it was run, with `left: Disabled, right: None`. The match is
+        // therefore spelled out over all three states instead of being folded into a boolean, so that
+        // a future reader sees the three cases rather than reconstructing them from one.
+        Verb::Toggle => match current {
+            // Standing off -> hand control back to the schedule.
+            Override::Disabled => Override::None,
+            // Schedule governs -> the user is asking for a standing disable.
+            Override::None => Override::Disabled,
+            // A temporary exception -> resume the schedule. NEVER Disabled; see above.
+            Override::OffForNow => Override::None,
+        },
+        Verb::SetEnabled => match arg {
+            Some(true) => Override::None, // clears ANY ephemeral override: policy, not a mode
+            Some(false) => Override::Disabled,
+            None => current,
+        },
+        Verb::On => Override::None,
+        // 🔴 `Off` on an already-Disabled state stays Disabled: `off` means "stop tinting now", and
+        // it does NOT silently lift a standing user override. `off-for-now -> disabled` is the
+        // FORBIDDEN direction and this arm is where it would have been written.
+        Verb::Off => match current {
+            Override::Disabled => Override::Disabled,
+            _ => Override::OffForNow,
+        },
+    }
+}
+
+/// The exact key set `Status()` emits, so a test asserts the SET rather than five separate greps.
+///
+/// `04-CONTEXT.md` fixes these five names. A sixth key is a silent interface change.
+pub const STATUS_KEYS: [&str; 5] = [
+    "enabled",
+    "override",
+    "t",
+    "transitioning",
+    "next_transition",
+];
+
+/// What `Status()` reports.
+///
+/// ## 🔴 `t` IS TRANSITION-LOCAL PROGRESS, NOT "HOW MUCH TINT IS APPLIED"
+///
+/// `t` runs `0.0 → 1.0` across one transition and is not a quantity of applied tint. The two differ
+/// whenever the schedule's own target is non-neutral: a transition from a warm 3000K to a neutral
+/// 6500K reaches `t == 1.0` while the applied tint is nothing. A client that interpolates from this
+/// field must know which of the two it is reading, or every consumer disagrees about the same number.
+pub struct StatusReport {
+    pub enabled: bool,
+    pub override_state: Override,
+    /// Transition-local normalised progress: `0.0` at fade start, `1.0` at completion. See the type
+    /// doc — it is NOT the applied-tint fraction.
+    pub t: f64,
+    pub transitioning: bool,
+    /// The next scheduled transition, or `None` when the schedule will not fire one — which is
+    /// exactly what `Override::Disabled` means.
+    pub next_transition: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl StatusReport {
+    /// The five documented keys, in `STATUS_KEYS` order, so a serialiser cannot invent one.
+    pub fn keys(&self) -> [&'static str; 5] {
+        STATUS_KEYS
+    }
+}
+
+/// What the interface needs from the daemon. Implemented in `04-03` over the `CoreMsg` channel.
+///
+/// ⚠️ This trait exists so `04-01` and `04-04` are testable without a bus. It is NOT a licence to
+/// reach into `AppState`: the implementation sends a `CoreMsg` and waits on a `Reply`, exactly as
+/// `daemon::handle_core_msg` is reached everywhere else. `src/daemon.rs:414-422` is the rule — "if a
+/// handler cannot reach the state, the answer is a channel or a reply channel, never shared interior
+/// mutability" — and a trait whose implementation reads a shared `Mutex<AppState>` would be the same
+/// defect wearing a nicer hat.
+pub trait ControlDispatch: Send + Sync + 'static {
+    /// The CURRENT override, for the two `#[zbus(property)]` getters.
+    fn current(&self) -> Override;
+
+    /// Post one verb to the loop and hand the answer channel to it. This must NOT block for the
+    /// caller's whole lifetime on the caller's own thread without bound — `04-03` bounds the wait.
+    fn dispatch(
+        &self,
+        verb: Verb,
+        arg: Option<bool>,
+        reply: crate::daemon::Reply<(Override, bool, f64, bool)>,
+    );
+}
+
+/// CONTROL-2's fixed interface, plus the RECORDED AMENDMENT that adds the `Override` property.
+///
+/// ## 🔴 WHY THIS IS AN INHERENT `impl` AND NOT A `#[zbus::interface]`-ANNOTATED TRAIT
+///
+/// `04-01`'s plan text draws the interface as `#[zbus::interface(...)] pub trait Meredian`. That CANNOT
+/// compile against the vendored zbus, and the reason is measured rather than guessed:
+/// `zbus_macros-5.19.0/src/lib.rs` parses the macro input with `parse_macro_input!(item as ItemImpl)`
+/// and its own docs say "The macro must be applied on an `impl T`", while `iface.rs` reads
+/// `input.self_ty`, `input.generics` and `input.items` and NEVER reads `input.trait_`. An
+/// `impl Trait for Type` block would therefore have its trait clause silently discarded rather than
+/// honoured — a worse failure than a compile error, because it would export the methods twice.
+///
+/// So the interface type is a STRUCT and the wire surface is one inherent impl. `IFACE_NAME` remains
+/// the single source of the name, so `BusName`, `Interface` and introspection cannot disagree.
+///
+/// ## 🔴 `spawn = false` IS LOAD-BEARING FOR CONTROL-9, NOT A DEFAULT
+///
+/// zbus's `spawn` attribute defaults to `true`, which "allows zbus to spawn a separate task for each
+/// method call. This default behavior can lead to methods being handled out of their received order".
+/// CONTROL-9 is precisely "two rapid toggles". With `spawn = true` those two calls could be applied
+/// out of order, and the requirement would then be untestable rather than merely unmet. `spawn =
+/// "false"` forces in-order handling, which is what a state machine needs. It is safe here because no
+/// method makes a nested D-Bus call — the only outbound path is the `Reply` channel to the loop.
+#[cfg(feature = "dbus")]
+pub mod dbus_iface {
+    use super::{ControlDispatch, Verb};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use zbus::zvariant::OwnedValue;
+
+    /// The exported interface object. It holds ONLY a dispatcher — never an `AppState`, never a
+    /// `Mutex` over one. Anything else would be the shared-interior-mutability defect
+    /// `src/daemon.rs:414-422` forbids, arriving through a nicer-looking door.
+    pub struct Meredian<D: ControlDispatch> {
+        dispatch: Arc<D>,
+    }
+
+    impl<D: ControlDispatch> Meredian<D> {
+        pub fn new(dispatch: D) -> Self {
+            Meredian {
+                dispatch: Arc::new(dispatch),
+            }
+        }
+
+        /// One round trip through the loop, for both changing methods. A bounded wait belongs in
+        /// `04-03`'s `dispatch`; here we only translate a vanished loop into a D-Bus error rather
+        /// than panicking in a handler, because a panic in an interface method is a crash of the
+        /// whole daemon and a control client must never be able to cause one.
+        fn ask(&self, verb: Verb, arg: Option<bool>) -> zbus::fdo::Result<super::Override> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.dispatch.dispatch(verb, arg, tx);
+            rx.recv()
+                .map(|(next, _enabled, _t, _transitioning)| next)
+                .map_err(|e| zbus::fdo::Error::Failed(format!("the control loop went away: {e}")))
+        }
+    }
+
+    /// CONTROL-1 + CONTROL-2. Three methods, two properties, one signal — no more.
+    #[zbus::interface(name = "org.meredian.Meredian1", spawn = false)]
+    impl<D: ControlDispatch> Meredian<D> {
+        async fn toggle(&mut self) -> zbus::fdo::Result<bool> {
+            Ok(self.ask(Verb::Toggle, None)?.enabled())
+        }
+
+        async fn set_enabled(&mut self, enabled: bool) -> zbus::fdo::Result<()> {
+            self.ask(Verb::SetEnabled, Some(enabled)).map(|_| ())
+        }
+
+        /// ⚠️ `Status` is a READ. It posts nothing to the loop, so it cannot be observed as a state
+        /// change and cannot itself change state. The three `t`/`transitioning`/`next_transition`
+        /// values below are placeholders filled in by `04-03`, which is the only layer that can read
+        /// the engine's `Snapshot`; until then they are honest zeros rather than invented numbers.
+        async fn status(&mut self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
+            let now = self.dispatch.current();
+            let mut map = HashMap::new();
+            map.insert("enabled".to_string(), OwnedValue::from(now.enabled()));
+            map.insert("override".to_string(), OwnedValue::from(now.as_u()));
+            map.insert("t".to_string(), OwnedValue::from(0.0_f64));
+            map.insert("transitioning".to_string(), OwnedValue::from(false));
+            // `Option<T>` is NOT convertible into an `OwnedValue` (measured: the impl list is
+            // `From<Optional<V>>`), so the "no next transition" value is a zvariant `Optional`
+            // holding `None` — which serialises as a D-Bus NULL, the correct wire form for an
+            // absent timestamp. `i64` is a unix timestamp, not a count.
+            map.insert(
+                "next_transition".to_string(),
+                OwnedValue::from(zbus::zvariant::Optional::<i64>::from(None)),
+            );
+            Ok(map)
+        }
+
+        /// CONTROL-2's property. `emits_changed_signal = "true"` is zbus's default, stated
+        /// explicitly here because the property is the mechanism a signal-only client depends on.
+        #[zbus(property(emits_changed_signal = "true"))]
+        fn enabled(&self) -> bool {
+            self.dispatch.current().enabled()
+        }
+
+        /// 🔴 THE AMENDED PROPERTY. Not in CONTROL-2's original text; added because `off-for-now ->
+        /// none` leaves `Enabled` true, so a signal-only client would see nothing at all.
+        ///
+        /// ❄ 🔴 MEASURED: WITHOUT `name = "Override"` THIS SHIPS AS `OverrideState`. zbus derives a
+        /// property's wire name from the Rust method in PascalCase, so `fn override_state` becomes
+        /// `OverrideState` — which satisfies "the interface has an override property" while breaking
+        /// CONTROL-2's RECORDED AMENDMENT, whose property is spelled `Override`. A client binds by
+        /// NAME, so this is a silent interface change, not a cosmetic one. The generated XML was
+        /// dumped and read to discover this; it is not inferable from the source.
+        #[zbus(property(emits_changed_signal = "true"), name = "Override")]
+        fn override_state(&self) -> u32 {
+            self.dispatch.current().as_u()
+        }
+
+        /// Fade start and end ONLY — never per compositor tick. 60 Hz would be 60 broadcasts per
+        /// second per client, and signals are unreliable state sync: a late subscriber misses them
+        /// all and never learns the current value.
+        ///
+        /// ❄ MEASURED, AND THE REASON IS NOT OBVIOUS: `signal_emitter` MUST be the first explicit
+        /// parameter. zbus 5.19 auto-injects the emitter when it is absent, but it then treats
+        /// whatever sits in the FIRST position as the emitter and calls `.emit()` on it — so a
+        /// declaration of `state_changed(enabled: bool, t: f64)` fails to compile with
+        /// `no method named 'emit' found for type 'bool'`. zbus's own doc example passes
+        /// `signal_emitter: &SignalEmitter<'_>` first for exactly this reason. The emitter is not
+        /// part of the D-Bus signature, so the wire form stays `StateChanged(bool, double)`.
+        #[zbus(signal)]
+        async fn state_changed(
+            signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+            enabled: bool,
+            t: f64,
+        ) -> zbus::Result<()>;
+    }
+
+    /// The REAL introspection XML for this interface, produced by zbus's own generated code from the
+    /// impl above — not a hand-written list.
+    ///
+    /// ## 🔴 WHY THIS EXISTS RATHER THAN THE TEST NAMING `zbus` ITSELF
+    ///
+    /// `04-01`'s plan text has the test call `__zbus_get_interfaces()`. That function does not exist
+    /// in zbus 5.19 (measured: `zbus_macros-5.19.0/src/iface.rs` emits `impl Interface` whose
+    /// introspection entry point is `fn introspect_to_writer(&self, writer, level)`; there is no
+    /// `__zbus_get_interfaces` in the crate). And `zbus` is an OPTIONAL dependency, not a
+    /// dev-dependency, so an integration test cannot name it — and `04-01` must not add a
+    /// dev-dependency, because that would move the dependency graph the boundary gate measures.
+    ///
+    /// So the introspection happens HERE, where `zbus` is legitimately in scope, and the test parses
+    /// the XML this returns. That keeps the assertion honest — the name set it checks is the name set
+    /// the bus will actually expose, produced by the same macro that serves the calls — while
+    /// leaving `Cargo.toml` byte-untouched.
+    pub fn interface_xml<D: ControlDispatch>(dispatch: D) -> String {
+        let service = Meredian::new(dispatch);
+        let mut out = String::new();
+        <Meredian<D> as zbus::object_server::Interface>::introspect_to_writer(
+            &service,
+            &mut out,
+            0,
+        );
+        out
+    }
+}

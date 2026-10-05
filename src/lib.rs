@@ -70,3 +70,11 @@ pub mod notify;
 // `$TZ`, and `$TZ` is unset on a machine whose localtime is America/Detroit.
 pub mod timezone;
 pub mod privacy;
+
+// ⚠️ `control` is an EIGHTH such departure (plan 04-01): CONTROL-1's bus identity and CONTROL-2's fixed
+// method set. A top-level sibling of `core/`, NOT a member — and the load-bearing detail is that only
+// its `dbus_iface` submodule is `#[cfg(feature = "dbus")]`. The pure parts (the three constants,
+// `Override`, `Verb`, `apply`, `STATUS_KEYS`, `StatusReport`, `ControlDispatch`) are unconditional, so
+// the override state machine stays testable in the no-D-Bus closure that `tests/core_boundary.rs`
+// guards, while `--features backend-hyprland` without `dbus` still compiles.
+pub mod control;

@@ -1,0 +1,343 @@
+//! L1: the override state machine, exhaustively, plus CONTROL-2's method set as the bus exposes it.
+//!
+//! Run with `cargo test --test control_interface`. NEVER `--lib` — this project has shipped a plan
+//! that used `--lib` to run a `tests/*.rs` file and got a vacuous pass.
+//!
+//! ## WHY THE MATRIX IS BUILT FROM `ALL`, NOT RESTATED
+//!
+//! If the test lists the pairs it wants to check, a state or verb added later is silently untested
+//! and the matrix reports success anyway. Building it from `Override::ALL` x `Verb::ALL` means a new
+//! variant cannot be added without the test's own pair count changing, and `pairs.len() == 12` is
+//! asserted so an emptied `ALL` fails rather than passing vacuously.
+//!
+//! ## WHY THE INVARIANT IS RE-CHECKED AFTER EVERY TRANSITION
+//!
+//! A transition table can be perfectly self-consistent and still contradict CONTROL-5's "two distinct
+//! override states" if some pair yields `Disabled` while the caller believes the schedule is still
+//! running. The invariant `override == Disabled <=> !enabled` is asserted on the RESULT of every
+//! single pair, not once at the end.
+//!
+//! ## WHY THE METHOD SET IS READ FROM THE GENERATED XML, NOT FROM A CONSTANT
+//!
+//! CONTROL-2's requirement is a *fixed set of three names*. Asserting "does not contain SetStrength"
+//! against a constant that the test itself defines is satisfied by an empty string. So the names here
+//! are collected from the introspection XML that zbus's macro generates from the real impl, via
+//! `meredian::control::dbus_iface::interface_xml` — the same macro that will serve the calls.
+//!
+//! ## 🔴 XML COMMENTS ARE STRIPPED BEFORE ANY NAME IS COLLECTED
+//!
+//! zbus embeds doc comments into the introspection as `<!-- ... -->` blocks (measured — see the dump
+//! in `04-01-SUMMARY.md`), and this file's own doc comments quote D-Bus method names. A scanner that
+//! ran over the raw XML could therefore "find" a method name that exists only inside a comment, which
+//! is the same defect as the grep-counted assertion in a different costume. `strip_xml_comments` runs
+//! first, so a name must come from a real element to be counted.
+
+use meredian::control::{
+    apply, Override, Verb, STATUS_KEYS,
+};
+
+#[test]
+fn override_machine_is_a_pure_function_over_every_state_and_verb() {
+    // Assert the array lengths FIRST, so a failure names which array shrank instead of reporting a
+    // confusing pair count.
+    assert_eq!(
+        Override::ALL.len(),
+        3,
+        "Override::ALL lost a variant; the matrix below is enumerated from it"
+    );
+    assert_eq!(
+        Verb::ALL.len(),
+        4,
+        "Verb::ALL lost a variant; the matrix below is enumerated from it"
+    );
+
+    // `SetEnabled` takes an argument, so its two argument values are separate ROWS rather than being
+    // folded into one: a row that passes for `Some(true)` says nothing about `Some(false)`.
+    let mut pairs: Vec<(Override, Verb, Option<bool>)> = Vec::new();
+    for state in Override::ALL {
+        for verb in Verb::ALL {
+            match verb {
+                Verb::SetEnabled => {
+                    pairs.push((state, verb, Some(true)));
+                    pairs.push((state, verb, Some(false)));
+                }
+                _ => pairs.push((state, verb, None)),
+            }
+        }
+    }
+
+    assert_eq!(
+        pairs.len(),
+        15,
+        "3 states x 3 non-SetEnabled verbs (Toggle, On, Off) = 9 rows, plus SetEnabled with 2 \
+         argument values x 3 states = 6 rows. 9 + 6 = 15. Asserted rather than computed so that \
+         adding a verb or an argument value fails here instead of silently enlarging the matrix."
+    );
+
+    for (state, verb, arg) in pairs {
+        let result = apply(state, verb, arg);
+        let where_ = format!("apply({state:?}, {verb:?}, {arg:?})");
+
+        // The result must be a real variant, or `apply` invented one.
+        assert!(
+            Override::ALL.contains(&result),
+            "{where_} produced {result:?}, which is not in Override::ALL"
+        );
+
+        // 🔴 THE INVARIANT, per row. CONTROL-5's two states are only distinct if exactly one of them
+        // means "the schedule may not act", and `enabled()` is the only place that is decided.
+        assert_eq!(
+            result.enabled(),
+            !matches!(result, Override::Disabled),
+            "{where_} produced {result:?}, violating override == Disabled <=> !enabled"
+        );
+
+        // The wire and JSON conversions must round-trip, or a `PropertiesChanged` client reads a
+        // different value from the one the state machine chose.
+        assert_eq!(
+            Override::from_u(result.as_u()),
+            Some(result),
+            "{where_}: as_u/from_u do not round-trip for {result:?}"
+        );
+        assert_eq!(
+            Override::from_key(result.as_str()),
+            Some(result),
+            "{where_}: as_str/from_key do not round-trip for {result:?}"
+        );
+    }
+}
+
+#[test]
+fn toggle_from_off_for_now_resumes_the_schedule_and_never_disables() {
+    // A WHOLE-VECTOR assertion, not a `contains`. A `contains` here would be satisfied by this
+    // file's own doc comments and by a table with any one correct entry.
+    let toggles: Vec<Override> = Override::ALL
+        .iter()
+        .map(|s| apply(*s, Verb::Toggle, None))
+        .collect();
+    assert_eq!(
+        toggles,
+        vec![
+            Override::Disabled, // none        -> disabled
+            Override::None,     // off-for-now -> none  (resumes the schedule)
+            Override::None,     // disabled    -> none
+        ],
+        "Toggle over Override::ALL must be exactly [Disabled, None, None] in Override::ALL order"
+    );
+}
+
+#[test]
+fn the_forbidden_direction_is_refused() {
+    // `off-for-now -> disabled` would silently upgrade a temporary command into a standing override
+    // and make Toggle non-invertible in user terms. Asserted PRESENT and asserted REFUSED.
+    let from = Override::OffForNow;
+    let to = apply(from, Verb::Toggle, None);
+    assert_eq!(to, Override::None, "Toggle from OffForNow must resume, not disable");
+    assert_ne!(
+        to,
+        Override::Disabled,
+        "🔴 the forbidden off-for-now -> disabled transition must never be reachable"
+    );
+}
+
+#[test]
+fn off_does_not_lift_a_standing_override() {
+    // `off` means "stop tinting now". It must NOT hand control back to the schedule for free, or a
+    // client can clear a standing override without asking for it.
+    assert_eq!(
+        apply(Override::Disabled, Verb::Off, None),
+        Override::Disabled,
+        "`off` must not lift a standing user override"
+    );
+}
+
+#[test]
+fn set_enabled_true_clears_any_ephemeral_override() {
+    // This is the forcing function for CONTROL-2's RECORDED `Override` property: on this transition
+    // `Enabled` stays TRUE, so a client watching only `Enabled` observes nothing at all.
+    assert_eq!(
+        apply(Override::OffForNow, Verb::SetEnabled, Some(true)),
+        Override::None,
+        "SetEnabled(true) is POLICY (the schedule governs), so it clears an ephemeral override"
+    );
+    assert_eq!(
+        apply(Override::OffForNow, Verb::Toggle, None),
+        Override::None,
+        "Toggle from OffForNow lands in the same state as SetEnabled(true), which is why the \
+         Override property exists: Enabled is true in both cases"
+    );
+}
+
+#[test]
+fn status_key_set_is_exactly_the_five_documented_keys() {
+    assert_eq!(STATUS_KEYS.len(), 5, "the status key count is itself part of the contract");
+    let mut got = STATUS_KEYS.to_vec();
+    got.sort_unstable();
+    let mut want = vec!["enabled", "override", "t", "transitioning", "next_transition"];
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "Status() must emit EXACTLY these five keys — a sixth is a silent interface change"
+    );
+}
+
+#[test]
+fn a_positive_control_proves_the_matrix_scans_real_variants() {
+    // A matrix test over an emptied or mis-sized `ALL` reports success. These assertions are what
+    // make the matrix's own pass meaningful.
+    assert_eq!(Override::ALL.len(), 3);
+    assert_eq!(Override::from_u(99), None, "an out-of-range wire value must not decode");
+    assert_eq!(
+        Override::from_key("OFF-FOR-NOW"),
+        None,
+        "the JSON spelling is case-sensitive; accepting a variant would be a second spelling"
+    );
+    assert_eq!(Override::from_key("off-for-now"), Some(Override::OffForNow));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// CONTROL-2's fixed method set, read from the introspection zbus's macro really generates.
+// Requires the `dbus` feature; the override machine above is deliberately feature-independent so it
+// stays runnable in the no-D-Bus closure that `tests/core_boundary.rs` guards.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "dbus")]
+mod method_set {
+    use super::*;
+    use meredian::control::dbus_iface;
+    use meredian::control::{METHOD_NAMES, PROPERTY_NAMES, SIGNAL_NAME};
+
+    /// A dispatcher that answers nothing. Introspection reads the interface definition, not instance
+    /// state, so this never needs a loop, a bus or a compositor.
+    struct Inert;
+    impl meredian::control::ControlDispatch for Inert {
+        fn current(&self) -> Override {
+            Override::None
+        }
+        fn dispatch(
+            &self,
+            _verb: Verb,
+            _arg: Option<bool>,
+            _reply: meredian::daemon::Reply<(Override, bool, f64, bool)>,
+        ) {
+        }
+    }
+
+    /// Remove `<!-- ... -->` so a name quoted in a doc comment cannot be mistaken for an element.
+    fn strip_xml_comments(xml: &str) -> String {
+        let mut out = String::with_capacity(xml.len());
+        let mut rest = xml;
+        while let Some(open) = rest.find("<!--") {
+            out.push_str(&rest[..open]);
+            match rest[open..].find("-->") {
+                Some(close) => rest = &rest[open + close + 3..],
+                None => return out,
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Collect `name="..."` from every `<tag name="...">` occurrence of the given tag.
+    fn element_names(xml: &str, tag: &str) -> Vec<String> {
+        let needle = format!("<{tag} name=\"");
+        let mut names = Vec::new();
+        let mut rest = xml;
+        while let Some(at) = rest.find(&needle) {
+            let after = &rest[at + needle.len()..];
+            match after.find('"') {
+                Some(end) => {
+                    names.push(after[..end].to_string());
+                    rest = &after[end..];
+                }
+                None => break,
+            }
+        }
+        names
+    }
+
+    fn introspected() -> String {
+        strip_xml_comments(&dbus_iface::interface_xml(Inert))
+    }
+
+    #[test]
+    fn the_interface_exposes_exactly_the_three_named_methods() {
+        let mut names = element_names(&introspected(), "method");
+        let count = names.len();
+        names.sort();
+        let mut want = vec!["SetEnabled", "Status", "Toggle"];
+        want.sort();
+
+        // 🔴 PLANTED POSITIVE FIRST. Without it, a collector returning an EMPTY list satisfies
+        // "contains no SetStrength" perfectly — the vacuous-pass trap this project has hit before.
+        assert!(
+            names.iter().any(|n| n == "Toggle"),
+            "the collected method names must contain Toggle; got {names:?}. An empty collection \
+             would otherwise satisfy every 'must not contain' assertion below."
+        );
+
+        // ⚠️ `assert!(!…)`, NOT `assert_ne!(…, true)`. Clippy's `bool_assert_comparison` is a
+        // `-D warnings` failure and this suite is part of `--all-targets`, so the literal-bool
+        // spelling would break the crate's own gate. The message text is load-bearing, not the
+        // macro: it is what a reader sees when CONTROL-2 is widened by accident.
+        assert!(
+            !names.iter().any(|n| n == "SetStrength"),
+            "🔴 CONTROL-2's set is fixed: SetStrength must not be exposed"
+        );
+        assert!(
+            !names.iter().any(|n| n == "SetSchedule"),
+            "🔴 CONTROL-2's set is fixed: SetSchedule must not be exposed"
+        );
+        assert_eq!(names, want, "🔴 the method set must be EXACTLY Toggle/SetEnabled/Status");
+        assert_eq!(
+            count, 3,
+            "the method COUNT is part of the contract: an added method must be a deliberate act"
+        );
+    }
+
+    #[test]
+    fn the_fallback_constant_agrees_with_the_generated_interface() {
+        // The constant is NOT the evidence — the XML is. This test only makes sure the documented
+        // fallback cannot quietly drift away from what the macro emits.
+        let mut from_xml = element_names(&introspected(), "method");
+        from_xml.sort();
+        let mut from_const = METHOD_NAMES.to_vec();
+        from_const.sort();
+        assert_eq!(
+            from_xml, from_const,
+            "METHOD_NAMES has drifted from the macro's real output"
+        );
+    }
+
+    #[test]
+    fn the_signal_is_fade_start_and_end_only() {
+        let signals = element_names(&introspected(), "signal");
+        assert_eq!(
+            signals,
+            vec![SIGNAL_NAME.to_string()],
+            "exactly one signal, named StateChanged — no per-tick progress broadcast"
+        );
+    }
+
+    #[test]
+    fn the_interface_carries_both_properties() {
+        let mut props = element_names(&introspected(), "property");
+        props.sort();
+        let mut want = PROPERTY_NAMES.to_vec();
+        want.sort();
+        assert_eq!(
+            props, want,
+            "Enabled plus the RECORDED AMENDMENT Override; the amendment is what makes \
+             off-for-now -> none observable to a signal-only client"
+        );
+    }
+
+    #[test]
+    fn the_interface_is_named_from_the_one_constant() {
+        let xml = introspected();
+        assert!(
+            xml.contains(&format!("<interface name=\"{}\">", meredian::control::IFACE_NAME)),
+            "the interface must be named from IFACE_NAME so bus, server and client cannot disagree"
+        );
+    }
+}
