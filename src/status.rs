@@ -470,9 +470,9 @@ fn ctm_word(r: &ProbeResult) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        capability_line, chosen_capability, render, signal_lines, CapabilityEvidence,
-        ChosenCapability, FamilySignals, Signal, StatusView, WritePath, KWIN_IS_KELVIN_ONLY,
-        MUTTER_CTM_IS_A_NO_OP, NO_SURFACE,
+        capability_line, chosen_capability, notes_for, render, signal_lines, temperature_for,
+        CapabilityEvidence, ChosenCapability, FamilySignals, Signal, StatusView, WritePath,
+        KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE,
     };
     use crate::backend::{ProbeResult, TintCapability};
     use crate::detect::{CompositorKind, DetectError, Detection, NameSource, ProcessTree};
@@ -930,6 +930,160 @@ mod tests {
         assert!(text.contains("evidence: unconfirmed"), "{text}");
         // ⚠️ On the FULL token, because `unconfirmed` CONTAINS `confirmed`.
         assert!(!text.contains("evidence: confirmed"), "{text}");
+    }
+
+    // ── A15: the honesty note is load-bearing, not decorative ─────────────────
+
+    /// The `notes:` section, bullets stripped. **Scoped to the block on purpose.**
+    ///
+    /// ⚠️ `UNCONFIRMED` occurs in TWO production strings — the evidence payload `temperature_for`
+    /// builds at `:320` ("…so this is an UNCONFIRMED report from the desktop name alone") and the
+    /// note `notes_for` builds at `:331`. So a report-wide `text.contains("UNCONFIRMED")` is
+    /// satisfied by the *evidence* line alone and says nothing about whether the NOTE survived.
+    /// Scoping to the block is what makes the assertion mean what it claims.
+    fn notes_block(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut in_notes = false;
+        for line in text.lines() {
+            if line == "notes:" {
+                in_notes = true;
+                continue;
+            }
+            if in_notes {
+                out.push(line.trim_start_matches("  - ").to_string());
+            }
+        }
+        assert!(in_notes, "the render has no `notes:` section at all: {text:?}");
+        out
+    }
+
+    fn evidence_line(text: &str) -> String {
+        text.lines()
+            .find(|l| l.starts_with("evidence:"))
+            .unwrap_or_else(|| panic!("no `evidence:` line in {text:?}"))
+            .to_string()
+    }
+
+    /// A `ChosenCapability` carrying exactly one evidence value, with its notes taken from the REAL
+    /// `notes_for` — so a test can never assert on notes production never produces.
+    fn chosen_from(evidence: CapabilityEvidence) -> ChosenCapability {
+        let tint = match &evidence {
+            CapabilityEvidence::Contradicted(_) => TintCapability::None,
+            _ => TintCapability::Temperature,
+        };
+        ChosenCapability {
+            kind: CompositorKind::Gnome,
+            tint,
+            write_path: WritePath::ProbeOnly(MUTTER_CTM_IS_A_NO_OP),
+            notes: notes_for(&evidence),
+            evidence,
+        }
+    }
+
+    /// The `DesktopHintOnly` value production actually builds: `temperature_for`'s
+    /// `Signal::Unreadable` arm, the **only** producer of this variant in the file.
+    fn desktop_hint_only_evidence() -> CapabilityEvidence {
+        let (tint, evidence) = temperature_for(
+            &["gnome"],
+            "gnome",
+            "backend-gnome",
+            Signal::Unreadable,
+            "an ancestor process named gnome-shell or mutter",
+        );
+        assert_eq!(tint, TintCapability::Temperature, "reporting None would UNDER-report");
+        assert!(
+            matches!(&evidence, CapabilityEvidence::DesktopHintOnly(_)),
+            "the real constructor produced a different variant: {evidence:?}"
+        );
+        evidence
+    }
+
+    /// A15. The `UNCONFIRMED` note must survive into the report a user reads.
+    ///
+    /// The three existing assertions on this path (`:680`, `:691`, `:797`) check the **variant**
+    /// only, so deleting `notes_for`'s `DesktopHintOnly` prose leaves all 269 lib tests green —
+    /// and for a requirement whose point is "logged loudly", a silently-dropped honesty note is the
+    /// defect, not a cosmetic one.
+    ///
+    /// ⚠️ The plan's phrasing — that "`UNCONFIRMED`" and "`rests on XDG_CURRENT_DESKTOP alone`" are
+    /// two separable halves — is **wrong**: both are substrings of the ONE literal at `:331`, so
+    /// no mutation can drop one without the other. The genuinely separable halves are the NOTE
+    /// (`notes_for`) and the TOKEN (`evidence_token`), which is why the third assertion below
+    /// exists: it is the only assertion in this file that would notice the token being flipped.
+    #[test]
+    fn desktop_hint_only_renders_the_unconfirmed_note() {
+        let c = chosen_from(desktop_hint_only_evidence());
+        let ctm = ProbeResult::Absent;
+        let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
+        let text = render(&view(&d, &c, &ctm));
+        let notes = notes_block(&text);
+
+        assert!(
+            notes.iter().any(|n| n.contains("this capability report is UNCONFIRMED")
+                && n.contains("rests on XDG_CURRENT_DESKTOP alone")),
+            "the UNCONFIRMED note must be in the NOTES block. A report-wide `contains(\"UNCONFIRMED\")` \
+             would pass here with the note deleted, because the evidence payload at `:320` says the \
+             same word — which is exactly why A15 survived until now.\nnotes: {notes:?}\nfull \
+             report: {text}"
+        );
+        // The token is the OTHER half, and it travels with the note: an unconfirmed report must be
+        // machine-readable as unconfirmed *and* explained in prose. Either half can be dropped alone.
+        assert!(
+            text.contains("evidence: unconfirmed"),
+            "the DesktopHintOnly arm must render the `unconfirmed` token alongside its note: {text}"
+        );
+        println!("notes block: {notes:?}");
+    }
+
+    /// A15's second half, and deliberately a **COMPARISON** rather than a restatement.
+    ///
+    /// `status_render_labels_an_unconfirmed_report_as_unconfirmed` above already pins the literal
+    /// `evidence: unconfirmed` and `!evidence: confirmed`, so re-asserting those same strings here
+    /// would add a duplicate and no new coverage. Comparing an unconfirmed render against a
+    /// *rendered* `Confirmed` one is something that test structurally cannot do — it never builds a
+    /// `Confirmed` report — and it is the shape that catches the honest note being routed to the
+    /// wrong output.
+    #[test]
+    fn desktop_hint_only_is_distinguishable_from_confirmed() {
+        let unconfirmed = chosen_from(desktop_hint_only_evidence());
+        let confirmed = chosen_from(CapabilityEvidence::Confirmed(vec![
+            "an ancestor process named gnome-shell or mutter".to_string(),
+        ]));
+        let ctm = ProbeResult::Absent;
+        let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
+        let un_text = render(&view(&d, &unconfirmed, &ctm));
+        let cf_text = render(&view(&d, &confirmed, &ctm));
+
+        // (1) The machine-readable label. This is the half a substring test over the prose misses:
+        // every note string can stay byte-identical while this says `confirmed`.
+        assert_ne!(
+            evidence_line(&un_text),
+            evidence_line(&cf_text),
+            "an unconfirmed report must carry a different evidence label from a confirmed one, or \
+             the label is not reporting the corroboration state\nunconfirmed:\n{un_text}\nconfirmed:\
+             \n{cf_text}"
+        );
+        // (2) The notes block. Without this, collapsing `DesktopHintOnly`'s note to `Confirmed`'s
+        // empty one leaves the label as the sole difference — and a report whose only honesty
+        // marker is a token is a report that can lose it silently.
+        assert_ne!(
+            notes_block(&un_text),
+            notes_block(&cf_text),
+            "an unconfirmed report must carry notes a confirmed one does not\nunconfirmed notes: \
+             {:?}\nconfirmed notes: {:?}\nunconfirmed report:\n{un_text}",
+            notes_block(&un_text),
+            notes_block(&cf_text)
+        );
+        // (3) And so the two reports a user reads are not the same document.
+        assert_ne!(
+            un_text, cf_text,
+            "an unconfirmed report must not render identically to a confirmed one"
+        );
+        println!(
+            "unconfirmed evidence: {}\nconfirmed evidence: {}",
+            evidence_line(&un_text),
+            evidence_line(&cf_text)
+        );
     }
 
     #[test]
