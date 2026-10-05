@@ -5,8 +5,37 @@
 //! CONTROL-5 defines two override states and CONTROL-6 forbids persisting one, but neither says what
 //! `Toggle()` does when an override is ALREADY active. That gap is recorded in `04-CONTEXT.md` as the
 //! ROADMAP's "Open questions: none" being partially false, and it was settled there and here:
-//! `Toggle()` is exactly `if enabled { SetEnabled(false) } else { SetEnabled(true) }`, which operates on
-//! the PERSISTENT policy and therefore clears any ephemeral override.
+//! `Toggle()` clears ANY ephemeral override and flips the persistent policy.
+//!
+//! ## 🔴 AND IT IS **NOT** `if enabled { SetEnabled(false) } else { SetEnabled(true) }`
+//!
+//! This module's doc claimed that formula until implementation, and the formula is REFUTED — by
+//! this module's own test, on its first run. It is recorded here rather than quietly deleted
+//! because the mistake is instructive and the wrong version is the one a reader would assume.
+//!
+//! The fold looks correct because `OffForNow.enabled()` really is `true` (only `Disabled` is not
+//! enabled). So the boolean form silently produces:
+//!
+//! ```text
+//! apply(OffForNow, Toggle, None)  ->  if true { Disabled }  ==  Disabled   🔴 WRONG
+//! ```
+//!
+//! which is the exact transition CONTROL-5 FORBIDS: a deliberately temporary command becomes a
+//! STANDING override, the schedule stops speaking, and `Toggle()` is no longer invertible in user
+//! terms — press it twice from `OffForNow` and you are not back where you started.
+//!
+//! The correct form enumerates all three states, which is what `apply()` now does:
+//!
+//! ```text
+//! Disabled  -> None        clear the standing override, policy resumes
+//! None      -> Disabled    take the standing override
+//! OffForNow -> None        clear the EPHEMERAL exception, policy resumes
+//! ```
+//!
+//! The general lesson, and the reason the test enumerates `Override::ALL` instead of restating it:
+//! folding a state enum to a boolean before branching destroys the one distinction the enum exists
+//! to carry. `enabled()` is a fine QUESTION to ask; it is a lossy ANSWER to branch on when the
+//! states are not two.
 //!
 //! Writing that as `fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override` — no clock,
 //! no channel, no `&mut AppState` — is what lets `tests/control_interface.rs` enumerate every
@@ -65,71 +94,25 @@ pub const PROPERTY_NAMES: [&str; 2] = ["Enabled", "Override"];
 #[cfg(feature = "dbus")]
 pub const SIGNAL_NAME: &str = "StateChanged";
 
-/// The override state, which CONTROL-5 requires to be TWO DISTINCT things and not a boolean.
-///
-/// `None` is the ordinary policy state. `OffForNow` is an ephemeral scheduling exception. `Disabled`
-/// is the standing user override.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Override {
-    None,
-    OffForNow,
-    Disabled,
-}
-
-impl Override {
-    /// EVERY variant, so a test can enumerate the type rather than restate it. `ALL.len()` is
-    /// asserted non-zero — an `ALL` that is empty makes a matrix test vacuously true.
-    pub const ALL: [Override; 3] = [Override::None, Override::OffForNow, Override::Disabled];
-
-    pub fn as_u(self) -> u32 {
-        match self {
-            Override::None => 0,
-            Override::OffForNow => 1,
-            Override::Disabled => 2,
-        }
-    }
-
-    pub fn from_u(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Override::None),
-            1 => Some(Override::OffForNow),
-            2 => Some(Override::Disabled),
-            _ => None,
-        }
-    }
-
-    /// The JSON spelling. `status --json` emits the STRING; the D-Bus property emits the `u32`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Override::None => "none",
-            Override::OffForNow => "off-for-now",
-            Override::Disabled => "disabled",
-        }
-    }
-
-    /// ⚠️ NAMED `from_key`, NOT `from_str`, AND THE NAME IS LOAD-BEARING.
-    /// `cargo clippy --all-targets -- -D warnings` rejects a `from_str` inherent method
-    /// with `clippy::should_implement_trait`, because `std::str::FromStr::from_str` is the
-    /// obvious reading and returns `Result<Self, Err>` — a different shape from this
-    /// `Option`. Renaming is the fix; an `#[allow]` would suppress the lint for the whole
-    /// crate and hide the next real occurrence. `from_key` also names the domain honestly:
-    /// these are the `override` KEY strings of the `Status()` JSON.
-    pub fn from_key(s: &str) -> Option<Self> {
-        match s {
-            "none" => Some(Override::None),
-            "off-for-now" => Some(Override::OffForNow),
-            "disabled" => Some(Override::Disabled),
-            _ => None,
-        }
-    }
-
-    /// CONTROL-2's amendment in one line: `Disabled` is the only state in which the schedule is not
-    /// permitted to act, and it is the only state where `Enabled` is false. Asserted after EVERY
-    /// transition by the test, not just here.
-    pub fn enabled(self) -> bool {
-        !matches!(self, Override::Disabled)
-    }
-}
+// OVERRIDE IS **DEFINED IN `core`** AND RE-EXPORTED HERE (plan 04-04, CORRECTION #4).
+//
+// It was defined in this module by `04-01` and MOVED, because the engine now stores it as
+// state and `Fade` is private to `Engine` -- so `core` must be able to name the type without
+// reaching outward. Measured fact that makes this the only correct direction:
+//
+//     grep -rnE 'crate::(control|adapters|daemon|config|backend)' src/core/
+//
+// returns NOTHING. `src/core/` is self-contained, and `pub mod core;` is `src/lib.rs` line 10,
+// ahead of every other module -- so `core` declaring the type and `control` re-exporting it is
+// the only arrangement with no outward edge.
+//
+// A re-export, NOT a second definition: `Disabled <=> !enabled` is CONTROL-5's invariant and
+// `apply()` below is CONTROL-2's contract, so two copies could drift and break that invariant
+// in OPPOSITE directions in the two modules -- invisible to both modules' own tests.
+//
+// This move keeps `04-01`'s `apply()` signature and every existing use unchanged, and
+// `src/lib.rs` is untouched: `pub mod core;` already precedes `pub mod control;`.
+pub use crate::core::engine::Override;
 
 /// A state CHANGING request. `Status` is deliberately absent: a read is not a transition, and putting
 /// it in this type would invite a test that "transitions" to something on a read.

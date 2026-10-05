@@ -89,6 +89,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::backend::{AdapterError, CtmBackend};
 use crate::{notify, startup_fade};
+use crate::control::{self, Override, Verb};
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
 use crate::core::fade::Fade;
 use crate::core::solar::Location;
@@ -175,6 +176,16 @@ pub struct AppState {
     /// `fn destroy_ctm_manager(&mut self) -> bool { false }` in `src/backend.rs` — which is **not** in
     /// this plan's `files_modified`, so it is recorded rather than made. See `03-04-SUMMARY.md`.
     pub destroyer: Option<Destroyer>,
+    /// 04-04 / CONTROL-5 + CONTROL-6: the user's override of the schedule.
+    ///
+    /// ⚠️ **LOOP-OWNED BY VALUE.** LIFECYCLE-1 forbids a shared-mutable wrapper, and the
+    /// engine holds its own copy too — so the ONLY way this changes is a `CoreMsg`
+    /// travelling inward. That is the point: two writers would be two answers.
+    ///
+    /// ⚠️ **CONTROL-6: never persisted.** It is seeded to `None` in `new()` and written
+    /// only by `CoreMsg::SetOverride`. Nothing reads it from disk and nothing writes it
+    /// to disk, so a restart cannot inherit yesterday's warm screen.
+    pub override_state: Override,
 }
 
 impl AppState {
@@ -198,6 +209,9 @@ impl AppState {
             stopping: false,
             resets: 0,
             destroyer: None,
+            // ⚠️ APPENDED, not interleaved, so this diff reads against the field
+            // order above without anyone having to re-derive it.
+            override_state: Override::None,
         }
     }
 
@@ -405,6 +419,13 @@ pub enum CoreMsg {
     /// Adopt a location (Phase 5 wires this to GeoClue; the variant exists so Phase 4/5 need no
     /// signature change).
     LocationAccepted { location: Location, observed: TimeSample },
+    /// 04-04: apply a user override. Carries the sample like every other inward variant.
+    SetOverride {
+        verb: Verb,
+        arg: Option<bool>,
+        observed: TimeSample,
+        reply: Reply<Override>,
+    },
     /// Shut down cleanly. Answers with `()` so a caller learns the teardown ran.
     Shutdown { reply: Reply<()> },
     /// Read the engine's state. The reason replies exist at all.
@@ -448,6 +469,23 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         }
         CoreMsg::LocationAccepted { location, observed } => {
             state.engine.handle(Input::LocationAccepted { location, observed });
+        }
+        CoreMsg::SetOverride { verb, arg, observed, reply } => {
+            // 🔴 04-04. `apply` is 04-01's PURE function: no clock, no channel, no
+            // `&mut AppState`. Everything that mutates goes through the engine.
+            let next = control::apply(state.override_state, verb, arg);
+            state
+                .engine
+                .handle(Input::OverrideChanged { override_state: next, observed });
+            state.override_state = next;
+            // ⚠️ A REFUSED transition is INVISIBLE here and that is DELIBERATE. The
+            // forbidden `off-for-now -> disabled` returns `current` unchanged, so
+            // `reply` says what IS true rather than inventing an error. `Status()` is
+            // where a client reads what happened. Do NOT "improve" this into an error.
+            //
+            // ⚠️ `reply.send` FAILURE IS NOT `panic!`. If the caller hung up, panicking
+            // would take the whole daemon down over a dropped reply.
+            let _ = reply.send(next);
         }
         CoreMsg::Shutdown { reply } => {
             state.shutdown();

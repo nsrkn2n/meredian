@@ -130,6 +130,114 @@ pub struct Frame {
 /// carry `DstResolutionPolicy`, which lives in plan 01-05's `localtime.rs` — so
 /// pre-declaring them in plan 01-03 would not have compiled. That is why they land here
 /// rather than in the earlier plan.
+
+// ---------------------------------------------------------------------------
+// `Override` — the user's override of the schedule (plan 04-04, CONTROL-5).
+//
+// ⚠️ IT LIVES IN `core`, NOT IN `control`, AND THAT IS THE POINT.
+//
+// The obvious implementation — core importing the override type from the layer
+// ABOVE it — INVERTS the
+// layering. Measured fact, and the reason this placement is a decision rather than a
+// preference:
+//
+//     grep -rnE 'crate::(control|adapters|daemon|config|backend)' src/core/
+//
+// returns NOTHING. `src/core/` is self-contained today, and `pub mod core;` is
+// `src/lib.rs` line 10, ahead of every other module. So the engine's own state must name
+// the type itself, and `src/control/mod.rs` re-exports it with
+// `pub use crate::core::engine::Override;`.
+//
+// TWO copies of this enum would be worse than either placement: `Disabled <=> !enabled`
+// is CONTROL-5's invariant and `apply()` is CONTROL-2's contract, so two definitions could
+// drift and break that invariant in OPPOSITE directions in the two modules — a bug no
+// test would catch, because each module's own tests would still pass.
+//
+// PURE DATA, and that is load-bearing, not a style note: `CORE-15` fails the build if any
+// `wayland_*`, `zbus`, `zvariant` or protocol type is imported under `src/core/`. This
+// enum mentions no such type, which is what keeps that gate green.
+//
+// The BEHAVIOUR distinction was decided in `04-CONTEXT.md` and in `04-04-PLAN.md` BEFORE
+// any of this was implemented, which is exactly what CONTROL-5 demands:
+//
+//     state       fade target            transition timer
+//     ---------   --------------------   -----------------
+//     None        tint_target            armed normally
+//     OffForNow   Mat3::IDENTITY         STAYS armed
+//     Disabled    Mat3::IDENTITY         SUPPRESSED (`out_timer = None`)
+//
+// Both non-`None` states fade toward identity; they differ in EXACTLY ONE engine output.
+// `OffForNow` means "stop the effect, but the schedule still speaks at the next
+// transition" — CONTROL-5's "resume the schedule at the next transition". `Disabled`
+// means "the schedule is ignored" until cleared. Deciding in advance is what made it
+// cheap: it collapsed to a single bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Override {
+    None,
+    OffForNow,
+    Disabled,
+}
+
+/// `OffForNow` is the naming that survives contact with a real bug report: "off" would be
+/// ambiguous with `Disabled`, and "paused" would promise resumption that `Disabled` cannot
+/// offer — this pair's whole meaning is that one resumes and one does not.
+impl Override {
+    /// EVERY variant, so a test can enumerate the type rather than restate it. `ALL.len()`
+    /// is asserted non-zero — an empty `ALL` makes a matrix test vacuously true.
+    pub const ALL: [Override; 3] = [Override::None, Override::OffForNow, Override::Disabled];
+
+    /// The `u32` the D-Bus `Override` property carries.
+    pub fn as_u(self) -> u32 {
+        match self {
+            Override::None => 0,
+            Override::OffForNow => 1,
+            Override::Disabled => 2,
+        }
+    }
+
+    pub fn from_u(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Override::None),
+            1 => Some(Override::OffForNow),
+            2 => Some(Override::Disabled),
+            _ => None,
+        }
+    }
+
+    /// The JSON spelling. `Status()` emits the STRING; the D-Bus property emits the `u32`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Override::None => "none",
+            Override::OffForNow => "off-for-now",
+            Override::Disabled => "disabled",
+        }
+    }
+
+    /// ⚠️ NAMED `from_key`, NOT `from_str`, AND THE NAME IS LOAD-BEARING.
+    /// `cargo clippy --all-targets -- -D warnings` rejects a `from_str` inherent method with
+    /// `clippy::should_implement_trait`, because `std::str::FromStr::from_str` is the obvious
+    /// reading and returns `Result<Self, Err>` — a different shape from this `Option`.
+    /// Renaming is the fix; an `#[allow]` would suppress the lint for the whole crate and
+    /// hide the next real occurrence. `from_key` also names the domain honestly: these are
+    /// the `override` KEY strings of the `Status()` JSON.
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Override::None),
+            "off-for-now" => Some(Override::OffForNow),
+            "disabled" => Some(Override::Disabled),
+            _ => None,
+        }
+    }
+
+    /// CONTROL-5's invariant in one line: `Disabled` is the only state in which the schedule
+    /// is not permitted to act, and the only state where `Enabled` is false. The test
+    /// re-asserts it after EVERY transition rather than trusting this definition, because a
+    /// self-consistent implementation can still contradict CONTROL-5.
+    pub fn enabled(self) -> bool {
+        !matches!(self, Override::Disabled)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     KelvinClamped { requested: f64, applied: f64 },
@@ -208,6 +316,16 @@ pub enum Input {
     Resumed { observed: TimeSample },
     LocationAccepted { location: Location, observed: TimeSample },
     OffsetChanged { observed: TimeSample },
+    /// 04-04 / CORRECTION #4's FIRST permitted item: the user overrode the
+    /// schedule. Pure data — `Override` is a three-variant enum with no
+    /// protocol, compositor or D-Bus type, so CORE-15's import gate stays green.
+    ///
+    /// ⚠️ The field is `override_state`, NOT `override`: `override` is a
+    /// reserved word, so the obvious spelling would need `r#override` and would
+    /// read as if it were a modifier keyword at every use site.
+    ///
+    /// (`observed` like every other inward variant — see `sample_of`.)
+    OverrideChanged { override_state: Override, observed: TimeSample },
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +436,10 @@ pub struct Engine {
     fade: Fade,
     /// CORE-11/12/13. **THE** scheduler, and the single source of truth for day-vs-night.
     schedule: Schedule,
+    /// 04-04: the user's override of `schedule`. Private, owned by the ENGINE —
+    /// `AppState` keeps its own copy for reporting, and the loop is what pushes
+    /// changes in here via `Input::OverrideChanged`. No shared mutable state.
+    override_state: Override,
     /// The generation the stale-callback guard compares against.
     ///
     /// ⚠️ **This is a MIRROR, never a second source of truth.** `Schedule::arm` owns the
@@ -444,6 +566,9 @@ impl Engine {
             tint_target,
             fade,
             schedule,
+            // CONTROL-6: a fresh process has no override. It is NOT read from
+            // disk, so a restart cannot inherit yesterday's warm screen.
+            override_state: Override::None,
             generation: TimerGeneration(0),
             last_utc: DateTime::from_timestamp(0, 0).expect("epoch is representable"),
             offset: FixedOffset::east_opt(0).expect("UTC offset is representable"),
@@ -615,6 +740,48 @@ impl Engine {
                 self.drain_schedule_notices();
                 out_timer = self.schedule.transition();
                 out_frame = Some(self.snap_frame(observed.utc_now));
+            }
+            Input::OverrideChanged {
+                override_state: new,
+                observed: _,
+            } => {
+                // (`observe()` already ran in the prologue — do not call it again, and
+                // use the PROLOGUE's `observed` local, never a second clock sample.)
+                //
+                // 🔴 CONTROL-5's decided table. `OffForNow` and `Disabled` fade to the
+                // SAME place and differ in exactly ONE output:
+                //
+                //     None       -> tint_target          arm normally
+                //     OffForNow  -> Mat3::IDENTITY       arm normally  (resumes)
+                //     Disabled   -> Mat3::IDENTITY       SUPPRESSED
+                //
+                // ⚠️ `Override::enabled()` is TRUE for `OffForNow`, so `enabled()` may
+                // NOT be used to pick the target — that is exactly the boolean-fold
+                // mistake that made `Toggle` perform the forbidden transition in 04-01.
+                self.override_state = new;
+                let target = match new {
+                    Override::None => self.tint_target,
+                    Override::OffForNow | Override::Disabled => Mat3::IDENTITY,
+                };
+                // CORE-9: `retarget` reads the CURRENT INTERPOLATED MATRIX as `from`,
+                // so a second rapid toggle reverses from wherever `t` is (CONTROL-9).
+                self.fade
+                    .retarget(target, observed.utc_now, self.config.fade.duration());
+                out_frame = Some(self.snap_frame(observed.utc_now));
+                if new == Override::Disabled {
+                    // SUPPRESS. `out_timer` keeps its `None` seed, and `None` is the
+                    // MEANINGFUL value here ("cancel your transition slot"), not
+                    // "nothing happened" — CORE-11 depends on the difference. The
+                    // schedule is NOT re-armed, so no deadline can fire and nothing
+                    // can move the screen off neutral until the override is cleared.
+                    //
+                    // ⚠️ NO `schedule.recompute(...)` HERE, and that is deliberate: a
+                    // new `RecomputeReason` variant would be a THIRD edit to `src/core/`
+                    // and CORRECTION #4 permits exactly two items. The schedule keeps
+                    // whatever it already resolved; we only decline to ARM it.
+                } else {
+                    out_timer = self.schedule.transition();
+                }
             }
             Input::OffsetChanged { observed: _ } => {
                 // CORE-12(c), the ANNOUNCED path. Manual `NaiveTime` rules are
@@ -795,7 +962,11 @@ fn sample_of(input: &Input) -> TimeSample {
         | Input::FadeTick { observed: t }
         | Input::Resumed { observed: t }
         | Input::LocationAccepted { observed: t, .. }
-        | Input::OffsetChanged { observed: t } => *t,
+        | Input::OffsetChanged { observed: t }
+        // 04-04's variant carries a sample like every other inward variant, so it
+        // belongs in this OR-PATTERN rather than a new arm. A separate arm would
+        // be a second, easier-to-forget place to add the next variant.
+        | Input::OverrideChanged { observed: t, .. } => *t,
         Input::TransitionTimerFired { observed, .. } => *observed,
     }
 }
