@@ -330,27 +330,50 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
     None
 }
 
-/// Placeholder until plan 03-04 lands the event loop. Exits 2 with a named message rather than
-/// pretending to run: a stub that returns 0 is a check that cannot fail.
-fn run_loop(_cfg: meredian::core::CoreConfig) -> ExitCode {
-    match hyprland_backend_concrete() {
-        Some(backend) => {
-            drop(backend);
-            eprintln!("meredian: the event loop is not wired yet; refusing to pretend to run");
-            ExitCode::from(2)
-        }
-        None => {
-            // ⚠️ Spelled literally, not as a `{}` substitution: clippy's `print_literal` rejects a
-            // format string whose only argument is a literal (`warning: literal with an empty format
-            // string`, and `-D warnings` makes it an error).
-            eprintln!(
-                "meredian: hyprland_ctm_control_manager_v1 is not available, so this build cannot \
-                 tint anything; not starting a daemon that could only sit idle"
-            );
-            ExitCode::from(2)
-        }
-    }
+/// Build the daemon's `AppState` and run the event loop until a signal or a shutdown message.
+///
+/// ⚠️ On THIS host this returns 2 before the loop starts: niri implements no CTM protocol, so
+/// `hyprland_backend_concrete()` is `None`. That is the correct answer and it is NOT a failure — it is
+/// the same "no capability" verdict `meredian probe` already reports. The loop itself is exercised
+/// offline by `tests/daemon_lifecycle.rs` against `FakeBackend`; running it against the REAL adapter
+/// is needs-human, because it needs a compositor that implements `hyprland_ctm_control_manager_v1`.
+///
+/// ⚠️ **This plan does NOT send `READY=1`.** LIFECYCLE-5 requires it AFTER hydration completes, and
+/// hydration is 03-05/03-06. Sending it here would be sending it before the thing it certifies. Plan
+/// 03-06 owns it; if this plan's summary claims otherwise, that is a defect.
+fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
+    let Some(backend) = hyprland_backend_concrete() else {
+        // Spelled literally, not as a `{}` substitution: clippy's `print_literal` rejects a format
+        // string whose only argument is a literal.
+        eprintln!(
+            "meredian: hyprland_ctm_control_manager_v1 is not available, so this build cannot tint \
+             anything; not starting a daemon that could only sit idle"
+        );
+        return ExitCode::from(2);
+    };
+    let fade_duration = chrono::Duration::seconds(cfg.fade.duration_secs as i64);
+    let state = meredian::daemon::AppState::new(
+        meredian::core::engine::Engine::new(cfg),
+        Box::new(backend),
+        fade_duration,
+    );
+    // ⚠️ **THE NAMED BLOCKER, recorded at the site.** `CtmBackend` has no destroy method
+    // (`src/backend.rs:216`) and `HyprlandBackend::reset()` is inherent, so a `Box<dyn CtmBackend>`
+    // cannot carry LIFECYCLE-4's restore and no destroyer can be supplied here. `AppState::destroyer`
+    // stays `None` in production, so shutdown reports "nothing to destroy" honestly rather than
+    // claiming a restore it cannot perform.
+    //
+    // Closing this needs ONE defaulted trait method — `fn destroy_ctm_manager(&mut self) -> bool
+    // { false }` on `CtmBackend`, implemented for `HyprlandBackend` as `self.reset(); true` — and
+    // `src/backend.rs` is NOT in plan 03-04's `files_modified`, so it is recorded rather than made.
+    // `tests/daemon_lifecycle.rs` proves the SHUTDOWN PATH works via `AppState::with_destroyer`, so
+    // only the production wiring is outstanding.
+    // ⚠️ MEASURED: `std::process::ExitCode` exposes NO accessor for its value — `code.code()` is
+    // `E0599`, and there is no `From<ExitCode> for ExitCode`. So the loop's verdict is converted with
+    // `meredian::daemon::run`'s own numeric form rather than smuggled through `ExitCode`.
+    ExitCode::from(meredian::daemon::run_code(state))
 }
+
 
 fn main() -> ExitCode {
     // ⚠️ INDEX 0 IS THE SUBCOMMAND, NOT INDEX 1. `.skip(1)` has already dropped

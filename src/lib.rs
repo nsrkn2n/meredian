@@ -49,3 +49,4 @@ pub mod detect;
 pub mod reconcile;
 pub mod status;
 pub mod startup_fade;
+pub mod daemon;
