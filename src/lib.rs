@@ -69,3 +69,4 @@ pub mod notify;
 // core. The process-local type is used ONLY as a cross-check in one test, never as a source: it follows
 // `$TZ`, and `$TZ` is unset on a machine whose localtime is America/Detroit.
 pub mod timezone;
+pub mod privacy;
