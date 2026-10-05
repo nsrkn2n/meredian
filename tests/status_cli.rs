@@ -1,0 +1,216 @@
+//! BACKEND-2's second named reporting surface, exercised against the **binary**.
+//!
+//! An integration test rather than a unit test, for the same reason `tests/probe_cli.rs` is one:
+//! it is the *process* contract. A library that formats a correct string proves nothing if the
+//! dispatcher never reaches it — which is precisely how BACKEND-2's `meredian status` clause went
+//! undelivered for a whole phase while every unit test stayed green.
+//!
+//! # TWO CONSTRAINTS REUSED FROM `tests/probe_cli.rs`
+//!
+//! 1. `CARGO_BIN_EXE_meredian` is the **bin-target name exactly as-is** (`meredian`, not
+//!    `CARGO_CRATE_NAME`, which would strip the hyphen), and that variable is set **only** for
+//!    integration tests and benchmarks — which is the whole reason this file lives under `tests/`.
+//!    `.code()` is used, never `ExitStatusExt::exit_code()`, so the suite stays portable.
+//! 2. **Live tests fail loudly rather than skip.** `.planning/gsd-autonomous-needs-human.md` §4
+//!    settled it: *"let an unreachable-backend test fail loudly rather than being skipped or
+//!    marked passed without evidence."* So `status_without_a_wayland_environment_exits_four`
+//!    removes the environment for real and asserts the code, and the live tests below require a
+//!    Wayland session and say so when there is not one.
+//!
+//! # THE ASSERTION SHAPE IS THE POINT OF TWO OF THESE TESTS
+//!
+//! The usage arm and a gutted `status` both exit **2**, so an exit-code assertion passes on the
+//! very mutant `status_is_a_dispatched_subcommand_not_a_usage_error` exists to kill. That test
+//! therefore asserts on **stdout content**. This is the 02-04 lesson (`cmp` proves a file changed,
+//! not that a manipulation means what its label claims) applied to exit codes.
+
+use std::process::{Command, Output};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_meredian")
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(bin()).args(args).output().expect("spawn meredian")
+}
+
+/// `DISPLAY` goes too, so a future heuristic cannot accidentally find a "session" through XWayland.
+fn run_without_wayland_env(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("NIRI_SOCKET")
+        .output()
+        .expect("spawn meredian with no Wayland env")
+}
+
+/// A session with **only** `XDG_RUNTIME_DIR` set.
+///
+/// This shape is what tells "the gate accepts either variable" apart from "the gate accepts the
+/// first one it looks at". See the long comment in
+/// `status_without_a_wayland_environment_exits_four` for why the plan's version of that test could
+/// not tell them apart.
+fn run_with_runtime_dir_only(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env("XDG_RUNTIME_DIR", "/run/user/0")
+        .output()
+        .expect("spawn meredian with only XDG_RUNTIME_DIR")
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().expect("the binary exited via a code, not a signal")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn wayland_env_present() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("XDG_RUNTIME_DIR").is_some()
+}
+
+/// BACKEND-2's clause is "`meredian status`" — a named, dispatched subcommand.
+///
+/// \u26a0\ufe0f Asserts **stdout content**, never the exit code: the usage arm also exits 2, so an
+/// exit-code assertion here would pass on a binary whose `status` was replaced by a usage error.
+/// The stdout assertions do the work; the stderr assertion is the belt to that braces, because the
+/// usage arm's one distinguishing behaviour IS that it writes to stderr.
+#[test]
+fn status_is_a_dispatched_subcommand_not_a_usage_error() {
+    let out = run(&["status"]);
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(text.contains("compositor:"), "status must report on stdout, not be a usage error: {text:?}");
+    assert!(text.contains("capability:"), "status must report a capability: {text:?}");
+    assert!(!err.contains("usage:"), "a dispatched subcommand must not print usage on stderr: {err}");
+}
+
+fn capability_line(text: &str) -> String {
+    text.lines()
+        .find(|l| l.starts_with("capability:"))
+        .unwrap_or_else(|| panic!("no `capability:` line in {text:?}"))
+        .to_string()
+}
+
+/// \u26a0\ufe0f **Secondary** to the unit test `status_render_prints_the_capability_it_was_given`.
+///
+/// On niri both binaries say `None`, so a renderer hardcoded to `None` passes this test. It is kept
+/// because it checks something the unit test cannot — that the binary really routes both surfaces
+/// through the same formatter — and it must never be promoted to the primary check. The primary
+/// check is the unit test, because it is the only one that can see a non-`None` capability at all.
+#[test]
+fn status_and_probe_report_the_same_capability() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION — see the module doc; this fails rather than skips."
+    );
+    let status_cap = capability_line(&stdout(&run(&["status"])));
+    let probe_cap = capability_line(&stdout(&run(&["probe"])));
+    assert_eq!(
+        status_cap, probe_cap,
+        "both surfaces print the same string from the same function; if they differ, one of them \
+         has been re-implemented"
+    );
+}
+
+#[test]
+fn status_reports_the_compositor_and_a_write_path_reason() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION — see the module doc; this fails rather than skips."
+    );
+    let text = stdout(&run(&["status"]));
+    assert!(text.contains("compositor:"), "{text}");
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("write path:"))
+        .unwrap_or_else(|| panic!("no `write path:` line in {text:?}"));
+    let reason = line.trim_start_matches("write path:").trim();
+    assert!(!reason.is_empty(), "the write-path line must say something: {line:?}");
+    assert!(
+        reason.len() > "probe only".len(),
+        "a probe-only path must carry its reason, not just the word; got {line:?}"
+    );
+}
+
+/// ⚠️ **STRENGTHENED beyond the plan's text, and deliberately so.** The plan named mutation M13
+/// — gating on `WAYLAND_DISPLAY` alone instead of reusing `wayland_env_present()` — as something
+/// this test "must turn red". It cannot: this test removes **both** variables, so a
+/// `WAYLAND_DISPLAY`-only gate exits 4 here exactly as the OR gate does. The half of the OR that
+/// distinguishes them is a session with `XDG_RUNTIME_DIR` and **no** `WAYLAND_DISPLAY`, and that is
+/// what the second half of this test asserts. Nothing was weakened; the assertion that can tell
+/// the two gates apart was added.
+#[test]
+fn status_without_a_wayland_environment_exits_four() {
+    let out = run_without_wayland_env(&["status"]);
+    let err = stderr(&out);
+    assert_eq!(code(&out), 4, "a broken environment is 4, not 2: {err}");
+    assert!(
+        err.contains("WAYLAND_DISPLAY") || err.contains("XDG_RUNTIME_DIR"),
+        "the message must name the environment problem: {err}"
+    );
+    // ⚠️ NOT `!err.contains("capability")`: the message correctly reads "not a missing
+    // capability", so substring-matching that word asserts the OPPOSITE of the intent. The honest
+    // form of "this is an environment error, not a capability answer" is that **no report was
+    // rendered at all** — an environment error has no capability verdict to print.
+    assert!(
+        stdout(&out).is_empty(),
+        "an environment error renders no report; stdout was {:?}",
+        stdout(&out)
+    );
+    assert!(
+        !stdout(&out).contains("capability:"),
+        "no capability verdict may be printed on this path: {:?}",
+        stdout(&out)
+    );
+
+    // The OR-property. `XDG_RUNTIME_DIR` alone satisfies `wayland_env_present()`, so this must NOT
+    // be an environment error. A `WAYLAND_DISPLAY`-only gate exits 4 and fails exactly here.
+    let only = run_with_runtime_dir_only(&["status"]);
+    assert_ne!(
+        code(&only),
+        4,
+        "XDG_RUNTIME_DIR alone satisfies the gate, so this is not a broken environment: {}",
+        stderr(&only)
+    );
+}
+
+#[test]
+fn usage_lists_the_status_subcommand() {
+    let out = run(&["--help"]);
+    let text = stdout(&out);
+    assert!(text.contains("meredian status"), "BACKEND-2 names a `status` surface; {text}");
+    assert_eq!(code(&out), 0, "--help is a success: {}", stderr(&out));
+}
+
+/// Two runs of the same session must produce byte-identical stdout.
+///
+/// \u26a0\ufe0f If this ever fails, the cause is a **nondeterministic signal in the rendered
+/// report** — and the fix is to drop that signal from the status output, never to weaken or delete
+/// this test. `status::signal_lines` is deliberately built from two presence/absence facts and
+/// carries **no count** for exactly this reason: `detect.rs`'s `[dbus] … 84 names …` evidence line
+/// changes whenever any process joins the session bus, and 02-05's own report of it is what made
+/// that measurable.
+#[test]
+fn status_output_is_identical_across_two_invocations() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION — see the module doc; this fails rather than skips."
+    );
+    let first = stdout(&run(&["status"]));
+    let second = stdout(&run(&["status"]));
+    assert_eq!(
+        first, second,
+        "two runs of one session must render identically; a difference means something \
+         nondeterministic reached the report"
+    );
+}

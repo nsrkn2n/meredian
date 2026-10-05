@@ -27,13 +27,16 @@ use std::process::ExitCode;
 
 use meredian::adapters::{inspect, probe};
 use meredian::config;
+use meredian::detect;
+use meredian::status::{self, ChosenCapability, FamilySignals, StatusView};
 
-const USAGE: &str = "usage: meredian <check-config|probe> [args]\n\
+const USAGE: &str = "usage: meredian <check-config|probe|status> [args]\n\
                      \n\
                        meredian check-config <path.toml>   parse and validate a config file\n\
-                       meredian probe                     graded probe: capability, settings, self-test\n\
+                       meredian probe                      graded probe: capability, settings, self-test\n\
                        meredian probe --registry-dump      list wl_registry and report whether\n\
-                                                           hyprland_ctm_control_manager_v1 is there\n";
+                                                           hyprland_ctm_control_manager_v1 is there\n\
+                       meredian status                     report capability, write path and CTM verdict\n";
 
 fn main() -> ExitCode {
     // ⚠️ INDEX 0 IS THE SUBCOMMAND, NOT INDEX 1. `.skip(1)` has already dropped
@@ -71,6 +74,8 @@ fn main() -> ExitCode {
             }
         },
         Some("probe") => run_probe(&args[1..]),
+        // BACKEND-2's second named reporting surface. It grades nothing and writes nothing.
+        Some("status") => run_status(&args[1..]),
         Some("--help") | Some("-h") | Some("help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -130,6 +135,30 @@ Wayland session to probe. This is an environment error, not a missing capability
         return ExitCode::from(4);
     }
 
+    let (report, conflict) = graded_probe();
+    let detection = detect::detect_here();
+    let chosen = chosen_capability(&detection);
+
+    print_report(&report, &chosen);
+    exit_for(&report, conflict)
+}
+
+/// THE single probe path, shared by `meredian probe` and `meredian status`.
+///
+/// BACKEND-2 requires the capability to be "reported by both `meredian probe` and `meredian
+/// status`", and the cheapest way to keep that true is to have exactly one place that decides it.
+/// The call count of the adapter's probe entry point below MUST print **1** across this file, and
+/// it MUST be inside this function.
+///
+/// ⚠️ That count is a `grep`, and this paragraph deliberately never spells the searched
+/// literal: writing it here would make the count read 2 on correct code. It is the same trap that
+/// made a module-declaration count wrong in `src/lib.rs`, and the only defence is that nobody
+/// writes the searched literal in prose.
+/// ⚠️ An earlier draft of this plan's own text gave two call sites and called it "sharing"; that is
+/// not sharing, and the count is what makes the difference checkable. A mutation that inlined this
+/// body into both callers was run: the **entire suite stayed green** and only the count went from
+/// 1 to 2. The guarantee is therefore a `grep` count and never a test.
+fn graded_probe() -> (probe::ProbeReport, bool) {
     let settings = inspect::HyprctlGetOption::new();
     let monitors = inspect::HyprctlMonitors::new();
 
@@ -149,7 +178,9 @@ Wayland session to probe. This is an environment error, not a missing capability
         }
         None => {
             // Read the options even on the absent path: the report says what meredian could and
-            // could not learn, and an unreadable option must not change the exit code.
+            // could not learn, and an unreadable option must not change the exit code. ⚠️ This is
+            // why `render:non_shader_cm` reads `unknown` rather than `0` on a machine without
+            // `hyprctl`, which `tests/probe_cli.rs` asserts.
             let read = probe::RenderSettingsReader::render_settings(&settings);
             let absent = probe::ProbeReport::absent(
                 &read,
@@ -158,13 +189,111 @@ Wayland session to probe. This is an environment error, not a missing capability
             (absent, false)
         }
     };
+    (report, conflict)
+}
 
-    print_report(&report);
+/// The ONE mapping from a probe outcome to a process exit code, shared by both surfaces.
+///
+/// Factored out rather than written twice so `meredian status` cannot report `0` on a session
+/// where `meredian probe` reports `3`. The mappings themselves are 02-04's
+/// `probe::exit_code_for` / `probe::exit_code_for_conflict`; nothing is re-derived here.
+fn exit_for(report: &probe::ProbeReport, conflict: bool) -> ExitCode {
     if conflict {
         probe::exit_code_for_conflict()
     } else {
-        probe::exit_code_for(&report)
+        probe::exit_code_for(report)
     }
+}
+
+/// The family capability decision, over 02-05's detection and its two injected read seams.
+///
+/// The two signals are read through [`FamilySignals::from_tree`] and [`FamilySignals::from_names`],
+/// which are the SAME seams 02-05's own tests drive — so no second subprocess construction site
+/// exists and both families are unit-testable with no compositor. ⚠️ `detect_here()` already spawns
+/// `busctl` for its own authoritative pass, so this path spawns it a second time; that is two
+/// read-only `ListNames` calls on an explicitly invoked reporting command, and it is preferred to
+/// caching the list inside this file, which would put a second `NameSource` implementation between
+/// the seam and the decision that reads it.
+fn chosen_capability(detection: &detect::Detection) -> ChosenCapability {
+    let signals = FamilySignals {
+        gnome_shell: FamilySignals::from_tree(&detect::ProcTree).gnome_shell,
+        kwin_bus_name: FamilySignals::from_names(&detect::BusctlNames).kwin_bus_name,
+    };
+    // The runtime feature gate, handed from the ONE place that knows the cfg keys. `status` is NOT
+    // where a `#[cfg]` would go — see `src/status.rs`'s module doc.
+    status::chosen_capability(detection.kind, &meredian::backend_gate::compiled_backends(), signals)
+}
+
+// ---------------------------------------------------------------------------
+// `meredian status` — BACKEND-2's second named reporting surface
+// ---------------------------------------------------------------------------
+
+/// A REPORTING surface: it grades nothing, writes nothing, and touches no reconciliation path.
+///
+/// It reuses [`wayland_env_present`] and [`exit_for`] verbatim rather than re-implementing either,
+/// so the two surfaces cannot disagree about whether a broken environment is a missing capability,
+/// or about what "no capability" maps to as an exit code.
+fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
+    // Reject unknown flags first, exactly as `run_probe` does — a bad `--flag` is a usage error
+    // (2), never a config error (4).
+    let flags: Vec<String> = args.iter().filter_map(|a| a.to_str().map(str::to_string)).collect();
+    for flag in &flags {
+        if flag != "--help" && flag != "-h" {
+            eprintln!("meredian status: unknown flag `{flag}`");
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    if flags.iter().any(|f| f == "--help" || f == "-h") {
+        println!("usage: meredian status");
+        return ExitCode::SUCCESS;
+    }
+
+    // The SAME environment gate `run_probe` uses, with the same wording and the same code. Keyed on
+    // `WAYLAND_DISPLAY` OR `XDG_RUNTIME_DIR`, and `DISPLAY` is still deliberately excluded.
+    if !wayland_env_present() {
+        eprintln!(
+            "meredian status: neither WAYLAND_DISPLAY nor XDG_RUNTIME_DIR is set, so there is no \
+             Wayland session to report on. This is an environment error, not a missing capability."
+        );
+        return ExitCode::from(4);
+    }
+
+    let (report, conflict) = graded_probe();
+    let detection = detect::detect_here();
+    let chosen = chosen_capability(&detection);
+
+    // Already formatted by the SAME `format_settings` the probe prints, so the two surfaces cannot
+    // disagree about a read value — two renderers of one setting is how a `0`/`unknown` divergence
+    // starts.
+    let settings_line = format_settings(&report.rendered_settings);
+    let signals = FamilySignals {
+        gnome_shell: FamilySignals::from_tree(&detect::ProcTree).gnome_shell,
+        kwin_bus_name: FamilySignals::from_names(&detect::BusctlNames).kwin_bus_name,
+    };
+    let signal_lines = status::signal_lines(signals);
+
+    // `XDG_CURRENT_DESKTOP` raw, so the report shows the difference between what the session CLAIMS
+    // and what meredian DECIDED — on niri those are `niri` and `unknown`, and collapsing them to
+    // one word would hide the distinction BACKEND-12 exists to preserve.
+    let session = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "<unset>".to_string());
+
+    print!(
+        "{}",
+        status::render(&StatusView {
+            session: &session,
+            detection: &detection,
+            chosen: &chosen,
+            ctm: &report.result,
+            settings_line: &settings_line,
+            verify: report.verify.as_ref(),
+            evidence_lines: &signal_lines,
+        })
+    );
+    for note in &report.notes {
+        eprintln!("meredian: note: {note}");
+    }
+    exit_for(&report, conflict)
 }
 
 /// Connect the Hyprland adapter, or `None` when the global is absent.
@@ -194,13 +323,22 @@ fn hyprland_backend() -> Option<Box<dyn meredian::backend::CtmBackend>> {
 ///
 /// A remediation is a diagnostic, so `meredian probe > out.txt` must still surface it — which it
 /// would not if the whole report went to one stream and the user kept only one of them.
-fn print_report(report: &probe::ProbeReport) {
+fn print_report(report: &probe::ProbeReport, chosen: &ChosenCapability) {
     let verdict = match &report.result {
         meredian::backend::ProbeResult::Present => "Present",
         meredian::backend::ProbeResult::PresentButDisabled { .. } => "PresentButDisabled",
         meredian::backend::ProbeResult::Absent => "Absent",
     };
-    println!("capability: {:?}", report.capability);
+    // ⚠️ `capability:` prints the FAMILY capability, from `status::capability_line` — the SAME
+    // string `meredian status` embeds. It is deliberately NOT `report.capability`: that field
+    // describes the Hyprland CTM *protocol* while this line describes the compositor's
+    // colour-control *surface*, and on a GNOME session they legitimately differ (`ctm: Absent`
+    // alongside `capability: Temperature`). `report.capability` is left in the struct and 02-04's
+    // tests on it are untouched; it simply stops being a display source.
+    //
+    // ⚠️ Exactly one space after the colon. `tests/probe_cli.rs` asserts
+    // `text.contains("capability: None")`, so column-aligning this line would stop matching.
+    println!("{}", status::capability_line(chosen));
     println!("result:     {verdict}");
     if let Some(verify) = &report.verify {
         println!("verify:     {}", verify.summary());
