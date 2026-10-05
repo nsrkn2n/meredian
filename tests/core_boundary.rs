@@ -293,8 +293,28 @@ fn core_boundary_fails_when_the_root_does_not_exist() {
 /// is equally non-optional and depends on `wayland-client ^0.31`, so the zero-backend normal graph
 /// carries `wayland` on 6 measured lines. `check_core`'s `("wayland", "Wayland protocol types")`
 /// needle is unchanged and `core_boundary_catches_a_planted_protocol_import` above already drives it
-/// against a real fixture. `zbus`, `zvariant` and `tokio` stay: no crate in this workspace pulls them
-/// into any configuration, so the claim they carry is still false and still measurable.
+/// against a real fixture.
+///
+/// ⚠️ CORRECTED 2026-10-05 (Phase 4). This paragraph used to read "`zbus`, `zvariant` and `tokio`
+/// stay: no crate in this workspace pulls them into any configuration, so the claim they carry is
+/// still false and still measurable." **That premise is no longer true and never will be again:**
+/// Phase 4 added `zbus = { version = "5.19.0", default-features = false, features =
+/// ["blocking-api", "async-io"], optional = true }`, so the DEFAULT graph really does carry `zbus`
+/// and `zvariant` (measured: 4 and 7 lines; `tokio` stays at 0, because zbus's `tokio` feature is
+/// separate, non-default and optional).
+///
+/// **The needle list below is deliberately UNCHANGED, and the claim is still false — in the
+/// configuration this test actually inspects.** `--no-default-features` excludes `dbus`, so zbus is
+/// not activated and the graph prints zero `zbus`/`zvariant` lines (measured, rc=0). This is a real
+/// boundary, not a gate that stopped looking: **`M80`** makes zbus non-optional AND empties
+/// `dbus = ["dep:zbus"]` -> `dbus = []` (BOTH halves are required — dropping only `optional = true`
+/// is a manifest parse error, which is not evidence of teeth) and this test FAILS at the
+/// `assert!(!text.contains(banned))` line with "the normal dependency graph contains `zbus`".
+///
+/// So the honest statement is: `zbus`/`zvariant`/`tokio` are excluded from **core's minimal
+/// configuration**, which is what this boundary is for. They are deliberately reachable from the
+/// shipped default build, in `src/control/`, never from `src/core/` — and `check_core`'s code-needle
+/// list, which is configuration-independent, is still the authoritative witness for that half.
 #[test]
 fn core_dependency_graph_contains_no_protocol_crate() {
     let out = Command::new(env!("CARGO"))
