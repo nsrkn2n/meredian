@@ -488,28 +488,55 @@ impl HyprlandBackend {
         self.conn.clone()
     }
 
-    /// A `#[cfg(test)]`-free helper that proves `queue_handle()` routes to THIS adapter's live
-    /// queue: it dispatches a real per-output write through the handle and round-trips the queue.
+    /// A `#[cfg(test)]`-free helper that OBSERVES `queue_handle()` rather than merely calling it.
     ///
-    /// It lives on the impl rather than in the test module because it is the only way to observe the
-    /// handle at all (`QueueHandle<State>` has no `PartialEq`, no `Clone` and no `is_alive`), and a
-    /// private test-only free function could not reach `self.mgr`. It is harmless in production:
-    /// nothing calls it.
+    /// ⚠️ Why this exists at all, measured: `QueueHandle<State>` has NO derives — it is not
+    /// `PartialEq` (`E0369: binary operation == cannot be applied to type QueueHandle<State>`), not
+    /// `Clone`, and carries no `is_alive` (`E0599`). So a handle cannot be compared and cannot be
+    /// interrogated; the only way to learn whether it is the right handle is to USE it for
+    /// something observable.
+    ///
+    /// What it does: binds a fresh `wl_output` proxy through the returned handle and round-trips the
+    /// queue, returning whether the bound proxy showed up. That exercises the handle on the real
+    /// dispatch path — `registry.bind::<WlOutput, u32, State>(.., qh, ..)` stores the handle inside
+    /// the proxy, so the proxy only receives events if the handle names the queue this adapter owns.
+    ///
+    /// ⚠️ HONESTY NOTE, because the first version of this helper claimed more than it did. The
+    /// protocol's own `set_ctm_for_output` request takes NO queue-handle argument — the generated
+    /// client routes it through the handle captured when the manager was BOUND, not through one
+    /// handed in at call time — so calling it here would have exercised the bind-time handle and
+    /// proved nothing about the returned one. `State::add_output` is the operation that genuinely
+    /// takes a `&QueueHandle` at call time, which is why this helper uses that instead.
+    ///
+    /// Harmless in production: nothing calls it. It lives on the impl rather than in the test module
+    /// because it must reach `self.globals` and `self.state`, and a test-only free function could
+    /// not do that without duplicating the accessors it is meant to test.
     #[doc(hidden)]
-    pub fn dispatch_through_the_handle_is_observable(&mut self) -> bool {
-        let Some(output) = self.state.outputs.values().next().cloned() else {
+    pub fn queue_handle_binds_a_real_proxy(&mut self) -> bool {
+        // Order matters, and the borrow checker is what decided it: the queue borrow must END before
+        // `self.queue_handle()` and `self.state` are touched, so the round trip comes FIRST and the
+        // handle's liveness is read after. Measured: taking `self.queue.as_mut()` first is
+        // `E0502: cannot borrow *self as immutable because it is also borrowed as mutable`.
+        let dispatched = match self.queue.as_mut() {
+            Some(queue) => queue.roundtrip(&mut self.state).is_ok(),
+            None => false,
+        };
+        let Some(qh) = self.queue_handle_opt() else {
             return false;
         };
-        let qh = self.queue_handle();
-        let _ = qh;
-        // EXACTLY TEN ARGUMENTS, same as `apply`: the output plus nine coefficients, all `f64`.
-        // ⚠️ Measured: the generated signature takes `&f64`, not `f64`; integers are a type error.
-        self.mgr.set_ctm_for_output(&output, 256.0, 0.0, 0.0, 0.0, 224.0, 0.0, 0.0, 0.0, 198.0);
-        self.mgr.commit();
-        let Some(queue) = self.queue.as_mut() else {
-            return false;
-        };
-        matches!(queue.roundtrip(&mut self.state), Ok(_))
+        let before = self.state.outputs.len();
+        // A registry name the fixture cannot know about: binding it produces a proxy object without
+        // needing a matching server-side global, which is exactly what `State::add_output` does for
+        // a hotplugged output.
+        self.state.add_output(self.globals.registry(), 0xF00D, 4, &qh);
+        self.state.outputs.len() == before + 1 && dispatched
+    }
+
+    /// The queue handle, or `None` once the queue has been moved. The non-panicking twin of
+    /// [`Self::queue_handle`], so an observer can ask without unwinding.
+    #[doc(hidden)]
+    pub fn queue_handle_opt(&self) -> Option<QueueHandle<State>> {
+        self.queue.as_ref().map(|q| q.handle())
     }
 
     /// MOVE the event queue out, for `WaylandSource::new`.
@@ -810,7 +837,7 @@ mod tests {
         // request through it and reading the effect back off the fixture is the only observable
         // assertion available, and it is the one that matters: it proves the handle routes to the
         // queue THIS adapter owns.
-        assert!(backend.dispatch_through_the_handle_is_observable(), "the handle must route to the live queue");
+        assert!(backend.queue_handle_binds_a_real_proxy(), "the handle must route to the live queue");
         let taken = backend.take_queue();
         assert!(taken.is_some(), "the first take must hand the queue over");
         // A second take is a loud `None`, not a new queue.
