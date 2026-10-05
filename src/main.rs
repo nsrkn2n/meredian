@@ -27,10 +27,13 @@ use std::process::ExitCode;
 
 use meredian::adapters::{inspect, probe};
 use meredian::config;
+// PHASE 4's control client. It lives in the crate, not in `adapters`, because CONTROL-3
+// says no control path may call adapter code; the import itself is the whole coupling.
+use meredian::control;
 use meredian::detect;
 use meredian::status::{self, ChosenCapability, FamilySignals, StatusView};
 
-const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-session> [args]\n\
+const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-session|toggle|on|off> [args]\n\
                      \n\
                        meredian check-config <path.toml>   parse and validate a config file\n\
                        meredian probe                      graded probe: capability, settings, self-test\n\
@@ -39,7 +42,14 @@ const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-
                        meredian status                     report capability, write path and CTM verdict\n\
                        meredian run [--config <path>]      run the daemon: fade on the schedule\n\
                        meredian reset [--quiet]            destroy the CTM manager and leave identity\n\
-                       meredian check-session              ExecCondition self-check: is there a session?\n";
+                       meredian check-session              ExecCondition self-check: is there a session?\n\
+                       \n\
+                       meredian toggle                     flip a RUNNING daemon on or off over D-Bus\n\
+                       meredian on | off                   hand the schedule back, or leave it alone\n\
+                       \n\
+                       meredian toggle [--no-startup-notification]\n\
+                                                           the exact CONTROL-8 keybind line; the flag is\n\
+                                                           accepted and ignored\n";
 
 // THE EXIT-CODE CONTRACT, PHASE 3. `config::exit_code_for` (4), `probe::exit_code_for` (0/2) and
 // `probe::exit_code_for_conflict` (3) live in their own modules and are NOT re-derived here; only the
@@ -563,6 +573,17 @@ fn main() -> ExitCode {
         Some("run") => run_daemon(&args[1..]),
         Some("reset") => run_reset(&args[1..]),
         Some("check-session") => check_session(&args[1..]),
+        // PHASE 4's control verbs. ⚠️ `&args[1..]`, because index 0 is the
+        // SUBCOMMAND after the `.skip(1)` — see the ⚠️ block at the top of this function. A
+        // `&args[..]` here would hand the SUBCOMMAND itself to the flag parser, so
+        // `meredian toggle` would report an unknown flag and exit 64.
+        //
+        // The EXIT CODE is not chosen here. `client::run_verb` prints the message and
+        // returns the code `client::exit_code` mapped, so the mapping exists once, next to
+        // the `Probe` enum that decides it (the `exit_for` precedent below this match).
+        Some("toggle") => ExitCode::from(control::client::run_verb(&args[1..], control::Verb::Toggle)),
+        Some("on") => ExitCode::from(control::client::run_verb(&args[1..], control::Verb::On)),
+        Some("off") => ExitCode::from(control::client::run_verb(&args[1..], control::Verb::Off)),
         Some("--help") | Some("-h") | Some("help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS

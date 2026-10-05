@@ -259,6 +259,14 @@ pub trait ControlDispatch: Send + Sync + 'static {
 /// out of order, and the requirement would then be untestable rather than merely unmet. `spawn =
 /// "false"` forces in-order handling, which is what a state machine needs. It is safe here because no
 /// method makes a nested D-Bus call — the only outbound path is the `Reply` channel to the loop.
+// The control CLIENT, split so that only its D-Bus half is feature-gated (plan 04-02).
+//
+// `client` itself is unconditional: the classifier that decides an exit code must be testable on
+// a machine with no session bus at all, which is most CI machines. Re-exported as a PATH so a
+// caller cannot grow a second partial import of the same items.
+pub mod client;
+pub use client::{exit_code, Probe, UsageKind};
+
 #[cfg(feature = "dbus")]
 pub mod dbus_iface {
     use super::{ControlDispatch, Verb};
