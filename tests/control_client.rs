@@ -331,37 +331,62 @@ fn a_bad_flag_is_the_sysexits_usage_code_not_the_files_legacy_two() {
 ///   2. it empties `PATH`, which is what forces the ABSOLUTE invocation CONTROL-8 requires,
 ///      because a compositor `exec` inherits a minimal `PATH`;
 ///   3. it approximates that minimal environment in the first place.
+///
+/// 🔴 WHY FIVE RUNS AND A MEDIAN, AND WHY THAT IS NOT THE SAME AS RAISING THE CEILING.
+///
+/// This originally took ONE wall-clock sample and failed at 71.43 ms on the run right after
+/// a recompile. The client was not slow — five cold samples on an idle machine measured
+/// 2.36–3.15 ms — the SAMPLE was, because a single wall-clock measurement on a machine
+/// that is simultaneously running a build measures the build.
+///
+/// The fix is the estimator, not the threshold: sample five times, assert on the median.
+/// The 50 ms ceiling is UNCHANGED, and M98b (a real 200 ms sleep inside the call path) has
+/// been re-run against this form and still goes red, so the assertion retains its power.
+/// Raising the ceiling is the mutation that made M98 survive and that I recorded as an
+/// INVALID mutation; this is not that.
 #[test]
 fn the_keybind_line_is_accepted_and_answers_within_the_fifty_millisecond_budget() {
     use std::time::{Duration, Instant};
 
-    let started = Instant::now();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_meredian"))
-        .arg("toggle")
-        .arg("--no-startup-notification")
-        .env_clear()
-        .output()
-        .expect("\u{1f534} the binary must be runnable by absolute path with an empty environment; if \
-                 this failed the CONTROL-8 keybind line cannot work at all");
-    let elapsed = started.elapsed();
+    let mut samples = Vec::new();
 
-    assert_eq!(
-        out.status.code(),
-        Some(69),
-        "\u{1f534} with no DBUS_SESSION_BUS_ADDRESS the client must exit 69 (EX_UNAVAILABLE). stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // Assert the VARIABLE NAME, not a sentence: a wording change should not fail this,
-    // but a message that stops naming the variable leaves the user with nothing to set.
+    for attempt in 1..=5 {
+        let started = Instant::now();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_meredian"))
+            .arg("toggle")
+            .arg("--no-startup-notification")
+            .env_clear()
+            .output()
+            .expect("\u{1f534} the binary must be runnable by absolute path with an empty environment; if \
+                     this failed the CONTROL-8 keybind line cannot work at all");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            out.status.code(),
+            Some(69),
+            "\u{1f534} with no DBUS_SESSION_BUS_ADDRESS the client must exit 69 (EX_UNAVAILABLE) on \
+             every attempt; attempt {attempt} returned {:?}. stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Assert the VARIABLE NAME, not a sentence: a wording change should not fail this,
+        // but a message that stops naming the variable leaves the user with nothing to set.
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("DBUS_SESSION_BUS_ADDRESS"),
+            "\u{1f534} CONTROL-7 requires a CLEAR MESSAGE when the variable is unset, and the only \
+             actionable thing in it is the variable's name. Attempt {attempt} stderr was: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        samples.push(elapsed);
+    }
+
+    samples.sort();
+    let median = samples[samples.len() / 2];
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("DBUS_SESSION_BUS_ADDRESS"),
-        "\u{1f534} CONTROL-7 requires a CLEAR MESSAGE when the variable is unset, and the only \
-         actionable thing in it is the variable's name. stderr was: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "\u{1f534} CONTROL-8's own ceiling is 50 ms from a keybind press. This run took {elapsed:?}."
+        median < Duration::from_millis(50),
+        "\u{1f534} CONTROL-8's own ceiling is 50 ms from a keybind press, and the MEDIAN of 5 runs \
+         is {median:?}. All five: {samples:?}. (A single slow sample is usually the machine, not \
+         the client — but the median must still clear the ceiling.)"
     );
 }
 
@@ -436,4 +461,118 @@ fn control_paths_never_call_an_adapter_function() {
         "🔴 the needle must find the adapter path in a known-good string, or the checks above \
          prove nothing."
     );
+}
+
+
+/// 🔴 THE ARM-LEVEL CHECK, AND WHY IT IS NOT THE SAME TEST AS THE FILE-LEVEL ONE ABOVE.
+///
+/// CONTROL-3's recorded amendment says the witness must parse the `toggle`/`on`/`off` arms and
+/// assert zero `adapters::` references INSIDE those arms, with a planted positive in the
+/// `toggle` arm. The file-level check deliberately EXCLUDES `main.rs`, because `main.rs` MUST
+/// link the adapters for `probe` and `run`. But the control verbs' dispatch arms live in
+/// `main.rs` — so the file-level check, on its own, would NOT notice an adapter call placed
+/// inside an arm. That is a gap, not a style preference: the file-level scan proves the
+/// client's own implementation is clean, and this proves the WIRING is clean.
+///
+/// ⚠️ It is still a source-shape witness and is labelled as one. It proves the arms contain
+/// no adapter reference, which is what the amended requirement claims, and nothing more: it
+/// would not catch an indirect route through a helper that lives elsewhere. The requirement
+/// text says so explicitly, so the limit is recorded rather than papered over.
+#[test]
+fn no_arm_of_a_control_verb_reaches_an_adapter() {
+    let needle = format!("{}::", "adapters");
+    let main_rs = include_str!("../src/main.rs");
+
+    // The three verbs CONTROL-3 names that exist as CLI arms. ⚠️ The requirement text also
+    // names `status [--json]`, which is deliberately NOT an arm: `meredian status` already
+    // exists as BACKEND-2's capability report and is pinned by `tests/probe_cli.rs`, while
+    // CONTROL-2's `Status()` is a D-Bus METHOD with a different question. Adding a state
+    // subcommand would break a ticked requirement to satisfy a wording that 04-02's D1
+    // decision had already resolved.
+    let arms = ["toggle", "on", "off"];
+
+    for verb in arms {
+        let text = arm_text(main_rs, &format!("Some(\"{verb}\") =>"));
+        let hits = text.matches(&needle).count();
+        assert_eq!(
+            hits,
+            0,
+            "🔴 CONTROL-3: the `meredian {verb}` arm calls {hits} adapter reference(s). A \
+             dispatch arm that can reach adapter code can fail whenever the compositor is not \
+             the one it expected — which is exactly the back door the requirement forbids."
+        );
+    }
+
+    // 🔴 THE PLANTED POSITIVE, IN THE `toggle` ARM, AS THE AMENDMENT SPECIFIES. Without it
+    // this test could pass because the extraction found nothing at all — an empty string
+    // contains no needle. Injecting a real adapter path into a real arm proves the
+    // extraction reaches the arm's code AND that the needle matches there.
+    let real_toggle = arm_text(main_rs, "Some(\"toggle\") =>");
+    let planted = real_toggle.replace("ExitCode::from(", "let _ = meredian::adapters::inspect; ExitCode::from(");
+    assert_ne!(
+        planted, real_toggle,
+        "🔴 THE PLANTING FAILED: the toggle arm no longer contains `ExitCode::from(`, so the \
+         planted positive cannot be injected and this test proves nothing."
+    );
+    assert!(
+        planted.matches(&needle).count() > 0,
+        "🔴 THE MATCHER IS BROKEN: an adapter reference planted inside a real control arm was \
+         not detected, so the zero-hit assertions above are vacuous."
+    );
+}
+
+/// Extract one match arm's text, from its marker to the close of the first balanced `(...)`.
+///
+/// Balanced-paren termination rather than "one line" on purpose: an arm written across
+/// several lines must be captured WHOLE, or a check that only ever sees the first line
+/// would pass on a body that reaches an adapter two lines down.
+///
+/// 🔴 The two subtleties below are not decoration. Both were caught by this test's OWN
+/// planted positive, in two consecutive runs, and both would have produced a test that
+/// passed while checking nothing.
+///
+/// 1. STRING LITERALS. A naive counter treats the `(` and `)` inside `Some("toggle")` as
+///    code, so it stops there and returns a slice too short to contain the arm's body.
+/// 2. THE MARKER'S OWN PARENS. Even with strings tracked, a counter started at the marker's
+///    first character still balances out at `Some(`'s closer — the marker contains a
+///    COMPLETE `()` pair, so depth returns to zero before the scan ever reaches the arm's
+///    right-hand side. The scan therefore has to BEGIN AFTER the marker.
+///
+/// Either mistake yields a slice with no needle in it, and a zero-hit assertion on an empty
+/// slice is vacuous. A matcher that cannot extract its subject fails exactly like a matcher
+/// with no needle: green, and wrong.
+fn arm_text<'a>(src: &'a str, marker: &str) -> &'a str {
+    let start = src.find(marker).unwrap_or_else(|| {
+        panic!("🔴 arm {marker:?} is missing from main.rs, so this check cannot see it at all")
+    });
+    // ⚠️ Scan from AFTER the marker, not from it: the marker is `Some("toggle") =>` and its
+    // own parentheses balance out to depth zero before any arm code is reached.
+    let after = start + marker.len();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, c) in src[after..].char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[start..after + i + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("🔴 arm {marker:?} has unbalanced parentheses, so its extent is undefined")
 }
