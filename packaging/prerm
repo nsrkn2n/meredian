@@ -1,0 +1,24 @@
+#!/bin/sh
+# prerm for meredian — stop the daemon if it happens to be running, then reload.
+#
+# ⚠️ The `stop` is not optional politeness: the daemon holds a Wayland CTM manager, and removing the
+# binary out from under a running process leaves the screen tinted with nothing left to restore it.
+# `meredian reset --quiet` (the unit's ExecStopPost) is what puts the screen back; `stop` is what runs it.
+#
+# ⚠️ This script NEVER enables anything, and never disables anything either: whether the unit was
+# enabled is the user's state, and a package must not rewrite it as a side effect of removal.
+#
+# ⚠️ Both steps are `|| true`-guarded for the same reason as postinst: a maintainer script that fails
+# fails the whole operation, and failing to stop a daemon that was never running is not an error.
+set -e
+
+systemctl --user stop meredian.service >/dev/null 2>&1 || true
+
+if command -v deb-systemd-helper >/dev/null 2>&1; then
+    deb-systemd-helper stop meredian.service >/dev/null 2>&1 || true
+    deb-systemd-helper daemon-reload meredian.service >/dev/null 2>&1 || true
+else
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Meredian
+GenericName=Night light
+Comment=Warm the screen on a schedule, with smooth fades
+# ⚠️ `status`, NOT `run`. A desktop entry that launched the daemon would start a screen-tinting process
+# from a menu click, with no window, no indication, and no clean way to stop it. `status` is a
+# reporting surface: it answers, it prints, it exits. Launching the daemon is `systemctl --user start`,
+# which is a deliberate act with a visible log.
+Exec=meredian status
+Terminal=false
+Categories=Utility;
+# ⚠️ The FILENAME is the `DesktopId` GeoClue's application whitelist keys on. Chosen here as
+# `meredian.desktop`; `REQUIREMENTS.md:755` assigns its VERIFICATION to Phase 5, which owns the geoclue
+# integration. Recorded here so Phase 5 checks this name instead of assuming one — a wrong basename is
+# invisible until geoclue silently refuses the application.
+X-Meridian-DesktopId=meredian.desktop

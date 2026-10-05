@@ -1,0 +1,26 @@
+# cargo-dist configuration. PHASE 3 / LIFECYCLE-9, per STATE.md's [G-13].
+#
+# ⚠️ [G-13] lives in `STATE.md:144`, NOT `PROJECT.md` — measured: `grep -rn 'G-13' .planning/*.md` finds
+# it only there. `PROJECT.md`'s Key Decisions table has four unnumbered rows and no packaging row.
+#
+# ⚠️ This file is at the repo ROOT, not under `[workspace.metadata.dist]` in Cargo.toml, because this
+# Cargo.toml has no `[workspace]` section and adding one for a config table would be a structural
+# change for no reason.
+#
+# ⚠️ `installers = []` is DELIBERATE. [G-13] says the `.deb` is hand-written (packaging/control), and
+# letting cargo-dist ALSO generate a deb would give the file list two sources of truth that drift the
+# first time a file is added to one and not the other.
+#
+# ⚠️ THE VERSION PIN BELOW IS UNVERIFIED AGAINST AN INSTALLED TOOL. `cargo-dist` is NOT on this host
+# (measured: `command -v cargo-dist` → rc=1), so `cargo-dist-version = "0.28.0"` could not be checked
+# against the binary that would consume it. It is pinned from the 2026-10-04 research measurement that
+# cargo-dist >= 0.28 prefers `dist-workspace.toml`, and **a human must confirm it against the version
+# they install**. An unpinned config schema is how a config silently stops being read.
+
+[dist]
+cargo-dist-version = "0.28.0"
+dist-version = "0.1.0"
+ci = "github"
+installers = []
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+pr-run-mode = "plan"

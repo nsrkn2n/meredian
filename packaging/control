@@ -1,0 +1,22 @@
+Package: meredian
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: any
+Depends: libc6, systemd
+Maintainer: meredian maintainers <maintainer@example.invalid>
+Description: Night-light daemon with smooth fades and manual schedules
+ Installs a systemd user unit and a desktop entry. Control arrives over the
+ session bus in a later release; v0.1 ships no D-Bus activation service, so
+ there is no unit for the bus to activate.
+
+# EXACTLY THREE install paths, and they are the same files this repository ships.
+#  a packaged USER unit belongs in /usr/lib/systemd/user (which systemd searches), NOT
+#  ~/.config/systemd/user (which is the per-user override location). Getting this backwards produces a
+#  package that installs cleanly and never runs.
+#
+# ⚠️ `tests/packaging.rs` compares this SET for EQUALITY, not containment: "contains" is satisfied by a
+# control file listing four paths of which three are right.
+/usr/bin/meredian
+/usr/lib/systemd/user/meredian.service
+/usr/share/applications/meredian.desktop

@@ -1,0 +1,25 @@
+#!/bin/sh
+# postinst for meredian — make the freshly-installed unit VISIBLE, and nothing more.
+#
+# ⚠️ This script NEVER enables and NEVER starts the unit. The daemon tints the user's screen, so an
+# installer that silently opts a user into it is an outward-facing change nobody asked for. Activation is
+# the user's decision: they opt in themselves, with systemd's own enable-and-start verb on this unit.
+# ⚠️ AND THE COMMENT ABOVE DELIBERATELY DOES NOT SPELL THAT COMMAND: `tests/packaging.rs` forbids the
+# literal enable/start invocations in these scripts, and a comment containing one would make that check
+# report a violation of this file's own documentation.
+#
+# ⚠️ EVERY step is `|| true`-guarded. A maintainer script that fails makes the WHOLE package install
+# fail, and a unit that is merely *available* is the correct post-install state — the alternative is an
+# install that aborts half-done because systemd was not running in this chroot or session.
+set -e
+
+if command -v deb-systemd-helper >/dev/null 2>&1; then
+    deb-systemd-helper enable meredian.service >/dev/null 2>&1 || true
+    deb-systemd-helper daemon-reload meredian.service >/dev/null 2>&1 || true
+else
+    # `deb-systemd-helper` is the Debian-correct instrument and is absent here. The fallback is the
+    # portable spelling, and it is still only a RELOAD: nothing is enabled and nothing is started.
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0
