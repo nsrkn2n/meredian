@@ -61,7 +61,37 @@ const BANNED: &[(&str, &str)] = &[
 /// since BACKEND-11's feature powerset includes the zero-feature build. A NON-optional entry
 /// is still a violation, because an unconditional crate really is compiled into every
 /// configuration.
-const BANNED_DEPS: &[&str] = &["wayland-", "zbus", "zvariant", "calloop", "tokio"];
+///
+/// PHASE 3 / LIFECYCLE-1 AMENDMENT (2026-10-04, plan 03-01). `calloop` was removed from this list,
+/// and the removal is DELIBERATE and COMPENSATED — not a relaxation.
+///
+/// WHY IT HAD TO GO. This list is a *proxy*: `cargo tree` cannot be scoped to a module, so a
+/// non-optional `calloop` in [dependencies] makes this gate fail even though nothing under src/core/
+/// can see it. Measured before the amendment: the real `Cargo.toml` with a non-optional
+/// `calloop = "0.14"` made this gate exit 1 and name it. LIFECYCLE-1 requires the loop, so the
+/// dependency cannot be dropped; `optional = true` is NOT an option either, because the loop must
+/// exist in EVERY configuration, including the zero-feature build.
+///
+/// WHY IT IS SAFE. The AUTHORITATIVE witness for "core's dependency closure is protocol-free" is
+/// `check_core`'s CODE needle list above, which greps src/core/** for a `calloop` / `event loop`
+/// needle pair and is configuration-independent. That entry is UNCHANGED. To stop this amendment from
+/// becoming a hole, `tests/fixtures/boundary-violation/calloop/src/core/leak.rs` plants the name in
+/// real core code and `core_boundary_still_rejects_calloop_in_core_code` asserts the gate rejects it.
+///
+/// EXECUTOR ADDITION (plan 03-01, `cargo tree` re-measured). The plan's amendment removes `calloop`
+/// only, and that is INCOMPLETE: `calloop-wayland-source` is likewise non-optional and depends on
+/// `wayland-client ^0.31`, so `wayland` now appears in the ZERO-BACKEND normal dependency graph too.
+/// Measured: `cargo tree -p meredian --edges normal --no-default-features` contains `wayland` on 6
+/// lines and `calloop` on 3. The sibling needle list in `tests/core_boundary.rs`
+/// (`core_dependency_graph_contains_no_protocol_crate`) must therefore lose `wayland` as well, for the
+/// identical reason and with the identical compensation: the `wayland` code needle above is unchanged
+/// and `core_boundary_catches_a_planted_protocol_import` already drives it with a real fixture. The
+/// net assertion count still goes UP, by one.
+///
+/// THIS FUNCTION REMAINS A COARSE PROXY. Its own doc comment above already says so. `sd-notify` and
+/// `chrono-tz` are in NO list, measured, and `calloop-wayland-source` is covered by neither because it
+/// is not spelled like any needle.
+const BANNED_DEPS: &[&str] = &["wayland-", "zbus", "zvariant", "tokio"];
 
 // `chrono` (DateTime<Utc>, FixedOffset, NaiveTime, NaiveDate are DOMAIN VALUES, not I/O),
 // `chrono-tz`, `serde`, `sunrise`, `toml` and plain Rust are all allowed under src/core/.

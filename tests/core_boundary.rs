@@ -68,6 +68,36 @@ fn assert_scanned_real_dir(sub: &str, first: &str) {
     );
 }
 
+/// As `gate_on`, but returns the WHOLE output rather than its first line.
+///
+/// Plan 03-01 prescribed the new `calloop` test against `gate_on`'s first line, and that is
+/// unfailable for the wrong reason. Measured: the gate prints
+///
+///     core-boundary: 1 violation(s) in tests/fixtures/boundary-violation/calloop/src/core
+///       - tests/fixtures/.../leak.rs:13: forbidden `calloop` - event loop
+///
+/// so the first line is the SUMMARY. It contains the substring `calloop` only because the
+/// FIXTURE DIRECTORY is named `calloop`, and it never contains `leak.rs` at all — so the
+/// plan's `first.contains("calloop")` passed for a reason unrelated to the violation and its
+/// `first.contains("leak.rs")` could not pass. This helper returns everything so the
+/// assertions can target the violation LINE, whose `forbidden \`calloop\`` text no path can
+/// reproduce.
+fn gate_on_full(sub: &str) -> (Option<i32>, String) {
+    let root = fixtures(sub);
+    let out = ci()
+        .arg("core-boundary")
+        .arg("--root")
+        .arg(&root)
+        .output()
+        .expect("failed to spawn meredian-ci");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
 // ---------------------------------------------------------------------------
 // The real tree
 // ---------------------------------------------------------------------------
@@ -243,14 +273,28 @@ fn core_boundary_fails_when_the_root_does_not_exist() {
 /// alone — the *normal* dependency graph contains no protocol, event-loop or async-runtime
 /// crate.
 ///
-/// `--edges normal` excludes dev-dependencies, which is the point — `chrono-tz` is
-/// legitimately dev-only. `--no-default-features` is load-bearing and was added in Phase 2:
-/// `--edges normal` alone lists `wayland-client`, because `--edges normal` includes optional
-/// dependencies that the ACTIVE feature set turns on, and this crate's default feature set is
-/// `["backend-hyprland"]`. Measured: `cargo tree -p meredian --edges normal` contains
-/// `wayland-client`; the same command with `--no-default-features` contains zero `wayland`
-/// crates. Without the flag this test would be asserting something false about the build that
+/// `--edges normal` excludes dev-dependencies, which is the point. `--no-default-features` is
+/// load-bearing and was added in Phase 2: `--edges normal` alone lists `wayland-client`, because
+/// `--edges normal` includes optional dependencies that the ACTIVE feature set turns on, and this
+/// crate's default feature set is `["backend-hyprland"]`. Measured: `cargo tree -p meredian --edges
+/// normal` contains `wayland-client`; the same command with `--no-default-features` contains zero
+/// `wayland` crates. Without the flag this test would be asserting something false about the build that
 /// ships, and it would have to be deleted rather than relaxed the moment BACKEND-11 landed.
+///
+/// PHASE 3 / LIFECYCLE-1 AMENDMENT (2026-10-04, plan 03-01): `calloop` left this needle list. It is a
+/// non-optional runtime dependency of the DAEMON, and `cargo tree` cannot be scoped to a module — so
+/// its presence here says nothing about whether `core/` can see it. The authoritative witness is
+/// `check_core`'s code needle list in `src/bin/meredian-ci.rs`, which still carries
+/// `("calloop", "event loop")` and is configuration-independent; it is proved load-bearing by the new
+/// `core_boundary_still_rejects_calloop_in_core_code` plus its `boundary-violation/calloop` fixture.
+///
+/// EXECUTOR ADDITION: `wayland` left this needle list too, for the SAME reason and with the SAME
+/// compensation. Plan 03-01 removed only `calloop`, which is incomplete — `calloop-wayland-source`
+/// is equally non-optional and depends on `wayland-client ^0.31`, so the zero-backend normal graph
+/// carries `wayland` on 6 measured lines. `check_core`'s `("wayland", "Wayland protocol types")`
+/// needle is unchanged and `core_boundary_catches_a_planted_protocol_import` above already drives it
+/// against a real fixture. `zbus`, `zvariant` and `tokio` stay: no crate in this workspace pulls them
+/// into any configuration, so the claim they carry is still false and still measurable.
 #[test]
 fn core_dependency_graph_contains_no_protocol_crate() {
     let out = Command::new(env!("CARGO"))
@@ -264,12 +308,46 @@ fn core_dependency_graph_contains_no_protocol_crate() {
         .expect("cargo tree");
     assert!(out.status.success(), "cargo tree failed");
     let text = String::from_utf8(out.stdout).expect("utf-8");
-    for banned in ["wayland", "zbus", "zvariant", "calloop", "tokio"] {
+    for banned in ["zbus", "zvariant", "tokio"] {
         assert!(
             !text.contains(banned),
             "the normal dependency graph contains `{banned}`:\n{text}"
         );
     }
+}
+
+/// The compensation for the two needles this list lost, and it is the reason the loss is not a hole.
+///
+/// This drives the REAL `meredian-ci` binary — not a re-implementation of the rule — so deleting
+/// `("calloop", "event loop")` from `BANNED` turns THIS test red, which is the whole point.
+///
+/// The exit code is asserted EXACTLY as `Some(1)`. `is_some_and(|c| c != 0)` would also pass on a
+/// `None`, which is what a spawn failure returns. The assertions then target the VIOLATION LINE,
+/// not the summary and not a bare substring: `forbidden \`calloop\`` is the gate's own message
+/// format for a needle hit, so no filesystem path can produce it. A bare `contains("calloop")`
+/// would pass on the fixture DIRECTORY's name, which is this exact trap — see `gate_on_full`.
+#[test]
+fn core_boundary_still_rejects_calloop_in_core_code() {
+    let (code, text) = gate_on_full("boundary-violation/calloop");
+    let first = text.lines().next().unwrap_or_default();
+    assert_scanned_real_dir("boundary-violation/calloop", first);
+    assert_eq!(
+        code,
+        Some(1),
+        "the amended manifest witness no longer makes this gate fail, so the Phase-3 amendment has \
+         become a HOLE: nothing would reject `calloop` in core code any more. It reported:\n{text}"
+    );
+    assert!(
+        text.contains("forbidden `calloop`"),
+        "the gate exited non-zero but never named `calloop` as the needle, so it caught \
+         something else. `forbidden` + backticked needle is the message format and no path can \
+         produce it:\n{text}"
+    );
+    assert!(
+        text.contains("leak.rs:13: forbidden `calloop`"),
+        "the gate did not name the offending file AND line, so its verdict is about a different \
+         byte:\n{text}"
+    );
 }
 
 /// The gate also reads `[dependencies]` out of `Cargo.toml` itself, which is a second,
@@ -278,6 +356,13 @@ fn core_dependency_graph_contains_no_protocol_crate() {
 /// PHASE 2 / BACKEND-11: `optional = true` entries are skipped, mirroring
 /// `check_core_deps` in `src/bin/meredian-ci.rs`. The two witnesses must apply the identical
 /// rule or one of them is measuring something the other is not.
+///
+/// PHASE 3 / LIFECYCLE-1 AMENDMENT (2026-10-04, plan 03-01): `calloop` left this needle list,
+/// because LIFECYCLE-1 requires it as a non-optional `[dependencies]` entry and this list reads the
+/// table rather than the module tree — it cannot tell "a daemon-level dependency exists" from "a
+/// `src/core/` file imports it". The authoritative CODE witness keeps the name and is proved
+/// load-bearing by `core_boundary_still_rejects_calloop_in_core_code` against a real fixture.
+/// `zbus`, `zvariant` and `tokio` remain.
 #[test]
 fn the_manifest_declares_no_protocol_dependency() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -298,7 +383,7 @@ fn the_manifest_declares_no_protocol_dependency() {
         if t.contains("optional = true") {
             continue;
         }
-        for banned in ["wayland-", "zbus", "zvariant", "calloop", "tokio"] {
+        for banned in ["wayland-", "zbus", "zvariant", "tokio"] {
             assert!(
                 !t.starts_with(banned) && !t.contains(&format!("\"{banned}\"")),
                 "Cargo.toml:{} declares `{banned}` in [dependencies]: {t}",
