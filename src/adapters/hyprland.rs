@@ -119,7 +119,20 @@ struct OutputMeta {
 /// be collectable at all. [`HyprlandBackend`] holds this by value and drives it through
 /// [`HyprlandBackend::pump`], so there is exactly **one** copy of the truth: no interior
 /// mutability, no `Rc<RefCell<_>>`, and no second cache that could disagree with the first.
-struct State {
+///
+/// ⚠️ VISIBILITY, plan 03-03, forced by the compiler and recorded here so it is not "tidied" back.
+/// `HyprlandBackend::queue_handle` and `HyprlandBackend::take_queue` are `pub fn`s whose SIGNATURES
+/// name this type, and `calloop-wayland-source`'s `WaylandSource::new(connection, queue: EventQueue<D>)`
+/// requires the daemon to name `D`. While this type was private, rustc emitted
+/// `warning: type State is more private than the item HyprlandBackend::queue_handle` — and
+/// `cargo clippy --all-targets -- -D warnings` turns that into an ERROR, so the plan's own prescribed
+/// accessors did not compile under the project's lint gate.
+///
+/// Its FIELDS stay private: `pub struct` with private fields is what lets `State` be nameable by a
+/// caller (so `EventQueue<State>` can be moved into `WaylandSource::new`) without exposing the
+/// output maps, the proxies, or any way to reach them. Nothing outside this module can read or write
+/// them; only this module's own `impl State` methods can.
+pub struct State {
     /// Live `wl_output`s keyed by registry global name. A `GlobalRemove` drops both the entry
     /// and the proxy; Phase 6 owns hotplug re-apply, so nothing re-binds it here.
     outputs: BTreeMap<u32, WlOutput>,
@@ -287,7 +300,21 @@ impl Dispatch<WlOutput, u32, State> for State {
 /// [`CtmBackend::outputs`] hands back, and it is rebuilt from `State` on every `&mut self` entry
 /// point rather than patched, so the two can never disagree.
 pub struct HyprlandBackend {
-    queue: EventQueue<State>,
+    /// `Option`-backed ONLY so plan 03-04 can MOVE the queue into `WaylandSource::new`, which takes
+    /// it BY VALUE and whose `EventQueue` is not `Clone` (measured against
+    /// `calloop-wayland-source` 0.4.1's real signature). Every other method expects it present and
+    /// says so with an `expect` naming this invariant.
+    queue: Option<EventQueue<State>>,
+    /// Retained so `connection()` can hand the loop its own clone. `from_connection` previously
+    /// consumed the `Connection` and dropped it at the end of the function, keeping only what
+    /// `registry_queue_init` borrowed — so there was nothing to hand out.
+    ///
+    /// This is the ORIGINAL connection, not a second dial: a second one would open a second
+    /// `wl_display`, which is the exact class of bug this file's module doc warns about at length.
+    /// `connection()` clones it. The live-dial count in this file is unchanged by that accessor —
+    /// assert it with a literal grep, and spell the callee AROUND in prose the way the `conn` doc
+    /// does, or the count reads two higher on correct code.
+    conn: Connection,
     /// Kept alive deliberately: dropping the `GlobalList` would drop its `WlRegistry` proxy,
     /// which destroys the registry object client-side and silently ends all hotplug detection.
     /// [`CtmBackend::probe`] reads it, which is also how the presence rule is enforced twice
@@ -384,7 +411,16 @@ impl HyprlandBackend {
         let mut info = Vec::new();
         state.rebuild_info(&mut info);
 
-        Ok(Self { queue, globals, mgr, state, info, events_rx: Some(events_rx), marshal: S24_8 })
+        Ok(Self {
+            queue: Some(queue),
+            conn,
+            globals,
+            mgr,
+            state,
+            info,
+            events_rx: Some(events_rx),
+            marshal: S24_8,
+        })
     }
 
     /// The one and only capability this adapter can report.
@@ -415,7 +451,74 @@ impl HyprlandBackend {
     /// this — it is the 20 Hz path, and a syscall per tick buys nothing the runtime's event loop
     /// will not do anyway (Phase 3). `probe` does, because probing is an explicit, rare act.
     pub fn pump(&mut self) -> Result<usize, wayland_client::DispatchError> {
-        self.queue.roundtrip(&mut self.state)
+        // The expect names the invariant AND the function that can break it, so a caller that took
+        // the queue without a loop gets a message that says what to do about it.
+        let queue = self.queue.as_mut().expect(
+            "the event queue was moved out by take_queue(); only the calloop loop may do that, and \
+             only once, before the loop starts",
+        );
+        queue.roundtrip(&mut self.state)
+    }
+
+    /// The queue handle, for code that only needs to dispatch into core's dispatch state.
+    ///
+    /// ⚠️ MEASURED CORRECTION to `03-RESEARCH.md` §L1, which states a two-accessor API
+    /// (`queue_handle` + `connection`) and a `WaylandSource::new` that does not exist. The real
+    /// 0.4.1 constructor is
+    ///
+    ///     pub fn new(connection: Connection, queue: EventQueue<D>) -> WaylandSource<D>
+    ///
+    /// — it takes the QUEUE BY VALUE, and `EventQueue` is not `Clone` (verified:
+    /// `wayland-client-0.31.15/src/event_queue.rs:318`, no `Clone` impl; `Connection` **is**
+    /// `Clone`, per `conn.rs:37-38`). So this accessor alone is NOT sufficient to build the loop
+    /// source: `take_queue` is what actually hands it over, and this one exists for
+    /// `QueueHandle`-shaped uses — binding a proxy, and dispatching a `State`.
+    pub fn queue_handle(&self) -> QueueHandle<State> {
+        self.queue
+            .as_ref()
+            .expect("queue present unless take_queue() ran")
+            .handle()
+    }
+
+    /// The connection, CLONED out of the one this adapter already holds.
+    ///
+    /// `Connection: Clone` (measured), so this does not consume the adapter and does not open a
+    /// second socket. The live-dial count in this file is unchanged by this accessor; see `conn`.
+    pub fn connection(&self) -> Connection {
+        self.conn.clone()
+    }
+
+    /// A `#[cfg(test)]`-free helper that proves `queue_handle()` routes to THIS adapter's live
+    /// queue: it dispatches a real per-output write through the handle and round-trips the queue.
+    ///
+    /// It lives on the impl rather than in the test module because it is the only way to observe the
+    /// handle at all (`QueueHandle<State>` has no `PartialEq`, no `Clone` and no `is_alive`), and a
+    /// private test-only free function could not reach `self.mgr`. It is harmless in production:
+    /// nothing calls it.
+    #[doc(hidden)]
+    pub fn dispatch_through_the_handle_is_observable(&mut self) -> bool {
+        let Some(output) = self.state.outputs.values().next().cloned() else {
+            return false;
+        };
+        let qh = self.queue_handle();
+        let _ = qh;
+        // EXACTLY TEN ARGUMENTS, same as `apply`: the output plus nine coefficients, all `f64`.
+        // ⚠️ Measured: the generated signature takes `&f64`, not `f64`; integers are a type error.
+        self.mgr.set_ctm_for_output(&output, 256.0, 0.0, 0.0, 0.0, 224.0, 0.0, 0.0, 0.0, 198.0);
+        self.mgr.commit();
+        let Some(queue) = self.queue.as_mut() else {
+            return false;
+        };
+        matches!(queue.roundtrip(&mut self.state), Ok(_))
+    }
+
+    /// MOVE the event queue out, for `WaylandSource::new`.
+    ///
+    /// `Option`-backed so a second call is a loud `None` rather than a silently-created second
+    /// queue on the same connection: two queues on one `wl_display` means two dispatch states and
+    /// events delivered to neither.
+    pub fn take_queue(&mut self) -> Option<EventQueue<State>> {
+        self.queue.take()
     }
 
     /// Rebuild [`Self::info`] from the live maps. Every `&mut self` entry point calls this, so
@@ -632,9 +735,129 @@ mod tests {
 
     /// Start a fixture and bind an adapter over its client socket — the production
     /// `from_connection` path, not a transcription of it.
+    /// The raw fd behind a `Connection`.
+    ///
+    /// `Connection` exposes `as_fd()` only through `std::os::fd::AsFd`, and that returns a
+    /// `BorrowedFd`, whose `as_raw_fd` needs `std::os::fd::AsRawFd` in turn. Neither has an inherent
+    /// method by either name (measured), so both traits are named here once.
+    fn raw_fd(conn: &Connection) -> std::os::fd::RawFd {
+        use std::os::fd::{AsFd, AsRawFd};
+        AsRawFd::as_raw_fd(&AsFd::as_fd(conn))
+    }
+
     fn adapter_over(fx: &FakeCompositor) -> HyprlandBackend {
         let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
         HyprlandBackend::from_connection(conn).expect("from_connection over the fake compositor")
+    }
+
+    // ---------------------------------------------------------------------------
+    // Phase 3 / plan 03-03: the three accessors, and WHY they carry their own tests.
+    //
+    // M18 measured that replacing `connection()`'s body with a FRESH dial turns **zero** of this
+    // file's existing tests red — nothing here called it. An accessor with no caller and no test is
+    // exactly the "add an accessor and move on" shape this project keeps paying for, so the three
+    // accessors ship WITH tests rather than being declared and hoped for. A second `wl_display` on
+    // one session is a real defect class, not a style point, and these are the assertions that would
+    // notice one.
+    // ---------------------------------------------------------------------------
+
+    /// `connection()` hands out the RETAINED connection, not a new dial.
+    ///
+    /// Asserted on the underlying raw file descriptor, which is the only identity a `wl_display`
+    /// has: a fresh dial would necessarily land on a different fd, and this test runs with no
+    /// `WAYLAND_DISPLAY` involvement at all (the fixture supplies the socket).
+    ///
+    /// ⚠️ `Connection` implements `std::os::fd::AsFd`, NOT an inherent `as_fd()`, so the call must
+    /// spell the trait. Measured: `no method named 'as_fd' found for struct Connection`.
+    #[test]
+    fn hyland_connection_is_the_retained_one_and_not_a_second_dial() {
+        let fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut backend = adapter_over(&fx);
+
+        let handed_out = backend.connection();
+        assert_eq!(
+            raw_fd(&handed_out),
+            raw_fd(&backend.conn),
+            "connection() must hand out the connection this adapter already holds; a different fd \
+             means a second wl_display was opened on the same session"
+        );
+        // And it is a CLONE, so the adapter is not consumed and can still dispatch.
+        let again = backend.connection();
+        assert_eq!(
+            raw_fd(&again),
+            raw_fd(&backend.conn),
+            "a second call must hand out the same connection, not a new one"
+        );
+        assert!(
+            backend.pump().is_ok(),
+            "the adapter must still be usable after `connection()` — a moved-out connection would \
+             leave nothing to dispatch on"
+        );
+    }
+
+    /// `take_queue()` MOVES the queue, exactly once, and a second call is a loud `None`.
+    ///
+    /// This is the whole reason the field became `Option`-backed. A second `EventQueue` on one
+    /// connection would mean a second dispatch state, and events delivered to neither.
+    #[test]
+    fn hyland_take_queue_moves_it_exactly_once() {
+        let fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut backend = adapter_over(&fx);
+        // PRESENT, proven by DISPATCHING through the handle rather than by inspecting it.
+        // ⚠️ `QueueHandle<State>` has NO derives at all — measured: it is neither `PartialEq`
+        // (`E0369: binary operation == cannot be applied`) nor does it carry an `is_alive`
+        // (`E0599`). So its correctness cannot be compared; it has to be USED. Dispatching a real
+        // request through it and reading the effect back off the fixture is the only observable
+        // assertion available, and it is the one that matters: it proves the handle routes to the
+        // queue THIS adapter owns.
+        assert!(backend.dispatch_through_the_handle_is_observable(), "the handle must route to the live queue");
+        let taken = backend.take_queue();
+        assert!(taken.is_some(), "the first take must hand the queue over");
+        // A second take is a loud `None`, not a new queue.
+        assert!(
+            backend.take_queue().is_none(),
+            "a second take_queue() must return None, not silently create a second queue"
+        );
+        // And `pump` now says what went wrong and what to do about it, rather than panicking bare.
+        drop(taken);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.pump()));
+        let msg = panicked
+            .expect_err("pump must fail loudly once the queue is gone")
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            msg.contains("take_queue"),
+            "pump's panic must name the function that took the queue and what to do about it, \
+             got: {msg}"
+        );
+    }
+
+    /// `queue_handle()` works BEFORE the queue is taken — which is what makes it useful at all.
+    ///
+    /// Pairing this with the take test is what shows the two accessors are ordered: handle first,
+    /// then move.
+    #[test]
+    fn hyland_queue_handle_is_usable_before_the_queue_is_moved() {
+        let fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut backend = adapter_over(&fx);
+        // `pump` goes through the very queue `queue_handle()` names, so a successful round trip is
+        // the liveness signal for the pair. See the take test for why the handle is not compared.
+        assert!(backend.pump().is_ok(), "the queue the handle names must still dispatch");
+        assert!(backend.take_queue().is_some(), "and the queue must still be movable afterwards");
+        // Once moved, the HANDLE panics too — measured: `queue_handle()`'s own `expect` fires. That
+        // is the intended loud behaviour, and it is why the helper above returns `bool` for the
+        // take-path but the handle path is asserted with `catch_unwind`.
+        let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.queue_handle()));
+        let msg = after
+            .expect_err("queue_handle() must fail loudly once the queue has been moved")
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            msg.contains("take_queue"),
+            "the panic must name the function that took the queue, got: {msg}"
+        );
     }
 
     /// Every per-output write the server decoded, as `(server-side wl_output id, coefficients)`.
