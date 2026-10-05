@@ -62,3 +62,10 @@ pub mod hydration;
 // surface. A top-level sibling of `core/`, NOT a member. It exists as its own module precisely so the
 // "harmless when there is no systemd" policy is stated ONCE rather than at three call sites.
 pub mod notify;
+
+// ⚠️ `timezone` is a SEVENTH such departure (plan 03-07): LIFECYCLE-7's filesystem resolution of the
+// system's zone. A top-level sibling of `core/`, NOT a member — and `src/core/localtime.rs` is right
+// that it "performs no zoneinfo read", so the read lives here while the DST-ambiguity POLICY stays in
+// core. The process-local type is used ONLY as a cross-check in one test, never as a source: it follows
+// `$TZ`, and `$TZ` is unset on a machine whose localtime is America/Detroit.
+pub mod timezone;

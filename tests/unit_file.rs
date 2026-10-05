@@ -153,7 +153,7 @@ fn unit_file_passes_verify_and_the_gate_has_teeth() {
          unrelated reason. Got: {text:?}"
     );
     assert!(
-        text.contains("not executable") == false,
+        !text.contains("not executable"),
         "…and must NOT be a missing-binary complaint, which is the `/bin/true` trap. Got: {text:?}"
     );
 }
