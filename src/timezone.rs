@@ -483,6 +483,29 @@ mod tests {
                 .arg("--nocapture")
                 .arg("timezone::tests::tz_child_reports_the_resolved_zone");
             let out = cmd.output().expect("spawn the child");
+            // ⚠️ **THE CHILD MUST HAVE RUN EXACTLY ONE TEST, asserted structurally.** Without this, a
+            // child that re-runs the whole suite can still be *accepted*: it prints the sentinel, but
+            // 297 parallel tests interleave libtest's newline-less `test <name> ... ` progress
+            // prefixes, so the sentinel usually lands mid-line and fails the `strip_prefix` below —
+            // which is a RACE, not a guarantee. MEASURED: with no filter the child's own summary read
+            // `ok. 295 passed`, and whether the parent noticed depended on where the sentinel fell.
+            // A check that only sometimes fails is not a check, so the count is asserted directly.
+            let summary = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("test result: "))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the child must print a `test result:` line; stdout was {:?}",
+                        String::from_utf8_lossy(&out.stdout)
+                    )
+                })
+                .to_string();
+            assert!(
+                summary.starts_with("ok. 1 passed"),
+                "the child must run EXACTLY ONE test — a child that re-runs the suite is the \
+                 fork-bomb shape, and the `MEREDIAN_TZ_CHILD` backstop above is what stops it \
+                 recursing. Its summary was {summary:?}"
+            );
             let zone = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .find_map(|l| l.strip_prefix("MEREDIAN_TZ="))
@@ -539,6 +562,49 @@ mod tests {
             assert!(seen.insert(format!("{row:?}")), "the four rows must not collapse: {row:?}");
         }
         assert_eq!(seen.len(), 4, "four rows, four distinct messages");
+    }
+
+    // ---- 10. ⚠️ A SOURCE-SHAPE GUARD, and it is here because MEASURED mutation M64b SURVIVED.
+
+    /// The one forbidden expression: a UTC fallback dressed up as a default.
+    ///
+    /// ⚠️ **This is a source-shape check, not a behavioural one, and the distinction is the point.**
+    /// MEASURED: mutating `resolve_local_offset` to swallow its error with
+    /// `FixedOffset::east_opt(0)` left **every** test in the crate green — the timezone filter (10
+    /// passed) and the whole lib suite (295 passed, rc=0) — because on this host `/etc/localtime`
+    /// always resolves, so the error arm is never taken. A test that cannot fail is not a test, and
+    /// the plan's own shell grep was the only thing standing between the code and that fallback.
+    /// Promoting the grep into the suite means `cargo test` enforces it forever instead of a shell
+    /// command nobody is obliged to run.
+    ///
+    /// The needle is a CALL-BEARING form with an opening paren, which is why the module doc can
+    /// discuss `unwrap_or` freely without matching — the same discipline as `grep -c 'round()'` in
+    /// 03-08 and `grep -c 'fn smoothstep'` in 03-02.
+    #[test]
+    fn no_utc_fallback_is_hidden_behind_an_offset_default() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/timezone.rs"),
+        )
+        .expect("this module's own source is readable");
+        // ⚠️ **The needles are built from FRAGMENTS, and that is load-bearing rather than cute.**
+        // This test reads its own source file, so a needle written out in full would match *itself*
+        // and the guard would be red on correct code — which is exactly what happened the first
+        // time it was written. Splitting every needle so the contiguous form never appears in this
+        // file is what makes the check a statement about the CODE instead of a statement about the
+        // guard.
+        let forbidden = [
+            ["unwrap_or", "(FixedOffset"].concat(),
+            ["unwrap_or", "default()"].concat(),
+            ["or(", "FixedOffset::east_opt(0)"].concat(),
+        ];
+        for needle in forbidden {
+            assert!(
+                !source.contains(needle.as_str()),
+                "the forbidden UTC fallback `{needle}` must not appear in src/timezone.rs: an \
+                 unresolvable layout converted into a confidently wrong tint is the F1 trap wearing \
+                 a different hat, and M64b measured that NO behavioural test catches it"
+            );
+        }
     }
 
     // ---- The child half of test 8. Runs only when the marker is set.
