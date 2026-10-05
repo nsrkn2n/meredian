@@ -466,7 +466,17 @@ impl HyprlandBackend {
     /// (`queue_handle` + `connection`) and a `WaylandSource::new` that does not exist. The real
     /// 0.4.1 constructor is
     ///
-    ///     pub fn new(connection: Connection, queue: EventQueue<D>) -> WaylandSource<D>
+    /// ```text
+    /// pub fn new(connection: Connection, queue: EventQueue<D>) -> WaylandSource<D>
+    /// ```
+    ///
+    /// ⚠️ That block is fenced as `text` DELIBERATELY. Written as a bare indented block — which is
+    /// what plan 03-03's source shows — rustdoc promotes it to a DOCTEST, and doctests are compiled
+    /// and RUN. Measured: `cargo test -p meredian` reported
+    /// `src/adapters/hyprland.rs - ...::queue_handle (line 469) --- FAILED`. A plan's own
+    /// verification greps `test result | head -12`, which truncates the doctest block off the end of
+    /// the list — so this failure would have been reported as green. It is not cosmetic: an
+    /// indented code block in a doc comment is executable, and only the fence stops it.
     ///
     /// — it takes the QUEUE BY VALUE, and `EventQueue` is not `Clone` (verified:
     /// `wayland-client-0.31.15/src/event_queue.rs:318`, no `Clone` impl; `Connection` **is**
