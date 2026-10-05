@@ -50,3 +50,10 @@ pub mod reconcile;
 pub mod status;
 pub mod startup_fade;
 pub mod daemon;
+
+// ⚠️ `hydration` is a FIFTH such departure (plan 03-05): LIFECYCLE-3's six startup steps, with an
+// injectable `HydrationSink` carrying a MONOTONIC STEP INDEX so the order is a whole-vector equality
+// over integers rather than a journal grep a self-documenting tree would satisfy. Also a top-level
+// sibling of `core/`, NOT a member, and it re-implements nothing core already does: steps 4/5/6 are ONE
+// `Engine::handle` call.
+pub mod hydration;
