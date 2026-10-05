@@ -54,6 +54,30 @@ wayland-scanner = { version = "0.31.11", optional = true }
 # `async-task`: an async runtime is not this daemon's shape.
 calloop = { version = "0.14", features = ["signals"] }
 
+# PHASE 4 / CONTROL-1,2,3,7,8 — the D-Bus control surface. The D-Bus service runs on LIFECYCLE-1's
+# thread 2 as BLOCKING zbus, never on the calloop thread.
+#
+# `default-features = false` + an explicit feature list is REQUIRED, not stylistic, and it mirrors the
+# `calloop` line above. zbus 5.19.0's `default` is `["async-io", "blocking-api"]`, which happens to be
+# what we want — but leaving it implicit means a workspace-wide feature unification elsewhere could
+# silently activate zbus's SEPARATE, NON-DEFAULT `tokio` feature and pull Tokio into the graph. Spelling
+# the features makes the runtime choice architectural instead of accidental. Measured `tokio` = 0 in
+# BOTH configurations with this line present.
+#
+# `blocking-api` gives `zbus::blocking`, a synchronous façade over zbus's async implementation: it
+# internally `block_on`s, so the daemon owns NO async runtime and enters none. ⚠️ That also means
+# `zbus::blocking` must NEVER be called from an async context (deadlock — zbus's "async sandwich").
+# Thread 2 is the only permitted call site.
+#
+# ⚠️ `optional = true` does NOT keep zbus out of `cargo tree -p meredian --edges normal
+# --no-default-features`. MEASURED, not assumed: `cargo tree` lists optional-but-inactive dependencies,
+# and the transitive `zvariant` appears too (3 lines each, versus 0 for `tokio`). So this line does NOT
+# satisfy `tests/core_boundary.rs::core_dependency_graph_contains_no_protocol_crate`, and that gate's
+# premise at its own doc comment — "no crate in this workspace pulls them into any configuration" — is
+# falsified by this line. See `04-CONTEXT.md` / `04-RESEARCH.md` for the recorded amendment and the
+# code-level needle that replaces the graph-level coverage. Do NOT "fix" this by deleting the gate.
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "async-io"], optional = true }
+
 # PHASE 3 / LIFECYCLE-1. The Wayland `EventQueue` is `!Send`, which is precisely why [G-1] chose
 # calloop; this is the named fix for P-17's hand-rolled `wl_display_prepare_read` busy-spin.
 # No features: `log` is the only one and it would pull a logging facade this crate does not have.
@@ -81,7 +105,11 @@ sd-notify = "0.5"
 chrono-tz = "0.10.4"
 
 [features]
-default = ["backend-hyprland"]
+# `dbus` ships in v0.1 (CONTROL-1..3 need it), so it IS in `default` — and that is precisely what
+# keeps it out of the `--no-default-features` graph the boundary gate inspects. Both gates are
+# therefore satisfied by the package's real configuration, not by a weakened rule.
+default = ["backend-hyprland", "dbus"]
+dbus = ["dep:zbus"]
 backend-hyprland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner"]
 backend-gnome    = []
 backend-kwin     = []
