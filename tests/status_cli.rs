@@ -122,6 +122,65 @@ fn status_and_probe_report_the_same_capability() {
     );
 }
 
+/// ⚠️ THE observer B3 asked for: `02-07-SUMMARY.md:56` delivers "status and probe cannot disagree,
+/// sharing one `exit_for`" **in prose**, and nothing watched it. Mutating `run_status`'s final
+/// `exit_for` to `ExitCode::SUCCESS` left the whole suite green — instance #15 of this project's
+/// defect class. Modelled on `probe_cli.rs:273`, which is the sibling that already reads a verdict
+/// out of stdout and only then trusts an exit code.
+///
+/// ⚠️ **AGREEMENT, never a literal.** Both are 2 on niri today. `assert_eq!(…, 2)` would pass on a
+/// binary where BOTH sides were wrong in the same direction, which is the wire-neutral-mutant
+/// mistake recorded in 02-03 and restated in the M11 disclosure. The property under test is that
+/// the two surfaces cannot diverge, and only a comparison can fail when one of them does.
+///
+/// ⚠️ **The branch is load-bearing, not decorative.** A run that stops at the environment gate exits
+/// **4 with an empty stdout** — `status_without_a_wayland_environment_exits_four` pins exactly that.
+/// So without this guard a broken session would have both surfaces "agree" on 4 while having
+/// answered nothing at all, and the test would report success by not measuring anything.
+#[test]
+fn status_and_probe_agree_on_the_exit_code() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION — see the module doc; this fails rather than skips."
+    );
+    let status_out = run(&["status"]);
+    let probe_out = run(&["probe"]);
+    let status_text = stdout(&status_out);
+    let probe_text = stdout(&probe_out);
+
+    // ⚠️ The assertion lives INSIDE the branch stdout justifies, not beside the other three
+    // `code(` assertions in this file — those are all env-gate or `--help` cases that never reach a
+    // live session, so none of them can witness a live divergence.
+    if !status_text.is_empty() && !probe_text.is_empty() {
+        // The stdout half, reusing the ONE parser that already exists. A second one here would
+        // recreate the very duplication `status_and_probe_report_the_same_capability` forbids, and
+        // it is the precondition for comparing codes: two runs that disagree about the capability
+        // are answering different questions.
+        assert_eq!(
+            capability_line(&status_text),
+            capability_line(&probe_text),
+            "both surfaces print the same string from the same function; if they differ, one of \
+             them has been re-implemented\nstatus stdout:\n{status_text}\nprobe stdout:\n{probe_text}"
+        );
+        assert_eq!(
+            code(&status_out),
+            code(&probe_out),
+            "`run_status` and `run_probe` share ONE `exit_for`, so on a single session they cannot \
+             return different codes.\nstatus stdout:\n{status_text}\nprobe stdout:\n{probe_text}"
+        );
+    } else {
+        panic!(
+            "a live session must produce a report from BOTH surfaces. An empty stdout means one of \
+             them stopped before rendering — its exit code would be the environment error 4, not a \
+             capability verdict, so agreement between the two would be meaningless.\nstatus \
+             stdout: {status_text:?}\nstatus stderr: {}\nprobe stdout: {probe_text:?}\nprobe \
+             stderr: {}",
+            stderr(&status_out),
+            stderr(&probe_out)
+        );
+    }
+}
+
 #[test]
 fn status_reports_the_compositor_and_a_write_path_reason() {
     assert!(
