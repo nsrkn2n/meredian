@@ -405,6 +405,29 @@ mod geoclue {
     pub const CLIENT_INTERFACE: &str = "org.freedesktop.GeoClue2.Client";
     pub const LOCATION_INTERFACE: &str = "org.freedesktop.GeoClue2.Location";
 
+    /// 🔴 **THE BUS NAME GeoClue2 IS SERVED ON — AND IT IS ALSO EVERY `Properties` PROXY'S
+    /// DESTINATION.**
+    ///
+    /// 🔴 **`zbus::blocking::fdo::PropertiesProxy` CARRIES NO `default_service`, AND `build()`
+    /// REQUIRES A DESTINATION.** `zbus-5.19.0/src/fdo/properties.rs:16-19` declares the standard
+    /// interface's proxy as `proxy(visibility = "pub")` and nothing else — no `default_service`, no
+    /// `default_path` — while `ProxyBuilder::build_internal` *hard-fails* without one
+    /// (`zbus-5.19.0/src/proxy/builder.rs:95-99`:
+    /// `self.destination.ok_or(Error::MissingParameter("destination"))?`). So
+    /// `PropertiesProxy::builder(conn).path(p).build()` returns
+    /// `MissingParameter("destination")` **every time**, on a real bus, with no compile error and no
+    /// warning.
+    ///
+    /// ⚠️ **THIS WAS A LIVE BUG IN BOTH HALVES, AND ONLY A REAL BUS FOUND IT.** `acquire_and_start`
+    /// and `read_location` both built this proxy without a destination, so acquisition failed at the
+    /// first `Properties.Set` with `AcquireError::GetClient("Parameter \`destination\` was not
+    /// specified but it is required")`. Because every bus-side failure in `serve` is advisory
+    /// (LOCATION-5), the daemon did not crash — it printed one line and parked, so the whole location
+    /// feature was DEAD while every compile-time and unit-level gate stayed green. That is why this
+    /// constant exists rather than a repeated literal: it is the single spelling both call sites must
+    /// supply, and `tests/location_geoclue.rs` asserts it against the interface names beside it.
+    pub const SERVICE: &str = "org.freedesktop.GeoClue2";
+
     /// 🔴 F1: `DesktopId`'s value is a PROPERTY VALUE, not a method argument. It is the variant
     /// WITHOUT a `.desktop` suffix, because GeoClue matches it against the installed desktop file's
     /// basename.
@@ -516,6 +539,10 @@ mod geoclue {
         let client_path: OwnedObjectPath = client.0.path().clone().into();
 
         let props = zbus::blocking::fdo::PropertiesProxy::builder(conn)
+            // 🔴 `.destination(..)` IS LOAD-BEARING — see `SERVICE`. Without it `build()` fails with
+            // `MissingParameter("destination")` and the acquisition dies at the first `Set`.
+            .destination(SERVICE)
+            .map_err(|e| AcquireError::GetClient(e.to_string()))?
             .path(client_path)
             .map_err(|e| AcquireError::GetClient(e.to_string()))?
             .build()
@@ -596,6 +623,10 @@ mod geoclue {
         // belongs anyway.
         let owned = OwnedObjectPath::try_from(new_path).map_err(|e| e.to_string())?;
         let props = zbus::blocking::fdo::PropertiesProxy::builder(conn)
+            // 🔴 `.destination(..)` IS LOAD-BEARING HERE TOO — see `SERVICE`. Its absence is why a
+            // real-bus run found this: every read failed the same way every write did.
+            .destination(SERVICE)
+            .map_err(|e| e.to_string())?
             .path(owned)
             .map_err(|e| e.to_string())?
             .build()
@@ -689,27 +720,11 @@ mod geoclue {
         let closer = conn.clone();
 
         let report = std::thread::scope(|scope| {
-            // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY**: for each signal, take the `new`
-            // argument and `offer_path` it. No method call, no read, no loop body of its own. A
-            // blocking read here would stall the D-Bus dispatch loop for every client on the bus.
-            let receiver = scope.spawn(move || {
-                let mut dropped = 0usize;
-                // `for`, not `while let … = updates.next()`: clippy's `while_let_on_iterator` fires under the
-                // gate's `-D warnings`, and the `for` is also the honest spelling — this is a loop
-                // over an iterator, not a manual polling protocol.
-                for signal in updates {
-                    // A malformed signal is SKIPPED, not fatal and not propagated: one undecodable
-                    // message must not end the subscription that LOCATION-1's ordering bought.
-                    let Ok(args) = signal.args() else { continue };
-                    // 🔴 `args.new` IS A FIELD, not a method: `zbus_macros` puts the signal's
-                    // parameter names on the args struct (`proxy.rs:1117-1142`). And it is the **`new`**
-                    // path, never `old` and never a hardcoded one — the whole of LOCATION-3.
-                    if !offer_path(&path_tx, args.new.as_str()) {
-                        dropped += 1;
-                    }
-                }
-                dropped
-            });
+            // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY** — [`forward_updates`], called
+            // rather than inlined. For each signal it takes the `new` argument and `offer_path`s it.
+            // No method call, no read, no loop body of its own. A blocking read here would stall the
+            // D-Bus dispatch loop for every client on the bus.
+            let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
 
             // 🔴 `pump` IS THE PARK LOOP — the only one. `read_location` is the ONLY place a
             // blocking `GetAll` is issued, and it is reached only from this closure.
@@ -760,6 +775,38 @@ mod geoclue {
         }
     }
 
+    /// 🔴 **THE RECEIVER, EXTRACTED INTO A NAMED FUNCTION AND `pub` SO A TEST DRIVES *THIS*, NOT A
+    /// COPY.** The obvious live-bus test is one that opens its own subscription and re-spells this
+    /// loop — and that test would pass with `args.old` in production, because it would be exercising
+    /// its OWN closure. Which argument is posted is **the whole of LOCATION-3**, and the only way a
+    /// mutation of it can be caught is if the mutation lands in the code the test runs. So `serve`
+    /// calls this and `tests/location_geoclue.rs` calls this, and `args.new` → `args.old` here
+    /// fails four tests there.
+    ///
+    /// The body is PD-4 and D3 in their entirety: **no method call, no read, no work of its own.**
+    /// A blocking `GetAll` here would stall the D-Bus dispatch loop for every client on the bus —
+    /// the control plane included — which is a worse outage than a missed fix.
+    ///
+    /// Returns the number of paths the bounded queue **refused**, which is D3's drop count.
+    pub fn forward_updates(updates: LocationUpdatedIterator, path_tx: &SyncSender<String>) -> usize {
+        let mut dropped = 0usize;
+        // `for`, not `while let … = updates.next()`: clippy's `while_let_on_iterator` fires under the
+        // gate's `-D warnings`, and the `for` is also the honest spelling — this is a loop over an
+        // iterator, not a manual polling protocol.
+        for signal in updates {
+            // A malformed signal is SKIPPED, not fatal and not propagated: one undecodable message
+            // must not end the subscription that LOCATION-1's ordering bought.
+            let Ok(args) = signal.args() else { continue };
+            // 🔴 `args.new` IS A FIELD, not a method: `zbus_macros` puts the signal's parameter names
+            // on the args struct (`proxy.rs:1117-1142`). And it is the **`new`** path, never `old` and
+            // never a hardcoded one — the whole of LOCATION-3.
+            if !offer_path(path_tx, args.new.as_str()) {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// 🔴 **ADVISORY, NEVER FATAL (LOCATION-5).** A daemon with no geoclue, no agent and no bus must
     /// still dim on time, so every bus-side failure prints and parks. It is deliberately NOT a
     /// `panic!` and deliberately NOT `std::process::exit`.
@@ -772,7 +819,7 @@ mod geoclue {
 pub use geoclue::{
     AcquireError, Acquired, GeoClueClientProxyBlocking, GeoClueManagerProxyBlocking,
     LocationUpdated, LocationUpdatedArgs, LocationUpdatedIterator, acquire_and_start, connect,
-    read_location, serve, CLIENT_INTERFACE,
+    forward_updates, read_location, serve, CLIENT_INTERFACE, SERVICE,
     DESKTOP_ID, DESKTOP_ID_PROPERTY, DISTANCE_THRESHOLD_M, DISTANCE_THRESHOLD_PROPERTY,
     LOCATION_INTERFACE, REQUESTED_ACCURACY_LEVEL, REQUESTED_ACCURACY_LEVEL_PROPERTY,
     TIME_THRESHOLD_PROPERTY, TIME_THRESHOLD_S,
