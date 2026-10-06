@@ -430,6 +430,26 @@ pub enum CoreMsg {
     Shutdown { reply: Reply<()> },
     /// Read the engine's state. The reason replies exist at all.
     Snapshot { reply: Reply<Snapshot> },
+    /// 🔴 Read the loop's CURRENT override — the answer behind the `Enabled` and `Override`
+    /// properties.
+    ///
+    /// It exists because LIFECYCLE-1 forbids interior mutability anywhere near `AppState`, and a
+    /// cache of the last acknowledged value in `ControlPlane` was exactly that: a lock inside
+    /// `src/daemon.rs`. `tests/daemon_lifecycle.rs` enforces that prohibition BY NAME — it counts
+    /// the three interior-mutability CONSTRUCTORS this file must never spell, by any name — so
+    /// swapping the primitive for a differently-spelled one would satisfy the letter and break the
+    /// point. Asking the loop is not a workaround: it is MORE honest, because a cache could
+    /// disagree with the loop and this cannot.
+    ///
+    /// ⚠️ A NOTE ON THIS COMMENT, because it cost a run: that witness greps RAW SOURCE TEXT, so a
+    /// comment that NAMES one of those constructors fails the very check the comment is
+    /// explaining. The prohibition is therefore described here in prose and the constructors are
+    /// deliberately not written out.
+    ///
+    /// A READ, like `Snapshot`: it mutates nothing and cannot be observed as a state change.
+    /// Every other variant carries a `TimeSample` because a variant without one is a variant whose
+    /// handler must read a clock. This one reads no clock at all, so it carries none.
+    OverrideQuery { reply: Reply<Override> },
 }
 
 /// ⚠️ **`CoreMsg` carries the `TimeSample` in EVERY variant**, for the same reason `Input` does:
@@ -490,6 +510,13 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         CoreMsg::Shutdown { reply } => {
             state.shutdown();
             let _ = reply.send(());
+        }
+        CoreMsg::OverrideQuery { reply } => {
+            // 🔴 A READ, and the only thing in this function that does not go through the engine:
+            // the value already IS the loop's, so routing it through `apply` or `Input` would be
+            // inventing a transition. `let _ =` because a client that hung up is not an error
+            // worth a panic — see `ControlPlane::current`.
+            let _ = reply.send(state.override_state);
         }
         CoreMsg::Snapshot { reply } => {
             let _ = reply.send(state.engine.snapshot());
@@ -593,25 +620,218 @@ pub const SECONDARY_THREAD_NAME: &str = "meredian-dbus";
 /// `override_state`, which is the "exactly one timer turns into two" shape `AppState`'s own doc warns
 /// about — the failure mode LIFECYCLE-1 exists to prevent.
 ///
-/// ⚠️ It is accepted and deliberately UNUSED in this task. The stop mechanism is established FIRST,
-/// on purpose: the park loop returns when the stop sender drops, so by the time any zbus code is
-/// added to this thread there is already a verified way to stop it. Adding the connection to a
-/// thread that could not yet be stopped would make a later regression a HANG at `join()`, which is
-/// strictly worse than the bug being fixed.
+/// 🔴 zbus is an OPTIONAL dependency behind the `dbus` feature, so a build with no session-bus
+/// support compiles the serve step away entirely and leaves a thread that only parks.
+///
+/// 🔴 THE BODY ORDER IS LOAD-BEARING: **STOP CHECK, THEN CONNECT, THEN PARK.** Two reasons, both
+/// measured rather than assumed:
+///
+/// 1. Dropping a `zbus::blocking::Connection` RELEASES `org.meredian.Meredian`. A connection built
+///    and then dropped would un-claim the name a `meredian toggle` keybind is about to probe for, so
+///    the probe would answer "no owner" for a daemon that is running and listening.
+/// 2. The park is what keeps the connection ALIVE. zbus dispatches incoming method calls on its own
+///    `zbus::Connection executor` thread — `build()` spawns it and pumps `executor.tick()` — so
+///    this thread has no dispatch loop to write. All it must do is stay alive and stay stoppable.
 pub fn start_secondary_thread(
-    _inward: ChannelSender<CoreMsg>,
+    inward: ChannelSender<CoreMsg>,
+    offset: chrono::FixedOffset,
 ) -> (Sender<String>, std::thread::JoinHandle<()>) {
     let (tx, rx): (Sender<String>, Receiver<String>) = channel();
     let handle = std::thread::Builder::new()
         .name(SECONDARY_THREAD_NAME.to_string())
         .spawn(move || {
-            // Park until the sender is dropped. Nothing here does work yet, and saying so in code is
-            // what keeps a later reader from assuming otherwise.
+            // STEP 1 — the stop check, FIRST and non-blocking. A shutdown that arrived while this
+            // thread was being spawned must not be missed: `try_recv` reports a dropped sender
+            // without waiting, so the cost of checking is nil even when there is nothing to report.
+            if rx.try_recv().is_ok() {
+                return;
+            }
+
+            // STEP 2 — serve. The cfg PAIR is required, not decorative: with `--no-default-features
+            // --features backend-hyprland` this compiles to `let _ = inward;` so the parameter is
+            // still used, and an unused parameter is an ERROR under `-D warnings`.
+            #[cfg(feature = "dbus")]
+            let _connection = serve_control_plane(inward, offset);
+            #[cfg(not(feature = "dbus"))]
+            let _ = (inward, offset);
+
+            // STEP 3 — park, holding `_connection` alive, until the stop sender drops. `recv`
+            // returns the instant every sender is gone, so `drop(_tx2)` then `join()` cannot hang.
             while rx.recv().is_ok() {}
         })
         .expect("spawn the named secondary thread");
     (tx, handle)
 }
+
+/// 🔴 D1: `ControlDispatch` is implemented HERE, beside `CoreMsg`, over the channel — and nowhere
+/// else. Implementing it inside `src/control/` would let the zbus-facing layer construct daemon
+/// messages, which is the dependency direction LIFECYCLE-1 forbids.
+///
+/// It holds NO `AppState`, NO `Engine`, NO backend, and NO clock. It cannot apply anything: the
+/// only way it can change the world is to post a `CoreMsg` and wait for the loop to answer.
+pub struct ControlPlane {
+    /// 🔴 THE LOOP'S OWN SENDER. Not a second channel — see `start_secondary_thread`'s call site.
+    inward: ChannelSender<CoreMsg>,
+    /// The civil offset the loop already sampled. Carried, not re-derived: a second offset
+    /// computed here would be a second source of truth for the same question.
+    offset: chrono::FixedOffset,
+}
+
+impl ControlPlane {
+    pub fn new(inward: ChannelSender<CoreMsg>, offset: chrono::FixedOffset) -> Self {
+        ControlPlane { inward, offset }
+    }
+}
+
+impl control::ControlDispatch for ControlPlane {
+    /// 🔴 A PROPERTY READ, AND IT ASKS THE LOOP — it keeps NO cache.
+    ///
+    /// LIFECYCLE-1 forbids shared mutable state near `AppState`, and a cache of the last
+    /// acknowledged override would have been exactly that. `tests/daemon_lifecycle.rs` enforces
+    /// the prohibition BY NAME, so swapping the primitive for a differently-spelled one would
+    /// satisfy the letter and break the point. Asking the loop satisfies both.
+    ///
+    /// ⚠️ IT BLOCKS, and that is safe only because of WHO calls it. `current()` is reached solely
+    /// from `Meredian` — `Status()`, `enabled`, and the `Override` property — all of which zbus
+    /// dispatches on its OWN thread. Calling it from the event loop would DEADLOCK: the loop would
+    /// be waiting for an answer that only the loop can send. The bounded wait means even that
+    /// mistake degrades to a neutral answer rather than a hang.
+    fn current(&self) -> Override {
+        let (tx, rx) = channel();
+        if self.inward.send(CoreMsg::OverrideQuery { reply: tx }).is_err() {
+            eprintln!("meredian: the control loop is gone; reporting `None`");
+            return Override::None;
+        }
+        match rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(current) => current,
+            Err(_) => {
+                eprintln!(
+                    "meredian: the control loop did not answer an override read within {REPLY_TIMEOUT:?}"
+                );
+                Override::None
+            }
+        }
+    }
+
+    fn dispatch(
+        &self,
+        verb: Verb,
+        arg: Option<bool>,
+        reply: Reply<(Override, bool, f64, bool)>,
+    ) {
+        // 🔴 ONE CLOCK READ for the whole event, captured HERE on thread 2 at call time. It is
+        // never re-read inside the loop: a second read of the same instant is a different value,
+        // and `Snapshot::progress` is defined against ONE anchor.
+        let observed = sample_now(self.offset);
+
+        // ROUND TRIP ONE — the transition. The loop applies it and answers with the value it
+        // actually stored, so this reply cannot disagree with `AppState`.
+        let (next_tx, next_rx) = channel();
+        if self
+            .inward
+            .send(CoreMsg::SetOverride { verb, arg, observed, reply: next_tx })
+            .is_err()
+        {
+            eprintln!("meredian: the control loop is gone; not applying `{verb:?}`");
+            return;
+        }
+        let next = match next_rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(next) => next,
+            Err(_) => {
+                // The loop did not answer in time. Say so and return WITHOUT replying: the caller
+                // is already inside its own timeout, and inventing a value here would report a
+                // transition that never happened.
+                eprintln!("meredian: the control loop did not answer `{verb:?}` within {REPLY_TIMEOUT:?}");
+                return;
+            }
+        };
+
+        // ROUND TRIP TWO — the read side of the status tuple. `next` is what the loop authorised.
+        let (snap_tx, snap_rx) = channel();
+        let (t, transitioning) = if self.inward.send(CoreMsg::Snapshot { reply: snap_tx }).is_ok() {
+            match snap_rx.recv_timeout(REPLY_TIMEOUT) {
+                Ok(snapshot) => {
+                    // 🔴 `t` IS `Snapshot::progress`, whose own doc says it is "the RAW ramp
+                    // parameter `t` … never curve-applied" — exactly what the `t` status key means.
+                    // It is NOT the applied-tint fraction (that is `Frame.progress`).
+                    //
+                    // AI-resolved (repo-measured): `transitioning` is `0.0 < progress < 1.0`, i.e.
+                    // literally mid-ramp. The alternative — comparing the armed deadline against a
+                    // FRESH `now` — would need a SECOND clock read, which is the thing this whole
+                    // design exists to avoid.
+                    let t = snapshot.progress;
+                    (t, t > 0.0 && t < 1.0)
+                }
+                Err(_) => (0.0, false),
+            }
+        } else {
+            (0.0, false)
+        };
+
+        // 🔴 `send`'s `Result` is HANDLED, not discarded silently. If the caller already gave up
+        // (its own timeout fired, or the client hung up) there is nobody to tell — and a `panic!`
+        // in a D-Bus reply path would take the daemon DOWN over a client that walked away.
+        let _ = reply.send((next, next.enabled(), t, transitioning));
+    }
+}
+
+/// 🔴 CLAIM THE NAME, REGISTER THE INTERFACE, AND FAIL WITHOUT KILLING THE DAEMON.
+///
+/// ⚠️ THE ORDER OF THIS CHAIN IS ALSO LOAD-BEARING, and it is zbus's, not ours: `serve_at` makes
+/// the interface available immediately after the connection is established, and `name` is requested
+/// as part of connection setup, AFTER interfaces registered through `serve_at` are advertised. A
+/// client that finds the name must find the interface already there.
+///
+/// `and_then` at EVERY link, not a trailing `.name().build()`: `serve_at` is fallible and returns a
+/// `Result`, so the naive chain does not even compile. That is a small kindness from the type
+/// system.
+///
+/// ⚠️ WHY A BUS FAILURE IS NOT FATAL. The daemon's job is the schedule and the fade; a machine with
+/// no session bus must still dim on time. `start_after_hydration` takes the same posture for the
+/// same reason. So a failure prints, returns `None`, and the loop keeps running with exit code 0 —
+/// M101 is the mutation that turns this into `exit(1)` and must turn a test red.
+///
+/// ⚠️ THIS FUNCTION MUST NOT DRIVE ANYTHING. zbus spawns its own `zbus::Connection executor`
+/// thread inside `build()` and pumps `executor.tick()` there, so incoming method calls are
+/// dispatched WITHOUT `tokio` and without a loop here. (`Executor::run` is `pub(crate)` and
+/// unreachable, which is why an earlier, wrong reading of this code concluded no serve loop
+/// existed: the driver calls `.tick(`, not `.run(`.)
+/// 🔴 WHY THIS IS `pub`. Its error path returning `None` instead of killing the daemon is a
+/// CONTRACT, not an implementation detail, and a contract that cannot be called cannot be tested.
+/// `tests/control_thread.rs::a_missing_session_bus_is_not_fatal` points the bus at an address that
+/// cannot exist and asserts this returns `None`; under M101 (`std::process::exit(1)` in the error
+/// arm) that test cannot even complete, because it would take the test binary down with it.
+#[cfg(feature = "dbus")]
+pub fn serve_control_plane(
+    inward: ChannelSender<CoreMsg>,
+    offset: chrono::FixedOffset,
+) -> Option<zbus::blocking::Connection> {
+    let plane = control::dbus_iface::Meredian::new(ControlPlane::new(inward, offset));
+    match zbus::blocking::connection::Builder::session()
+        .and_then(|b| b.serve_at(control::BUS_PATH, plane))
+        .and_then(|b| b.name(control::BUS_NAME))
+        .and_then(|b| b.build())
+    {
+        Ok(connection) => Some(connection),
+        Err(e) => {
+            eprintln!("meredian: no session bus, so `meredian toggle|on|off|status` will not work");
+            eprintln!("meredian: ({e}) — the schedule and the fade are unaffected");
+            None
+        }
+    }
+}
+
+/// 🔴 D2's BOUNDED WAIT, and it is a CEILING, never a target.
+///
+/// 250 ms is deliberately ~250× the sub-millisecond figure CONTROL-4 actually measures (see
+/// `the_reply_resolves_under_one_millisecond`), because a ceiling set at the requirement's own
+/// number would turn every scheduling hiccup — a busy machine, a GC pause, a compositor stall —
+/// into a D-Bus error for a transition that DID happen. An unbounded `recv()` would be worse still:
+/// if the loop had already stopped, thread 2 would never return and `join()` would hang forever,
+/// which is the exact defect M100 exists to keep fixed.
+///
+/// A client that has already given up is not an error worth a panic: see `dispatch`.
+pub const REPLY_TIMEOUT: StdDuration = StdDuration::from_millis(250);
 
 // ---------------------------------------------------------------------------
 // The loop
@@ -738,8 +958,13 @@ pub fn run_code(mut state: AppState) -> u8 {
 
     // Thread 2: started, named, and carrying nothing. See the module doc for why.
     // ⚠️ `_outward` is the sender built at the `calloop::channel::channel()` line above — the loop's
-    // ONE inward channel, handed out rather than duplicated. It is still parked-on-nothing here.
-    let (_tx2, thread2) = start_secondary_thread(_outward);
+    // ONE inward channel, handed out rather than duplicated. A SECOND inward channel would be two
+    // paths into one `override_state`, which is the "exactly one timer turns into two" shape in a
+    // different slot, and LIFECYCLE-1 forbids it.
+    // ⚠️ The offset is the ENGINE's, not a second one computed here: `run_code` already samples
+    // `state.engine.snapshot().offset`, and a thread that derived its own would be a second source
+    // of truth for the same question.
+    let (_tx2, thread2) = start_secondary_thread(_outward, state.engine.snapshot().offset);
 
     let mut running = true;
     while running {
