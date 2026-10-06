@@ -1,0 +1,1297 @@
+//! The settled acquisition sequence, the blocking reader and the path hand-off — driven against a
+//! REAL private `dbus-daemon` over a REAL unix socket, through the REAL production `#[proxy]` code.
+//!
+//! # 🔴 WHY THE FAKE LIVES HERE
+//!
+//! `tests/location_geoclue.rs` names `zbus` directly, with **no `Cargo.toml` change**, and that is
+//! deliberate rather than lucky. `src/control/mod.rs:377-392` used to claim that `zbus` being an
+//! *optional* dependency meant an integration test could not name it. **That was false**, and this
+//! file is the falsification: `zbus` is an activated optional `[dependencies]` entry, so Cargo passes
+//! `--extern` for it to test targets. `Cargo.toml:22-26` and `:90-98` already state the rule for
+//! `serde_json` and `chrono-tz`, both promoted for exactly this reason.
+//!
+//! The corollary is the whole point of this suite: **the fake and the client live in the same
+//! binary**, so the fixture exercises the real proxy — its `GetClient`, its four `Properties.Set`
+//! calls and its `Start` — rather than a reimplementation of it. A hand-written message-passing
+//! stub would prove nothing about the code that ships.
+//!
+//! # 🔴 WHY NOT `dbus-run-session`
+//!
+//! It **forks** and sets `DBUS_SESSION_BUS_ADDRESS` in the child only, so the parent never learns
+//! the address and there is no unwind path — `#[should_panic]` would hang rather than fail. So this
+//! spawns `dbus-daemon` directly and reads ONE line from a piped stdout. `Drop` kills **and waits**:
+//! the `wait` is what reaps the child, and `Drop` runs on unwind, so a failed assertion still cleans
+//! up instead of leaving a zombie for the rest of the run.
+//!
+//! # 🔴 A MISSING DAEMON SKIPS, IT DOES NOT FAIL
+//!
+//! Every test begins with a `command -v dbus-daemon` guard that `eprintln!`s and returns, matching
+//! the existing pattern at `tests/probe_cli.rs:72` and `tests/status_cli.rs:78`. A machine without
+//! `dbus-daemon` has not failed the code; it has not run it.
+//!
+//! # 🔴 NOTHING HERE MUTATES THE ENVIRONMENT
+//!
+//! `tests/notify_cli.rs:109-110` records that its `unsafe { std::env::set_var }` is sound only
+//! because that file spawns no thread, and Rust 2024 makes `set_var` unsafe. The address reaches the
+//! production client through the **pure** `geoclue_bus_address()`'s own reading — no: the address is
+//! passed to `zbus::blocking::connection::Builder::address(..)` directly by the fixture's own client
+//! connection, so `MEREDIAN_GEOCLUE_BUS_ADDRESS` is never set from a test here.
+
+use std::io::BufRead;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
+
+use meredian::location::{
+    AcquireError, Acquired, CLIENT_INTERFACE, Fix, GEOCLUE_BUS_ADDRESS_VAR, LOCATION_INTERFACE,
+    PATH_QUEUE_CAPACITY, PUMP_POLL, acquire_and_start, forward_updates, offer_path, pump,
+    read_location,
+};
+use zbus::zvariant::OwnedObjectPath;
+
+/// The client object path `GetClient` hands out.
+const CLIENT_PATH: &str = "/org/freedesktop/GeoClue2/Client";
+
+/// The Manager object path — a **DIFFERENT** object from [`CLIENT_PATH`], declaring a different
+/// interface, which is the two-object shape of LOCATION-1's sequence.
+const MANAGER_PATH: &str = "/org/freedesktop/GeoClue2/Manager";
+
+/// The `Location` object path the signal's `new` argument carries.
+///
+/// 🔴 The ROADMAP gate names this literal, so it is a constant rather than an inline literal.
+const LOCATION_PATH: &str = "/org/freedesktop/GeoClue2/Location";
+
+/// A **second** location object at a path that is deliberately NOT the well-known one.
+///
+/// 🔴 THIS IS LOCATION-3's LOAD-BEARING CASE. If the production code used a hardcoded path, or the
+/// signal's `old`, it would read the well-known object's values and return `ALT_LATITUDE` here.
+const ALT_LOCATION_PATH: &str = "/org/freedesktop/GeoClue2/Location/alt";
+
+/// `Location` is `/` until a fix exists — LOCATION-3's "no fix".
+const NO_FIX: &str = "/";
+
+/// The well-known object's latitude. Every "the alt value arrived" assertion also asserts the value
+/// is **not** this one, so a default that merely happens to equal the alt value cannot pass.
+const LATITUDE: f64 = 12.5;
+const LONGITUDE: f64 = 34.25;
+const ACCURACY_M: f64 = 12.0;
+/// 🔴 `(u64, u64)` — GeoClue2's `Timestamp` is `tt`, two UNSIGNED 64-bit values. `05-01`'s plan wrote
+/// `(i64, i64)`, which cannot deserialize from a `tt`; see `src/location.rs`'s `Fix::timestamp`.
+const TIMESTAMP: (u64, u64) = (1_700_000_000, 500_000);
+
+/// The alt object's latitude — **different** from [`LATITUDE`], by construction.
+const ALT_LATITUDE: f64 = -45.75;
+const ALT_LONGITUDE: f64 = -120.5;
+const ALT_ACCURACY_M: f64 = 7.5;
+const ALT_TIMESTAMP: (u64, u64) = (1_700_000_900, 250_000);
+
+// ---------------------------------------------------------------------------
+// The private bus
+// ---------------------------------------------------------------------------
+
+/// A private `dbus-daemon`, killed and reaped on `Drop`.
+struct PrivateBus {
+    child: Child,
+    address: String,
+}
+
+impl PrivateBus {
+    fn start() -> std::io::Result<Self> {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--print-address=1", "--nofork", "--nopidfile"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        // EXACTLY ONE LINE, on fd 1. The read is bounded because the daemon writes its address before
+        // it begins serving.
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
+
+        Ok(Self { child, address: line.trim().to_string() })
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        // kill AND wait — the `wait` is what reaps it, and `Drop` runs on unwind, so this also fires
+        // when an assertion above panicked. Skipping the `wait` leaves a zombie for the run.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 🔴 THE MISSING-DAEMON GUARD. Returns `None` (and says so) when there is no `dbus-daemon`, so the
+/// suite **SKIPS** rather than fails on a host without one.
+fn private_bus(test: &str) -> Option<PrivateBus> {
+    let probe = Command::new("sh").args(["-c", "command -v dbus-daemon"]).output().ok()?;
+    if !probe.status.success() {
+        eprintln!(
+            "SKIP {test}: no `dbus-daemon` on PATH, so there is no private bus to serve the fake on. \
+             This is a missing tool, not a failure of the code."
+        );
+        return None;
+    }
+    match PrivateBus::start() {
+        Ok(bus) => Some(bus),
+        Err(e) => {
+            eprintln!("SKIP {test}: could not start `dbus-daemon` ({e}). Missing tool, not a failure.");
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fake — three inherent impls on plain structs
+// ---------------------------------------------------------------------------
+
+/// 🔴 `#[zbus::interface]` **cannot** annotate a trait: `zbus_macros-5.19.0/src/lib.rs` parses an
+/// `ItemImpl` and never reads `input.trait_`. `src/control/mod.rs:241-252` already records it. So all
+/// three fakes are inherent impls, each with `proxy(visibility = "pub")` so one declaration is both
+/// servable and callable — mirroring `zbus-5.19.0/src/fdo/properties.rs:18-23`.
+struct FakeManager;
+
+#[zbus::interface(
+    name = "org.freedesktop.GeoClue2.Manager",
+    // ⚠️ IN-ORDER. The production sequence calls GetClient → Set ×4 → Start and LOCATION-1's ordering
+    // assertion depends on the four Sets being observed in that order, which a `spawn = true`
+    // object server would interleave.
+    spawn = false,
+    proxy(visibility = "pub", default_service = "org.freedesktop.GeoClue2")
+)]
+impl FakeManager {
+    /// A CONSTANT path: production calls `GetClient()` once per acquisition attempt, and a constant
+    /// keeps the fixture's assertions stable.
+    async fn get_client(&mut self) -> zbus::fdo::Result<OwnedObjectPath> {
+        Ok(OwnedObjectPath::try_from(CLIENT_PATH).expect("CLIENT_PATH is a valid object path"))
+    }
+}
+
+/// The shared record every `FakeClient` writes into.
+///
+/// 🔴 `Properties.Set` must be **OBSERVED**, not merely accepted: the acquisition sequence's whole
+/// point is that `DesktopId` is set *before* `Start()`. A fake that silently swallows `Set` makes
+/// every ordering assertion vacuous — and the plan's planted positive (journal length asserted
+/// *before* contents) exists precisely to catch a recorder that records nothing.
+#[derive(Clone, Default)]
+struct Sets(Arc<Mutex<Vec<(String, String)>>>);
+
+impl Sets {
+    fn push(&self, property: &str, value: impl std::fmt::Display) {
+        self.0.lock().expect("unpoisoned").push((property.to_owned(), value.to_string()));
+    }
+
+    fn snapshot(&self) -> Vec<(String, String)> {
+        self.0.lock().expect("unpoisoned").clone()
+    }
+}
+
+/// 🔴 `deny_start` is what makes F4/D5's two conditions **distinguishable**: the SAME fake answers
+/// `Ok` for one test and `AccessDenied` carrying the agent's own words for another, so a classifier
+/// that always returned `StartDenied` fails the success case and vice versa.
+#[derive(Clone)]
+struct FakeClient {
+    desktop_id: String,
+    requested_accuracy_level: u32,
+    distance_threshold: u32,
+    time_threshold: u32,
+    location: String,
+    active: bool,
+    deny_start: bool,
+    sets: Sets,
+}
+
+/// The agent's explanation — GeoClue2's `AccessDenied` carries it and it is the only place it exists.
+const AGENT_EXPLANATION: &str = "'meredian' disallowed, no agent for UID 1001";
+
+#[zbus::interface(
+    name = "org.freedesktop.GeoClue2.Client",
+    spawn = false,
+    proxy(visibility = "pub", default_service = "org.freedesktop.GeoClue2")
+)]
+impl FakeClient {
+    /// ⚠️ MEASURED NAMING RULE, and a live trap in this repo: zbus derives a property's WIRE name from
+    /// the Rust method in PascalCase. `fn desktop_id` → `DesktopId` ✓, `fn time_threshold` →
+    /// `TimeThreshold` ✓. All five GeoClue2 names happen to be the plain PascalCase of the
+    /// snake_case spelling, so no `name = "…"` override is needed —
+    /// `the_introspection_xml_carries_the_five_geoclue_property_names` is what keeps that true.
+    /// `src/control/mod.rs:347-356` records the counterexample (`override_state` shipped as
+    /// `OverrideState`).
+
+    #[zbus(property)]
+    fn desktop_id(&self) -> String {
+        self.desktop_id.clone()
+    }
+
+    #[zbus(property)]
+    fn set_desktop_id(&mut self, value: String) {
+        self.sets.push("DesktopId", &value);
+        self.desktop_id = value;
+    }
+
+    #[zbus(property)]
+    fn requested_accuracy_level(&self) -> u32 {
+        self.requested_accuracy_level
+    }
+
+    #[zbus(property)]
+    fn set_requested_accuracy_level(&mut self, value: u32) {
+        self.sets.push("RequestedAccuracyLevel", value);
+        self.requested_accuracy_level = value;
+    }
+
+    #[zbus(property)]
+    fn distance_threshold(&self) -> u32 {
+        self.distance_threshold
+    }
+
+    #[zbus(property)]
+    fn set_distance_threshold(&mut self, value: u32) {
+        self.sets.push("DistanceThreshold", value);
+        self.distance_threshold = value;
+    }
+
+    #[zbus(property)]
+    fn time_threshold(&self) -> u32 {
+        self.time_threshold
+    }
+
+    #[zbus(property)]
+    fn set_time_threshold(&mut self, value: u32) {
+        self.sets.push("TimeThreshold", value);
+        self.time_threshold = value;
+    }
+
+    /// `o`, initially `/`. This is the property the daemon reads to decide "started, no usable fix
+    /// yet" — LOCATION-3's distinction from every other state.
+    #[zbus(property)]
+    fn location(&self) -> zbus::fdo::Result<OwnedObjectPath> {
+        Ok(OwnedObjectPath::try_from(self.location.as_str()).expect("location holds a literal path"))
+    }
+
+    #[zbus(property)]
+    fn active(&self) -> bool {
+        self.active
+    }
+
+    async fn start(&mut self) -> zbus::fdo::Result<()> {
+        if self.deny_start {
+            return Err(zbus::fdo::Error::AccessDenied(AGENT_EXPLANATION.into()));
+        }
+        self.active = true;
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> zbus::fdo::Result<()> {
+        self.active = false;
+        Ok(())
+    }
+
+    /// 🔴 `signal_emitter` MUST BE THE FIRST EXPLICIT PARAMETER, and `src/control/mod.rs:362-368`
+    /// records why: zbus auto-injects the emitter when absent and then treats whatever sits in the
+    /// FIRST position as the emitter, calling `.emit()` on it — so `location_updated(old, new)` fails
+    /// to compile with `no method named 'emit' found for type 'ObjectPath'`. The emitter is NOT part
+    /// of the D-Bus signature, so the wire form stays `LocationUpdated(o, o)`.
+    #[zbus(signal)]
+    async fn location_updated(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        old: OwnedObjectPath,
+        new: OwnedObjectPath,
+    ) -> zbus::Result<()>;
+}
+
+/// The object the signal's `new` argument points at — the only place a fix's numbers live.
+///
+/// 🔴 GeoClue2 does NOT put coordinates in the signal: `Latitude`, `Longitude`, `Accuracy` and
+/// `Timestamp` are properties of the object the paths NAME. That is why the receiver posts a path and
+/// the reader reads properties.
+struct FakeLocation {
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    timestamp: (u64, u64),
+}
+
+#[zbus::interface(
+    name = "org.freedesktop.GeoClue2.Location",
+    spawn = false,
+    proxy(visibility = "pub", default_service = "org.freedesktop.GeoClue2")
+)]
+impl FakeLocation {
+    #[zbus(property)]
+    fn latitude(&self) -> f64 {
+        self.latitude
+    }
+
+    #[zbus(property)]
+    fn longitude(&self) -> f64 {
+        self.longitude
+    }
+
+    /// METRES. `RequestedAccuracyLevel` is a CATEGORY, not a radius, which is why the metre gate
+    /// reads THIS property.
+    #[zbus(property)]
+    fn accuracy(&self) -> f64 {
+        self.accuracy
+    }
+
+    /// `tt` — seconds since the epoch, then microseconds.
+    #[zbus(property)]
+    fn timestamp(&self) -> (u64, u64) {
+        self.timestamp
+    }
+}
+
+/// The default, well-known location.
+fn default_location() -> FakeLocation {
+    FakeLocation {
+        latitude: LATITUDE,
+        longitude: LONGITUDE,
+        accuracy: ACCURACY_M,
+        timestamp: TIMESTAMP,
+    }
+}
+
+/// A **different** location, served at [`ALT_LOCATION_PATH`].
+fn alt_location() -> FakeLocation {
+    FakeLocation {
+        latitude: ALT_LATITUDE,
+        longitude: ALT_LONGITUDE,
+        accuracy: ALT_ACCURACY_M,
+        timestamp: ALT_TIMESTAMP,
+    }
+}
+
+fn fake_client(sets: Sets) -> FakeClient {
+    FakeClient {
+        desktop_id: String::new(),
+        requested_accuracy_level: 0,
+        distance_threshold: 0,
+        time_threshold: 0,
+        location: NO_FIX.to_owned(),
+        active: false,
+        deny_start: false,
+        sets,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fixture — one connection owning the real well-known name
+// ---------------------------------------------------------------------------
+
+/// A running fake GeoClue2 on a private bus, plus the journal its `Set` calls landed in.
+struct Fixture {
+    // 🔴 HELD so the name stays owned for the whole test. Dropping it early would release
+    // `org.freedesktop.GeoClue2` and every later assertion would fail for the wrong reason.
+    _service: zbus::blocking::Connection,
+    bus: PrivateBus,
+    sets: Sets,
+}
+
+impl Fixture {
+    /// Serves the fake with `deny_start` set as given. `serve_alt` additionally serves a second,
+    /// differently-valued location at a non-well-known path.
+    fn start(test: &str, deny_start: bool, serve_alt: bool) -> Option<Self> {
+        let bus = private_bus(test)?;
+        let sets = Sets::default();
+        let mut client = fake_client(sets.clone());
+        // 🔴 `deny_start` is what makes F4/D5's two conditions distinguishable, and it has to reach
+        // the SERVED object — a fixture that accepted the argument and dropped it would make every
+        // denial test below silently vacuous.
+        client.deny_start = deny_start;
+
+        let mut builder = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .expect("private bus address is well-formed")
+            .name("org.freedesktop.GeoClue2")
+            .expect("org.freedesktop.GeoClue2 is a valid well-known name")
+            .serve_at(MANAGER_PATH, FakeManager)
+            .expect("Manager registers")
+            .serve_at(CLIENT_PATH, client)
+            .expect("Client registers")
+            .serve_at(LOCATION_PATH, default_location())
+            .expect("Location registers");
+        if serve_alt {
+            builder = builder
+                .serve_at(ALT_LOCATION_PATH, alt_location())
+                .expect("the alt Location registers");
+        }
+
+        let service = builder.build().expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
+        Some(Self { _service: service, bus, sets })
+    }
+
+    /// The **production** client's own connection, pointed at this bus.
+    ///
+    /// ⚠️ Built with `Builder::address(..)` — the same call `src/location.rs::connect` makes — rather
+    /// than by setting `MEREDIAN_GEOCLUE_BUS_ADDRESS`, because this file must not mutate the
+    /// environment (see the module doc).
+    fn client(&self) -> zbus::blocking::Connection {
+        zbus::blocking::connection::Builder::address(self.bus.address.as_str())
+            .expect("private bus address is well-formed")
+            .build()
+            .expect("the client connects to the private bus")
+    }
+
+    /// Emits `LocationUpdated(old, new)` with `Connection::emit_signal`
+    /// (`zbus-5.19.0/src/connection/mod.rs:344`) — fully explicit, needing no `SignalEmitter`, so the
+    /// test emits at will from outside any interface method.
+    fn emit(&self, old: &str, new: &str) {
+        let old = OwnedObjectPath::try_from(old).expect("old is a literal object path");
+        let new = OwnedObjectPath::try_from(new).expect("new is a literal object path");
+        self._service
+            .emit_signal(
+                None::<&str>,
+                CLIENT_PATH,
+                CLIENT_INTERFACE,
+                "LocationUpdated",
+                &(old, new),
+            )
+            .expect("the fake emits LocationUpdated");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. LOCATION-1 — the settled sequence
+// ---------------------------------------------------------------------------
+
+/// 🔴 **LOCATION-1's LOAD-BEARING CASE, against a real bus and through the real proxy.** The four
+/// `Properties.Set` calls must arrive in LOCATION-1's order, on the connection `GetClient` answered
+/// for.
+///
+/// ⚠️ The planted positive comes FIRST and asserts the journal's LENGTH: a recorder that never
+/// records satisfies every "the journal equals []" comparison below.
+#[test]
+fn the_settled_sequence_sets_four_properties_in_order() {
+    let Some(fx) = Fixture::start("the_settled_sequence_sets_four_properties_in_order", false, false)
+    else {
+        return;
+    };
+    let conn = fx.client();
+
+    let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds against the fake");
+
+    let journal = fx.sets.snapshot();
+
+    // 🔴 THE PLANTED POSITIVE — length BEFORE contents.
+    assert_eq!(
+        journal.len(),
+        4,
+        "🔴 PLANTED POSITIVE: the fake must have recorded FOUR `Properties.Set` calls. A fake that \
+         silently swallows `Set` would leave this empty and satisfy the comparison below, making \
+         every ordering assertion here vacuous. Recorded: {journal:?}"
+    );
+
+    assert_eq!(
+        journal,
+        vec![
+            ("DesktopId".to_owned(), "org.meredian.Meredian".to_owned()),
+            ("RequestedAccuracyLevel".to_owned(), "1".to_owned()),
+            ("DistanceThreshold".to_owned(), "0".to_owned()),
+            ("TimeThreshold".to_owned(), "0".to_owned()),
+        ],
+        "🔴 LOCATION-1: the four properties are set in THIS order, and `DesktopId` is a PROPERTY \
+         written after `GetClient` — not an argument to a `NewClient`-style constructor, which \
+         GeoClue2 does not have. Recorded: {journal:?}"
+    );
+
+    // F1: no `NewClient(desktop_id)`-shaped entry point anywhere in the module. 🔴 COMMENTS STRIPPED:
+    // the module's own prose says "No `NewClient(desktop_id)` exists in GeoClue2", so a raw count
+    // finds that sentence and fails a module that never invented the method.
+    let src = strip_comments(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs")));
+    let needle = format!("New{}Client", "");
+    assert_eq!(
+        src.matches(&needle).count(),
+        0,
+        "🔴 F1: GeoClue2 has no `NewClient(desktop_id)` method and this plan must not invent one. \
+         The needle is assembled at runtime so this test's own source cannot satisfy it."
+    );
+
+    // 🔴 THE PLANTED POSITIVE, on CODE with the needle planted in it. Comments are stripped here too,
+    // so the stripper is shown to remove prose WITHOUT blinding itself to a real call.
+    let synthetic = strip_comments(&format!(
+        "fn acquire() {{\n    let c = self.new{needle}(desktop_id);\n}}\n"
+    ));
+    assert_eq!(
+        synthetic.matches(&needle).count(),
+        1,
+        "🔴 PLANTED POSITIVE: the same counter must FIND the needle when it is planted as CODE. If \
+         stripping comments had also removed code, the check above would pass vacuously."
+    );
+    assert_eq!(
+        strip_comments(&format!("// {needle} in prose only\nfn f() {{}}\n")).matches(&needle).count(),
+        0,
+        "🔴 and the counterpart: prose alone must NOT satisfy it, which is the whole reason for \
+         stripping"
+    );
+
+    drop(acquired);
+}
+
+/// 🔴 **LOCATION-1's SAME-CONNECTION HALF.** Both `GetClient` and the four `Properties.Set` calls must
+/// travel over the connection the caller passed in — a second connection would be a second path to
+/// the same service, and the journal would still look right while proving nothing about the
+/// connection.
+///
+/// The witness is behavioural: the four Sets land on the fake **this same bus** answered `GetClient`
+/// on. If the code had opened a second connection to a different bus, or to the session bus, the
+/// journal would be empty.
+#[test]
+fn everything_after_get_client_uses_the_same_connection() {
+    let Some(fx) = Fixture::start("everything_after_get_client_uses_the_same_connection", false, false)
+    else {
+        return;
+    };
+    let conn = fx.client();
+
+    let _acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
+
+    let journal = fx.sets.snapshot();
+    // 🔴 PLANTED POSITIVE before the comparison.
+    assert!(
+        !journal.is_empty(),
+        "🔴 PLANTED POSITIVE: the journal must be non-empty — the four Sets reached THIS bus, which \
+         is only possible if they travelled over the connection `GetClient` answered on. Empty here \
+         means a second connection was used, and the equality below would pass vacuously."
+    );
+    assert_eq!(
+        journal.len(),
+        4,
+        "all four Sets reached the fake on the caller's connection. Recorded: {journal:?}"
+    );
+}
+
+/// 🔴 **LOCATION-1's ORDERING, PROVED AS SOURCE SHAPE.** The subscription must be established BEFORE
+/// `Start()` — otherwise the very first fix can be missed, which is not a rare race but a permanent
+/// loss on a service that emits its current location immediately.
+///
+/// Both needles are assembled at RUNTIME so this file's own source (and the failure messages, which
+/// quote them) cannot satisfy the comparison.
+#[test]
+fn subscribe_happens_before_start() {
+    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs"));
+    let body = extract_body(src, "pub fn acquire_and_start")
+        .expect("`acquire_and_start` has a body");
+
+    // 🔴 RUNTIME-ASSEMBLED. Neither needle may appear literally in `src/location.rs`'s prose.
+    let receive = format!("receive_location{}", "_updated");
+    let start = format!("client.{}()", "start");
+
+    let receive_at = body.find(&receive).unwrap_or_else(|| {
+        panic!("the body must subscribe with `{receive}` — a client that starts before subscribing \
+                can miss the first fix permanently")
+    });
+    let start_at = body.find(&start).unwrap_or_else(|| {
+        panic!("the body must call `client.start()` at all — LOCATION-1's settled sequence ends there")
+    });
+    assert!(
+        receive_at < start_at,
+        "🔴 LOCATION-1: `LocationUpdated` must be subscribed BEFORE `Start()` is called. Subscribe \
+         at offset {receive_at}, start at offset {start_at} — the other order permanently loses the \
+         first fix.\n{body}"
+    );
+
+    // 🔴 THE PLANTED POSITIVE, on a SYNTHETIC string with the two needles SWAPPED. A comparator that
+    // always answers "right order" proves nothing.
+    let swapped = format!("{start}\n{receive}");
+    let swapped_body = extract_body(&swapped, "pub fn acquire_and_start").unwrap_or_else(|| {
+        // The synthetic string is not a real function, so extract it wholesale when the helper's
+        // `\n}\n` terminator is absent. `&swapped`, NOT `swapped.clone()`: `extract_body` yields a
+        // `&str`, so a cloned `String` would not type-check.
+        &swapped
+    });
+    let swapped_receive = swapped_body.find(&receive).expect("the synthetic string has the needle");
+    let swapped_start = swapped_body.find(&start).expect("the synthetic string has the other needle");
+    assert!(
+        swapped_receive > swapped_start,
+        "🔴 PLANTED POSITIVE: the SAME comparison must report the WRONG order on a swapped string. \
+         If it cannot, the assertion above is measuring nothing: receive {swapped_receive}, start \
+         {swapped_start}."
+    );
+
+    // (b) The behavioural half: a REAL signal crosses the bus and produces a REAL fix.
+    let Some(fx) = Fixture::start("subscribe_happens_before_start", false, false) else {
+        return;
+    };
+    let conn = fx.client();
+    let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
+    fx.emit(NO_FIX, LOCATION_PATH);
+
+    let fix = fix_through_the_receiver(&conn, acquired, LOCATION_PATH).unwrap_or_else(|why| {
+        panic!(
+            "🔴 LOCATION-1: a `LocationUpdated(old=\"/\", new=<served>)` emitted immediately after the \
+             settled sequence must produce a fix — the subscription already existed when the signal \
+             crossed the bus. {why}"
+        )
+    });
+    assert_eq!(fix.lat, LATITUDE, "the signal crossed the bus and the reader read the served object");
+}
+
+/// 🔴 **LOCATION-1's ORDERING, PROVED BEHAVIOURALLY AND RACE-FREE — and this is the half that cannot
+/// be faked.** The signal is emitted the instant `acquire_and_start` returns; if the subscription
+/// came after `Start()`, this fix would never arrive.
+#[test]
+fn a_signal_emitted_right_after_acquisition_is_not_missed() {
+    let Some(fx) = Fixture::start("a_signal_emitted_right_after_acquisition_is_not_missed", false, false)
+    else {
+        return;
+    };
+    let conn = fx.client();
+    let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
+
+    // No sleep, no retry loop before the emit: the signal goes out immediately.
+    fx.emit(NO_FIX, LOCATION_PATH);
+
+    let fix = fix_through_the_receiver(&conn, acquired, LOCATION_PATH).unwrap_or_else(|why| {
+        panic!(
+            "the fix emitted immediately after acquisition must arrive — the subscription precedes \
+             Start. {why}"
+        )
+    });
+    assert_eq!(fix.lat, LATITUDE, "and it is the served object's latitude, not a default");
+}
+
+// ---------------------------------------------------------------------------
+// 2. F4 / D5 — a denial is distinguishable from silence
+// ---------------------------------------------------------------------------
+
+/// 🔴 **F4/D5's DISTINGUISHING CASE.** A denied `Start()` must be reported with **the error's own
+/// words**: GeoClue2's `AccessDenied` carries the agent's explanation and it is the only place that
+/// explanation exists. Discarding it turns an actionable error into "something went wrong".
+#[test]
+fn a_denied_start_is_reported_with_the_error_s_own_words() {
+    let Some(fx) = Fixture::start("a_denied_start_is_reported_with_the_error_s_own_words", true, false)
+    else {
+        return;
+    };
+    let conn = fx.client();
+
+    let outcome = acquire_and_start(&conn);
+
+    // 🔴 THE PLANTED POSITIVE, and it is the OTHER HALF of this test's pair: the success variant's
+    // fake — the same fake with `deny_start` false — produces `Ok`, so a classifier that ALWAYS
+    // returned `StartDenied` fails here.
+    let Some(ok_fixture) = Fixture::start("the success half of the pair", false, false) else {
+        return;
+    };
+    let ok_conn = ok_fixture.client();
+    assert!(
+        acquire_and_start(&ok_conn).is_ok(),
+        "🔴 PLANTED POSITIVE: the same fake with `deny_start` false must SUCCEED. A classifier that \
+         always returned `StartDenied` would satisfy the denial assertion below while this \
+         classifier never distinguishes the two conditions at all."
+    );
+
+    let words = match outcome {
+        Err(AcquireError::StartDenied(words)) => words,
+        Err(other) => panic!(
+            "🔴 F4/D5: a denied `Start()` must be classified as `StartDenied`, not {other:?}. The \
+             two conditions are different failures with different remedies."
+        ),
+        Ok(_) => panic!(
+            "🔴 F4/D5: `Start()` was DENIED by the fake, so `acquire_and_start` must not have \
+             returned `Ok`. Success here means the denial was silently swallowed."
+        ),
+    };
+
+    assert!(!words.is_empty(), "the reported words must be non-empty");
+
+    let error_name = format!(
+        "{}Error.{}",
+        "org.freedesktop.DBus.",
+        "AccessDenied"
+    );
+    assert!(
+        words.contains(&error_name),
+        "🔴 F4/D5: the report must name the D-Bus error `{error_name}`. Got: {words:?}"
+    );
+    assert!(
+        words.contains(AGENT_EXPLANATION),
+        "🔴 F4/D5: the report must carry the AGENT'S OWN words, because that string is the only \
+         place the explanation exists — discarding it turns an actionable error into 'something went \
+         wrong'. Expected to find {AGENT_EXPLANATION:?} in {words:?}"
+    );
+}
+
+/// 🔴 **F4's OTHER HALF, AND THE PAIR.** A successful start with **no fix yet** is `Ok` — never
+/// `StartDenied`, never an error.
+///
+/// ⚠️ This is the distinction ROADMAP pitfall P-3 got wrong: **silence is not a diagnosis.** No signal
+/// has been emitted, `Location` is `/`, and nothing failed.
+#[test]
+fn a_started_client_with_no_fix_is_not_a_denial() {
+    let Some(fx) = Fixture::start("a_started_client_with_no_fix_is_not_a_denial", false, false) else {
+        return;
+    };
+    let conn = fx.client();
+
+    // NO signal is emitted at all, and `Location` is left at `/`.
+    let acquired = acquire_and_start(&conn).expect(
+        "🔴 F4/D5: a started client with no fix yet is a SUCCESS. `Location` is `/` and no signal has \
+         arrived — that is 'no fix yet', not a denial, and diagnosing it from a missing signal is \
+         exactly the mistake this test exists to prevent.",
+    );
+
+    assert_eq!(
+        read_location(&conn, NO_FIX).expect("a slash path is not an error"),
+        None,
+        "🔴 LOCATION-3: `Ok(None)` ⇔ the path is `/` ⇔ 'no fix yet'. Not an `Err`, not a failure."
+    );
+
+    drop(acquired);
+}
+
+// ---------------------------------------------------------------------------
+// 3. LOCATION-3 — the path comes from the signal's `new`
+// ---------------------------------------------------------------------------
+
+/// 🔴 **LOCATION-3's LOAD-BEARING CASE.** A second `Location` is served at a path that is NOT the
+/// well-known one, and the signal's `new` names it.
+///
+/// A hardcoded path — or the signal's `old` — would read the well-known object's values and return
+/// [`LATITUDE`], so both alternatives are asserted **absent**.
+#[test]
+fn the_object_path_comes_from_the_signal_s_new_argument() {
+    let Some(fx) = Fixture::start("the_object_path_comes_from_the_signal_s_new_argument", false, true)
+    else {
+        return;
+    };
+    let conn = fx.client();
+    let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
+
+    // 🔴 The two objects carry DIFFERENT latitudes, so the assertion distinguishes them.
+    assert_ne!(ALT_LATITUDE, LATITUDE, "the two served objects must differ, or nothing is proved");
+
+    fx.emit(NO_FIX, ALT_LOCATION_PATH);
+
+    let fix = fix_through_the_receiver(&conn, acquired, ALT_LOCATION_PATH)
+        .expect("the fix from the alt object must arrive");
+    assert_eq!(
+        fix.lat, ALT_LATITUDE,
+        "🔴 LOCATION-3: the reader used the path the signal's `new` NAMED. A hardcoded path would \
+         have returned the well-known object's latitude ({LATITUDE}) instead."
+    );
+    assert_ne!(
+        fix.lat, LATITUDE,
+        "🔴 PLANTED POSITIVE: the arriving value must NOT be the default object's. Both are \
+         asserted, so a reader that returned the default cannot pass."
+    );
+    assert_eq!(fix.lon, ALT_LONGITUDE, "and the longitude came from the same object");
+    assert_eq!(fix.accuracy_m, ALT_ACCURACY_M, "and the accuracy, in metres");
+    assert_eq!(
+        fix.timestamp, ALT_TIMESTAMP,
+        "🔴 `tt` is two UNSIGNED 64-bit values, read through the D-Bus types rather than stringly"
+    );
+}
+
+/// 🔴 **THE MIRROR-IMAGE MISTAKE.** With the signal's `old` pointing at one object and `new` at
+/// another, reading `old` returns the wrong fix. This kills exactly that mistake.
+#[test]
+fn the_fix_is_read_from_the_new_path_and_not_the_old_one() {
+    let Some(fx) = Fixture::start("the_fix_is_read_from_the_new_path_and_not_the_old_one", false, true)
+    else {
+        return;
+    };
+    let conn = fx.client();
+    let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
+
+    // old = the WELL-KNOWN path (lat LATITUDE), new = the alt path (lat ALT_LATITUDE).
+    fx.emit(LOCATION_PATH, ALT_LOCATION_PATH);
+
+    let fix = fix_through_the_receiver(&conn, acquired, ALT_LOCATION_PATH)
+        .expect("the fix from `new` must arrive");
+    assert_eq!(
+        fix.lat, ALT_LATITUDE,
+        "🔴 LOCATION-3: the fix comes from the signal's `new`. Reading `old` would have returned \
+         ({LATITUDE}) — the well-known object's latitude — and this assertion would fail."
+    );
+    assert_ne!(
+        fix.lat, LATITUDE,
+        "🔴 PLANTED POSITIVE: the arriving value must not be `old`'s. Both are asserted so a reader \
+         that used `old` cannot pass."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. LOCATION-3 — `/` is never read
+// ---------------------------------------------------------------------------
+
+/// 🔴 **LOCATION-3 NEVER PARSES `/`.** `read_location` returns **before any read is attempted**, so a
+/// nonexistent path is never parsed.
+///
+/// Both needles are assembled at RUNTIME so this file's own source cannot satisfy its own check.
+#[test]
+fn nothing_is_read_from_the_slash_path() {
+    let Some(fx) = Fixture::start("nothing_is_read_from_the_slash_path", false, false) else {
+        return;
+    };
+    let conn = fx.client();
+    let _acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
+
+    // 🔴 **THE EXISTING CONSTANTS, NOT LOCALES ASSEMBLED AT RUNTIME.** This check reads
+    // `src/location.rs`, and the slash is a RUNTIME VALUE handed to `read_location` — it is never a
+    // source needle, so there is nothing for a runtime-assembled literal to hide from. Inventing
+    // `forbidden` and `served` here duplicated [`NO_FIX`] and [`LOCATION_PATH`] while implying a
+    // self-matching hazard that does not exist, and `format!("{}", "/")` is a `clippy::useless_format`
+    // failure besides.
+    assert_eq!(
+        read_location(&conn, NO_FIX).expect("a slash path is not an error"),
+        None,
+        "🔴 LOCATION-3: `/` means 'no fix yet' and `Ok(None)` is the whole of its contract"
+    );
+
+    // The planted positive: the SAME reader, on a REAL served path, DOES read — so the assertion above
+    // is measuring a short-circuit rather than a reader that silently fails on everything.
+    let fix = read_location(&conn, LOCATION_PATH).expect("the served path is readable");
+    assert!(
+        fix.is_some(),
+        "🔴 PLANTED POSITIVE: a real `GetAll` against the SERVED path must yield a fix. If the reader \
+         returned `None` for everything, the slash assertion above would pass vacuously. (served path \
+         was {LOCATION_PATH:?})"
+    );
+    assert_eq!(
+        fix.expect("just asserted Some").lat,
+        LATITUDE,
+        "and the values are the served object's, so the read really happened"
+    );
+}
+
+/// 🔴 **`read_location` IS THE ONLY CALLER OF A BLOCKING `GetAll`** — D3's whole point.
+///
+/// This is a source-shape check over the **extracted body** of `read_location`, not over the whole
+/// file, because the file legitimately *mentions* `GetAll` in prose and in the fakes' own signatures.
+/// The comparator must report "wrong function" on a synthetic string whose occurrence is planted in
+/// a DIFFERENT body.
+#[test]
+fn exactly_one_get_all_call_lives_in_read_location() {
+    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs"));
+    let body = extract_body(src, "pub fn read_location")
+        .expect("`read_location` has a body");
+
+    // 🔴 THE NEEDLE IS `get_all(` — AN OPENING PAREN, NOT `get_all()`. `Properties.GetAll` takes the
+    // interface name, so the production call reads `props.get_all(iface)`; a needle of `get_all()`
+    // matches NOTHING and the count below would have been a constant zero rather than a measurement.
+    // The planted positive at the bottom is what proves this needle can match at all.
+    let needle = format!("get_{}(", "all");
+    let occurrences = body.matches(&needle).count();
+    assert_eq!(
+        occurrences, 1,
+        "🔴 D3: the blocking `GetAll` lives in `read_location` and NOWHERE ELSE — the signal arm must \
+         not read, or it stalls the D-Bus dispatch loop for every client on the bus. Found \
+         {occurrences} in `read_location`'s body."
+    );
+
+    // And it is NOT in the receiver's body: that is the half that cannot be checked by counting in
+    // `read_location` alone.
+    let serve = extract_body(src, "pub fn serve").expect("`serve` has a body");
+    assert!(
+        !serve.contains(&needle),
+        "🔴 D3: the receiver closure must not call the blocking read — it only hands the path across \
+         the bounded queue.\n{serve}"
+    );
+
+    // 🔴 THE PLANTED POSITIVE: the SAME counter must report a hit when one is planted in ANOTHER
+    // body, so "exactly one" is a measurement rather than a constant. 🔴 The synthetic body is
+    // indented FOUR SPACES so it meets `extract_body`'s indentation-derived terminator, exactly as a
+    // function inside `mod geoclue` does.
+    let wrong_function = format!(
+        "    pub fn not_read_location() {{\n        let _ = props.{needle}iface);\n    }}\n"
+    );
+    let wrong_body = extract_body(&wrong_function, "pub fn not_read_location")
+        .expect("the synthetic string has a body");
+    assert_eq!(
+        wrong_body.matches(&needle).count(),
+        1,
+        "🔴 PLANTED POSITIVE: the counter must find the occurrence when it is planted in a different \
+         function. If it can only ever report 0-or-1-in-`read_location`, the check above is vacuous."
+    );
+    assert_eq!(
+        extract_body(wrong_function.as_str(), "pub fn read_location")
+            .map(|b| b.matches(&needle).count())
+            .unwrap_or(0),
+        0,
+        "🔴 and that planted body is NOT `read_location`, which is what 'wrong function' means here"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. D3 — a full queue drops, against the real bus
+// ---------------------------------------------------------------------------
+
+/// 🔴 **D3 AGAINST THE REAL BUS.** The capacity is deliberately small; more signals are driven through
+/// than it can hold, and the report must show drops **and** the pump must still return on
+/// `drop(stop)`.
+///
+/// ⚠️ The planted positive is `fixes > 0` as well: a run that dropped everything and read nothing
+/// would otherwise satisfy `dropped > 0`.
+#[test]
+fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
+    let Some(fx) = Fixture::start("a_full_path_queue_drops_instead_of_blocking_on_a_live_bus", false, false)
+    else {
+        return;
+    };
+
+    // Fill a bounded queue to capacity, then overrun it — the same arithmetic the receiver closure
+    // performs, against a real bus in the same process.
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
+    let conn = fx.client();
+    let mut accepted = 0usize;
+    for _ in 0..PATH_QUEUE_CAPACITY {
+        if offer_path(&path_tx, LOCATION_PATH) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, PATH_QUEUE_CAPACITY, "🔴 PLANTED POSITIVE: the first {PATH_QUEUE_CAPACITY} paths must be ACCEPTED");
+
+    // 🔴 **THE OVER-CAPACITY OFFERS RUN IN A *DETACHED* THREAD, SO A BLOCKING `offer_path` FAILS THIS
+    // TEST INSTEAD OF HANGING THE GATE.** With `send` in place of `try_send` these five calls never
+    // return — measured, not assumed: that mutation pins this test at 100% CPU indefinitely, and
+    // `cargo test` has no per-test timeout, so the whole gate would stall rather than report.
+    //
+    // ⚠️ **DETACHED (`thread::spawn`), NOT SCOPED — and that is measured too.** `std::thread::scope`
+    // JOINS its children before the closure's panic can unwind, so a scoped version still hangs here:
+    // the timeout fires, panics, and the scope blocks on the very child that caused it. Detaching
+    // leaves the blocked thread to be reaped at process exit, which is the correct trade for a test
+    // whose whole purpose is to prove a call returns. The bound is `recv_timeout(patience())`, and
+    // `patience()` is the estimator this file already uses, never a number chosen after a run.
+    let over_tx = path_tx.clone();
+    let (done_tx, done_rx) = channel();
+    std::thread::spawn(move || {
+        let mut refused = 0usize;
+        for _ in 0..5 {
+            if !offer_path(&over_tx, LOCATION_PATH) {
+                refused += 1;
+            }
+        }
+        let _ = done_tx.send(refused);
+    });
+    let refused = done_rx.recv_timeout(patience()).unwrap_or_else(|_| {
+        panic!(
+            "🔴 D3: the five over-capacity offers must all RETURN, promptly, reporting refusal. This \
+             call did not return within {:?} — so `offer_path` is BLOCKING on a full queue, which \
+             stalls the D-Bus dispatch loop for every client on the bus.",
+            patience()
+        )
+    });
+    assert_eq!(refused, 5, "🔴 and the five past capacity must be REFUSED, not queued");
+
+    // The pump drains what is there and stops on a DROPPED stop sender — the convention
+    // `src/daemon.rs:660` uses.
+    drop(path_tx);
+    let (_stop_tx, stop_rx) = channel::<String>();
+    let report = pump(path_rx, stop_rx, PUMP_POLL, |p| read_location(&conn, p), |_| {});
+
+    assert_eq!(report.no_fix, 0, "the reader produced real fixes, so none is a 'no fix yet'");
+    assert_eq!(
+        report.fixes, PATH_QUEUE_CAPACITY,
+        "🔴 PLANTED POSITIVE: the pump must have READ at least one fix against the real bus. A run \
+         that dropped everything and read nothing satisfies `dropped > 0` on its own."
+    );
+    assert_eq!(report.read_failures, 0, "every served path is readable, so no read failed");
+    assert!(
+        refused > 0,
+        "🔴 D3: a full queue drops and COUNTS. Refusals were {refused}."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. The property names, and the manifest
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE CHANGED-PROPERTY WITNESS, carried on the fake's own introspection.** This is what catches a
+/// future `name = "…"` divergence — exactly the trap `src/control/mod.rs:347-356` records, where
+/// `override_state` shipped on the wire as `OverrideState`.
+///
+/// 🔴 **THE PLANTED POSITIVE SPANS TWO OBJECTS, BECAUSE `GetClient` IS NOT ON THE CLIENT.** The
+/// production sequence starts at the **Manager** (`GetClient`) and only then works with the
+/// **Client** (`Start`, the four properties, the signal). Probing one object for both names was
+/// wrong, and wrong in the direction that makes the planted positive fail for a good fake —
+/// `GetClient` is an interface `org.freedesktop.GeoClue2.Manager`, so it can never appear in the
+/// Client's XML. Each name is now asserted against the object that actually declares it, which also
+/// pins the two-interface shape of LOCATION-1's sequence.
+#[test]
+fn the_introspection_xml_carries_the_five_geoclue_property_names() {
+    let Some(fx) = Fixture::start("the_introspection_xml_carries_the_five_geoclue_property_names", false, false)
+    else {
+        return;
+    };
+    let conn = fx.client();
+
+    let introspect = |path: &str| {
+        zbus::blocking::fdo::IntrospectableProxy::builder(&conn)
+            .destination("org.freedesktop.GeoClue2")
+            .expect("the fake owns the well-known name")
+            .path(path)
+            .expect("the path is a valid object path")
+            .build()
+            .expect("the introspection proxy builds")
+            .introspect()
+            .expect("the fake serves introspection")
+    };
+    let manager_xml = introspect(MANAGER_PATH);
+    let xml = introspect(CLIENT_PATH);
+
+    // 🔴 THE PLANTED POSITIVE FIRST, each name against its own object: the methods are there, so the
+    // property names below are being checked against real interface descriptions.
+    for (method, owner) in [("GetClient", &manager_xml), ("Start", &xml)] {
+        assert!(
+            owner.contains(&format!("\"{method}\"")),
+            "🔴 PLANTED POSITIVE: `{method}` must appear in the introspection XML of the object that \
+             declares it, so the property names below are being checked against a real interface \
+             rather than an empty string.\n{owner}"
+        );
+    }
+
+    for name in ["DesktopId", "RequestedAccuracyLevel", "DistanceThreshold", "TimeThreshold", "Location"] {
+        assert!(
+            xml.contains(&format!("\"{name}\"")),
+            "🔴 the Client interface must expose the property `{name}` under exactly that wire name. \
+             zbus derives it from the Rust method in PascalCase, so `fn desktop_id` → `DesktopId` — \
+             all five GeoClue2 names happen to be plain PascalCase, and this assertion is what keeps \
+             that true."
+        );
+    }
+}
+
+/// 🔴 **A REAL GAP, MEASURED.** `tests/core_boundary.rs::the_manifest_declares_no_protocol_dependency`
+/// skips any `[dependencies]` line containing `optional = true` — which is exactly the `zbus` line —
+/// so adding `"tokio"` to that line's `features = [...]` would pass every existing gate.
+///
+/// The needle is assembled at runtime, and the planted positive is a synthetic manifest that MUST be
+/// rejected.
+#[test]
+fn the_manifest_keeps_tokio_out_of_the_zbus_feature_list() {
+    let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+    let needle = format!("\"{}\"", "tokio");
+
+    let zbus_line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("zbus"))
+        .expect("Cargo.toml declares a `zbus` entry");
+    assert!(
+        !zbus_line.contains(&needle),
+        "🔴 the `zbus` dependency line must not enable {needle} — `meredian`'s D-Bus work is \
+         synchronous by design, and an async runtime would invite the blocking calls back onto the \
+         event loop. Line: {zbus_line}"
+    );
+
+    // 🔴 THE PLANTED POSITIVE: the SAME check must reject a synthetic manifest that DOES carry the
+    // feature. A checker that reads nothing passes vacuously.
+    let synthetic = format!("zbus = {{ version = \"5\", default-features = false, features = [{needle}] }}\n");
+    let synthetic_line = synthetic
+        .lines()
+        .find(|line| line.trim_start().starts_with("zbus"))
+        .expect("the synthetic manifest has a zbus line");
+    assert!(
+        synthetic_line.contains(&needle),
+        "🔴 PLANTED POSITIVE: the synthetic manifest's zbus line must actually carry {needle}, or the \
+         check above is being demonstrated against nothing. Line: {synthetic_line}"
+    );
+
+    // And `tokio` must not be in the lockfile either — the plan's own `<done>` names this.
+    let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));
+    let package = format!("name = \"{}\"", "tokio");
+    assert_eq!(
+        lock.lines().filter(|line| line.trim() == package).count(),
+        0,
+        "🔴 `Cargo.lock` must contain no `tokio` package at all."
+    );
+}
+
+/// 🔴 **D7's WHOLE POINT, asserted where the file already touches `zbus`.** The GeoClue switch names
+/// the geoclue bus; the control plane's own switch is untouched, which is what keeps CONTROL-7's
+/// exit-70 taxonomy correct.
+#[test]
+fn the_geoclue_switch_does_not_move_the_control_plane() {
+    assert_eq!(
+        GEOCLUE_BUS_ADDRESS_VAR, "MEREDIAN_GEOCLUE_BUS_ADDRESS",
+        "D7's switch is GeoClue-scoped"
+    );
+    assert_eq!(
+        meredian::control::client::BUS_ADDRESS_VAR, "DBUS_SESSION_BUS_ADDRESS",
+        "🔴 D7: the CONTROL PLANE's switch must be untouched. If it moved, `meredian toggle` would \
+         probe a bus it was never told about and CONTROL-7's exit-70 taxonomy would start lying."
+    );
+    assert_ne!(
+        GEOCLUE_BUS_ADDRESS_VAR, meredian::control::client::BUS_ADDRESS_VAR,
+        "🔴 the two switches must be DISTINCT variables — sharing one would make the override global."
+    );
+    // The interface constants the proxy declares, spelled the way the wire spells them.
+    assert_eq!(CLIENT_INTERFACE, "org.freedesktop.GeoClue2.Client", "the client interface name");
+    assert_eq!(LOCATION_INTERFACE, "org.freedesktop.GeoClue2.Location", "the location interface name");
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Extracts one function's body: from `marker` up to the first `\n}\n`, the same idiom as
+/// `tests/hydration_order.rs:351-361` and `tests/daemon_lifecycle.rs:422`.
+///
+/// The `\n}\n` terminator is what makes this a FUNCTION body rather than the whole file — which is
+/// what lets `exactly_one_get_all_call_lives_in_read_location` distinguish "in `read_location`" from
+/// "in some other function".
+fn extract_body<'a>(src: &'a str, marker: &str) -> Option<&'a str> {
+    let start = src.find(marker)?;
+    // 🔴 **THE CLOSING BRACE AT THE MARKER'S OWN INDENTATION, NOT A COLUMN-0 `\n}\n`.**
+    // `tests/daemon_lifecycle.rs` and `tests/hydration_order.rs` can use a column-0 `}` because
+    // their functions are top-level. Every function measured here lives inside `mod geoclue`, so its
+    // closing brace carries the module's indentation and a column-0 `}` does not arrive until the end
+    // of the MODULE. That silently made `read_location`'s "body" contain `serve` whole — so
+    // "exactly one `GetAll`, and it is in `read_location`" could not have told the two functions
+    // apart, and would have passed a `GetAll` living in either. Deriving the terminator from the
+    // marker's line also keeps this working for the column-0 synthetic strings below, which have no
+    // indentation at all.
+    let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+    let terminator = format!("\n{}}}\n", &src[line_start..start]);
+    let end = src[start..].find(&terminator).map(|i| start + i)?;
+    Some(&src[start..end])
+}
+
+/// Drops every line whose trimmed form starts with `//`, and drops lines inside `/* … */` blocks —
+/// the same idiom, and the same justification, as `tests/location_thread.rs:562-567`.
+///
+/// 🔴 **NEEDED HERE BECAUSE A SOURCE-SHAPE CHECK THAT COUNTS RAW TEXT COUNTS PROSE.** F1 asserts
+/// `src/location.rs` never mentions `NewClient` as an entry point, and the module's own doc comment
+/// says so out loud ("No `NewClient(desktop_id)` exists in GeoClue2"). Counting the raw file finds
+/// that sentence and fails a module that never invented the method — the check was measuring the
+/// comment, not the code. Stripping comments makes it measure code.
+///
+/// ⚠️ Line-based rather than token-based: `src/location.rs` has no `//` inside any string literal
+/// (verified), and a token-based stripper would have to handle them anyway.
+fn strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_block = false;
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if in_block {
+            if trimmed.contains("*/") {
+                in_block = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// 🔴 **THE REAL ASSEMBLY, DRIVEN AGAINST THIS BUS — and why it exists at all.**
+///
+/// The obvious helper here polls `read_location(&conn, path)` until it succeeds, with the test
+/// supplying the path. **That would make every signal assertion in this file VACUOUS**: the reader
+/// would succeed whether or not a single signal ever crossed the bus, so LOCATION-1's ordering and
+/// LOCATION-3's "the path comes from `new`" would both be graded on a hand-passed argument.
+///
+/// So this helper rebuilds the three parts `serve` assembles — the blocking
+/// `LocationUpdatedIterator`, `offer_path`'s bounded queue, and `pump`'s reader — from the same
+/// public pieces, and the path it reads arrives ONLY as `args.new` off a real signal.
+///
+/// ⚠️ `serve` ITSELF is not callable here: it calls `connect()`, which reaches for the SYSTEM bus
+/// unless `MEREDIAN_GEOCLUE_BUS_ADDRESS` names one, and this file must not mutate the environment
+/// (see the module doc). The three parts are the public API, so the assembly is reproduced rather
+/// than reimplemented — and the receiver closure is character-for-character the production one.
+///
+/// `expected_path` is checked against the path the receiver actually handed over, so a receiver that
+/// posted `old`, or a hardcoded path, fails here rather than passing on a coincidence.
+fn fix_through_the_receiver(
+    conn: &zbus::blocking::Connection,
+    acquired: Acquired<'_>,
+    expected_path: &str,
+) -> Result<Fix, String> {
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
+    let (stop_tx, stop_rx) = channel::<String>();
+    let updates = acquired.updates;
+    // A SECOND HANDLE ON THE SAME CONNECTION, exactly as `serve` does: `Connection: Clone` shares
+    // one socket, so closing this handle is what makes the receiver's blocked `next()` return and
+    // bounds the scope's join. Without it this helper HANGS instead of failing.
+    let closer = conn.clone();
+    // A SHARED REFERENCE, not a move: the watchdog thread and the pump's `on_fix` closure both need
+    // it, and `&AtomicBool` is `Copy` where `AtomicBool` is not.
+    let arrived = std::sync::atomic::AtomicBool::new(false);
+    let arrived = &arrived;
+
+    let mut last_read: Option<String> = None;
+    let mut collected: Option<Fix> = None;
+
+    let report = std::thread::scope(|scope| {
+        // 🔴 THE RECEIVER — **THE PRODUCTION FUNCTION, NOT A COPY OF ITS BODY.** Spelling this loop
+        // out here instead would be the classic self-fulfilling test: with `args.old` in
+        // `src/location.rs`, a locally re-spelled closure posting `args.new` still passes, because it
+        // runs its own code. Calling [`forward_updates`] is what makes LOCATION-3's mutation
+        // (`args.new` → `args.old`) fail these tests.
+        let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
+
+        // 🔴 THE ONLY WAY OUT. This watchdog owns the ONE stop sender, so `drop(stop_tx)` disconnects
+        // the channel and `pump` returns on its `Disconnected` arm — the same discipline
+        // `src/daemon.rs` uses. It fires as soon as a fix lands, or at `patience()` if the signal
+        // genuinely never arrived: either way the helper BOUNDS its own runtime rather than parking
+        // until the harness timeout.
+        let watchdog = scope.spawn(move || {
+            let deadline = std::time::Instant::now() + patience();
+            while !arrived.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(StdDuration::from_millis(5));
+            }
+            drop(stop_tx);
+        });
+
+        let mut report = pump(
+            path_rx,
+            stop_rx,
+            PUMP_POLL,
+            |path| {
+                last_read = Some(path.to_owned());
+                read_location(conn, path)
+            },
+            |fix| {
+                collected = Some(fix);
+                arrived.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+
+        // The pump returned, so break the receiver out of its blocked `next()`. ⚠️ The ORDER is the
+        // whole point: without the close below, the join waits for a signal that may never arrive.
+        let _ = closer.close();
+        report.dropped = receiver.join().unwrap_or(0);
+        watchdog.join().unwrap_or(());
+        report
+    });
+
+    if report.fixes == 0 {
+        return Err(format!(
+            "no fix arrived within {:?}: the signal never crossed the bus, or no path was read \
+             ({} no-fix, {} unreadable, {} dropped)",
+            patience(),
+            report.no_fix,
+            report.read_failures,
+            report.dropped
+        ));
+    }
+    let read = last_read.ok_or_else(|| "a fix was counted but no path was ever read".to_owned())?;
+    if read != expected_path {
+        return Err(format!(
+            "the receiver handed the reader {read:?}, but the signal's `new` named {expected_path:?} — \
+             a receiver that posted `old`, or a hardcoded path, lands here"
+        ));
+    }
+    collected.ok_or_else(|| "a fix was counted but none was collected".to_owned())
+}
+
+/// Generous enough that no slow CI box flakes it, short enough that a genuinely broken read still
+/// fails inside the test run rather than at the harness timeout.
+fn patience() -> StdDuration {
+    StdDuration::from_secs(5)
+}
