@@ -1,0 +1,779 @@
+//! LOCATION-1 + LOCATION-3's GeoClue2 client: the bus-address switch, the two `#[proxy]` traits,
+//! the settled acquisition sequence, and the bounded hand-off from the signal arm to the blocking
+//! reader that turns it into a fix.
+//!
+//! ## (a) WHERE THIS FILE LIVES
+//!
+//! A **top-level sibling of `core/`, never a member of it.** `src/core/` is Phase 1's and its module
+//! map is frozen; `src/lib.rs` declares this module in the same place it declares `daemon`,
+//! `control` and `status`, with the same "NINTH departure" note those carry.
+//!
+//! ## (b) WHY NOTHING HERE IS EVER REACHED FROM THE EVENT LOOP
+//!
+//! The blocking D-Bus façade this crate is built on (the `blocking-api` half of the vendored D-Bus
+//! client) **blocks whichever thread calls it**, for as long as the service takes to answer — that
+//! is the whole reason the blocking half exists and the reason an async context must never call it.
+//! So every call site in this file lives on [`LOCATION_THREAD_NAME`]'s own thread, and neither the
+//! event loop nor `daemon::SECONDARY_THREAD_NAME` ever calls into this module. `src/daemon.rs` gains
+//! exactly one call — the spawn — and no D-Bus symbol of any kind.
+//!
+//! ## (c) WHY THERE IS NO SHARED STATE HERE
+//!
+//! `tests/daemon_lifecycle.rs::daemon_state_is_owned_by_value_and_never_behind_a_mutex` counts the
+//! three interior-mutability CONSTRUCTORS in `src/daemon.rs` and requires zero of them — by literal
+//! substring, with no comment stripping, which is why the prose describing them is written in words
+//! everywhere in that file. This module adds **no shared state to `src/daemon.rs` at all**, which is
+//! why that count can stay at zero: the location thread owns everything it touches (its connection,
+//! its proxy, its queue) and the loop owns the loop's state. The one value that crosses the boundary
+//! is a `CoreMsg`, posted over the sender the loop already built.
+//!
+//! ## (d) NO FILE IS READ HERE
+//!
+//! `config::` is the only module that reads the filesystem, and this one reads **no** file — it reads
+//! exactly one environment variable, and it delegates the decision about that variable to a pure
+//! function so the decision is testable with no environment mutation at all.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::time::Duration as StdDuration;
+
+use calloop::channel::Sender as ChannelSender;
+
+use crate::daemon::CoreMsg;
+
+// ---------------------------------------------------------------------------
+// D1 — the third thread's name, and D7 — the private-bus switch
+// ---------------------------------------------------------------------------
+
+/// D1's third thread name.
+///
+/// ⚠️ **A SIBLING of `daemon::SECONDARY_THREAD_NAME`, NEVER A REUSE OF IT.** Thread 2 is the control
+/// plane's and `tests/control_thread.rs::thread_two_is_named_and_stops_when_its_sender_drops`
+/// asserts that name *literally*; pointing this constant at the same string would make one name
+/// serve two threads and render that assertion meaningless. `tests/location_thread.rs` asserts both
+/// names and that they differ.
+pub const LOCATION_THREAD_NAME: &str = "meredian-geoclue";
+
+/// D7's private-bus switch. **GEOCLUE-SCOPED, and that scoping is the whole point.**
+///
+/// 🔴 It must NOT become a global override. `control::client::BUS_ADDRESS_VAR` stays
+/// `"DBUS_SESSION_BUS_ADDRESS"`, and this variable names the **subsystem** it moves rather than the
+/// transport. A single global switch would make `meredian toggle` report `Probe::NoOwner` → exit 70
+/// against a bus where nobody owns `org.meredian.Meredian`, which silently converts CONTROL-7's
+/// "the daemon is not running" into "the bus is somewhere else" — exactly the conflation `Probe`'s
+/// own doc calls out. `tests/location_thread.rs` and `tests/location_geoclue.rs` both assert the
+/// control plane's constant is untouched.
+pub const GEOCLUE_BUS_ADDRESS_VAR: &str = "MEREDIAN_GEOCLUE_BUS_ADDRESS";
+
+/// The pure bus-address decision, separated from the environment so it is testable with **no env
+/// mutation and no lock**.
+///
+/// 🔴 **EMPTY COUNTS AS ABSENT**, mirroring `control::client::read_bus_address`
+/// (`src/control/client.rs:205-210`): a compositor `exec` can export a variable and leave it empty,
+/// and an empty address is not connectable. Returning it verbatim would produce a connection error
+/// instead of the honest production default.
+///
+/// | input | output |
+/// |---|---|
+/// | `None` | `None` — the system bus |
+/// | `Some("")` | `None` |
+/// | `Some("   ")` | `None` |
+/// | `Some("unix:path=/x,guid=y")` | `Some("unix:path=/x,guid=y")` |
+pub fn parse_bus_address(raw: Option<String>) -> Option<String> {
+    match raw {
+        Some(addr) if !addr.trim().is_empty() => Some(addr.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// Reads [`GEOCLUE_BUS_ADDRESS_VAR`] and delegates to [`parse_bus_address`].
+///
+/// **UNSET ⇒ `None` ⇒ the SYSTEM bus.** That is the production path and it must stay it: `Builder::
+/// system()` is what a daemon talks to on a real machine, and the override exists only so a test can
+/// point at a private bus. There is deliberately **no third state** and in particular **no
+/// session-bus fallback** — a silent fallback would make a misconfigured test pass against the
+/// developer's real session bus, which is the exact class of bug a fixture exists to prevent.
+///
+/// ⚠️ **UNGATED, and the reason is a `cargo check` failure already recorded in this repo.**
+/// `src/control/client.rs:375-384` documents that `BUS_ADDRESS_VAR` was originally gated inside the
+/// transport module and broke `cargo check --no-default-features --features backend-hyprland` with
+/// two `E0425`s, because the ungated probe message interpolates the name. A string constant has no
+/// transport dependency, so it never belonged behind a transport gate.
+pub fn geoclue_bus_address() -> Option<String> {
+    parse_bus_address(std::env::var(GEOCLUE_BUS_ADDRESS_VAR).ok())
+}
+
+// ---------------------------------------------------------------------------
+// The value that crosses the boundary, and the report that counts what happened
+// ---------------------------------------------------------------------------
+
+/// One accepted fix **as the SOURCE layer saw it**.
+///
+/// ⚠️ **NOT `core::solar::Location`**, and the reason is F2: that struct carries `lat` and `lon` and
+/// nothing else — no accuracy, no age — while LOCATION-4's gates and LOCATION-7's status block need
+/// both. `src/core/` is Phase 1's and stays untouched; the quality fields travel in the source
+/// layer's own type, and D6 (deferred to 05-02) is what eventually carries them inward.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fix {
+    pub lat: f64,
+    pub lon: f64,
+    /// METRES. GeoClue2's `Accuracy` is a double in metres, which is why
+    /// `RequestedAccuracyLevel` being a CATEGORY and not a radius matters: the metre gate reads THIS.
+    pub accuracy_m: f64,
+    /// 🔴 **`(u64, u64)`, AND THAT CORRECTS THE PLAN.** The plan writes `(i64, i64)` at both its
+    /// `Fix` sketch and its `read_location` step, but GeoClue2's `Timestamp` has the D-Bus signature
+    /// `tt` — `t` is UNSIGNED, `x` is signed. `zvariant` type-checks on the signature letter, not on
+    /// the value's range, so a `(i64, i64)` extraction would reject every real `tt` as a type
+    /// mismatch rather than merely accepting a range it happens to cover. The plan's own stated
+    /// implementation therefore cannot work as written; `u64` is the reading of the signature it
+    /// names. Nothing consumes this field yet — `CoreMsg::LocationAccepted` carries `lat`, `lon` and
+    /// `observed` only (PD-5) — so the correction is confined to this type.
+    pub timestamp: (u64, u64),
+}
+
+/// What the pump did. Separate from the loop's state so a test asserts on COUNTS rather than on side
+/// effects — a test that watched for a frame could not tell a dropped fix from a slow one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PumpReport {
+    pub fixes: usize,
+    /// The `new` path was `/` — LOCATION-3's "no fix yet". **NOT an error** and not a failure.
+    pub no_fix: usize,
+    /// The bounded queue was full and a path was dropped. D3: it drops and counts, never blocks.
+    pub dropped: usize,
+    /// A path arrived and could not be read. One unreadable path must not end the thread.
+    pub read_failures: usize,
+}
+
+// ---------------------------------------------------------------------------
+// D3 — the bounded hand-off, and D4 — the bounded stop
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE BOUNDED QUEUE'S CAPACITY**, and it is small on purpose.
+///
+/// D3's rule is that a full queue **drops a path and counts it** rather than blocking, because a
+/// blocked signal arm stalls the D-Bus executor for every client — control plane included — which is
+/// a worse outage than one missed fix. A large queue would make that path hard to exercise; eight is
+/// deep enough that a burst of fixes is not thrown away and shallow enough that
+/// `tests/location_thread.rs` can fill it deterministically.
+pub const PATH_QUEUE_CAPACITY: usize = 8;
+
+/// 🔴 **THE STOP BOUND, and it is a PARAMETER OF THE DESIGN rather than a tuning knob.**
+///
+/// D4 requires `drop(stop)` → the thread returns → `join()` cannot hang, and that bound is this
+/// value: the stop check is non-blocking and runs once per poll period, so stop latency is at most
+/// one `PUMP_POLL`. `tests/location_thread.rs` asserts the constant's own ceiling, which constrains
+/// the design parameter — the legitimate thing to constrain — and it derives its stop-latency
+/// threshold from the estimator it supplies to `pump`, never from a number chosen to make a run
+/// green.
+pub const PUMP_POLL: StdDuration = StdDuration::from_millis(50);
+
+/// 🔴 D3's WHOLE HAND-OFF IN ONE EXPRESSION. Returns whether the path was ACCEPTED.
+///
+/// 🔴 **`try_send`, AND THAT IS LOAD-BEARING.** A full queue returns `false` here and the caller
+/// counts the drop; it **NEVER blocks**. The alternative — `send` — would block the signal arm until
+/// the reader caught up, which is a stall of the D-Bus dispatch loop for every client on the bus,
+/// and a worse outage than the one missing fix the drop represents.
+pub fn offer_path(tx: &SyncSender<String>, path: &str) -> bool {
+    tx.try_send(path.to_owned()).is_ok()
+}
+
+/// 🔴 **THE REAL PARK LOOP — D4.** This is the function `pump_returns_when_its_stop_sender_drops`
+/// calls, deliberately: Phase 4's `M100` survived because nothing exercised the real stop path, and a
+/// test against a reimplementation of a loop proves only that the reimplementation works.
+///
+/// `poll` is a **PARAMETER, not a constant**, so a test supplies its own estimator and derives its own
+/// ceiling from it. That is what lets the stop-latency threshold be a function of the estimator
+/// rather than a constant picked after seeing a run — the difference between a real bound and a
+/// number that happens to be large.
+///
+/// 🔴 **A STOP IS THE STOP SENDER BEING DROPPED — WHICH IS WHY BOTH DISCONNECTED ARMS MATTER.**
+/// `src/daemon.rs`'s own secondary thread stops on `while rx.recv().is_ok() {}` (`daemon.rs:660`),
+/// and the caller drops the sender before joining — a stop is not a message anyone has to remember to
+/// send. Accepting only `try_recv().is_ok()` would therefore stop the pump on a message sent *while
+/// the thread was being spawned* and on nothing else, leaving `drop(stop) → join()` — the exact
+/// discipline this whole design exists to make safe — unable to return. So both halves are honoured:
+/// a delivered stop message, **and** a disconnected channel.
+pub fn pump(
+    path_rx: Receiver<String>,
+    stop_rx: Receiver<String>,
+    poll: StdDuration,
+    mut read_fix: impl FnMut(&str) -> Result<Option<Fix>, String>,
+    mut on_fix: impl FnMut(Fix),
+) -> PumpReport {
+    let mut report = PumpReport::default();
+    loop {
+        // STEP 1 — THE STOP CHECK, FIRST AND EVERY ITERATION, and it is non-blocking.
+        //
+        // Two reasons, both load-bearing. It runs before the wait so a shutdown that arrived while
+        // this thread was being spawned is not missed; and it runs AGAIN on every iteration, so
+        // stop latency is bounded by one `poll` — which is precisely what makes `drop(stop_sender)`
+        // followed by `join()` unable to hang. A check placed only before the wait would leave the
+        // thread parked forever on an empty queue.
+        //
+        // ⚠️ `TryRecvError`, NOT `RecvTimeoutError` — `try_recv` reports its own error type. And
+        // `Disconnected` is the arm that makes the drop discipline work; `Empty` is the only arm that
+        // falls through to the wait.
+        match stop_rx.try_recv() {
+            Ok(_) => return report,
+            Err(TryRecvError::Disconnected) => return report,
+            Err(TryRecvError::Empty) => {}
+        }
+
+        // STEP 2 — ONE PATH, or one poll period of patience.
+        match path_rx.recv_timeout(poll) {
+            Ok(path) => match read_fix(&path) {
+                // A real fix. Counted and handed on.
+                Ok(Some(fix)) => {
+                    report.fixes += 1;
+                    on_fix(fix);
+                }
+                // 🔴 LOCATION-3: `/` means "no fix yet". It is NOT an error, it is not a read
+                // failure, and it must never be treated as one — a thread that counted it as a
+                // failure would look broken on a machine where GeoClue has simply not answered yet.
+                Ok(None) => report.no_fix += 1,
+                // One unreadable path must not end the thread: the next signal may be perfectly
+                // readable, and a daemon that stops listening after one bad path is worse than one
+                // that reports the path as unreadable.
+                Err(_) => report.read_failures += 1,
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            // Every sender is gone, so no further path can ever arrive. Returning is the only honest
+            // outcome; looping would spin at `poll` intervals for the life of the process.
+            Err(RecvTimeoutError::Disconnected) => return report,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D1 — the thread itself
+// ---------------------------------------------------------------------------
+
+/// D1's third named thread. One spawn; returns the stop sender and the handle so the caller
+/// **drops the sender BEFORE joining**.
+///
+/// 🔴 **THE BODY ORDER IS THE SAME ONE `daemon::start_secondary_thread` USES, AND FOR THE SAME
+/// REASONS: STOP CHECK, THEN CONNECT, THEN PARK.** A shutdown that arrives while the thread is being
+/// spawned must not be missed, so the check is first and non-blocking.
+///
+/// ⚠️ **UNLIT, WITH THE TRANSPORT HALF GATED — and that is deliberate.** `src/daemon.rs`'s
+/// `run_code` is ungated, so a `#[cfg]`-gated spawn would force a `cfg` pair into the event-loop
+/// wiring, and `daemon::start_secondary_thread` sets the precedent this mirrors: an ungated function
+/// whose body compiles away to a park on a build with no bus support. Both arms park on the same
+/// stop sender, so `drop(stop)` → `join()` is bounded in either.
+pub fn spawn_location_thread(
+    inward: ChannelSender<CoreMsg>,
+    offset: chrono::FixedOffset,
+) -> (Sender<String>, std::thread::JoinHandle<()>) {
+    let (stop_tx, stop_rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name(LOCATION_THREAD_NAME.to_string())
+        .spawn(move || {
+            #[cfg(feature = "dbus")]
+            geoclue::serve(inward, offset, stop_rx);
+            // 🔴 The no-D-Bus build carries no bus at all: the parameters are consumed and the thread
+            // parks exactly as it would if the acquisition had failed, so the stop discipline is
+            // identical and an unused parameter is not an error under `-D warnings`.
+            //
+            // ⚠️ It calls THE SAME `park`, not a private `while … recv()` copy. Two reasons, and both
+            // load-bearing: the two arms then share one definition of "park until the stop sender
+            // drops", so they cannot drift; and `park` would otherwise be **unused in this
+            // configuration**, which is a `-D warnings` failure waiting for whoever gates the
+            // no-D-Bus closure last.
+            #[cfg(not(feature = "dbus"))]
+            {
+                let _ = (inward, offset);
+                park(&stop_rx);
+            }
+        })
+        .expect("spawn the named location thread");
+    (stop_tx, handle)
+}
+
+/// 🔴 **PARK UNTIL THE STOP SENDER DROPS.** Used on every advisory failure path — no bus, no
+/// GeoClue2, a denied `Start()` — so that the thread's lifetime is uniformly bounded by the stop
+/// sender in every branch. A failure that returned immediately would make `join()` timing depend on
+/// whether the bus happened to be up, which is the kind of conditional hang this whole design is
+/// arranged to avoid.
+fn park(stop_rx: &Receiver<String>) {
+    while stop_rx.recv().is_ok() {}
+}
+
+// ---------------------------------------------------------------------------
+// `#[cfg(feature = "dbus")]` — the client half
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "dbus")]
+mod geoclue {
+    use super::{
+        Fix, PATH_QUEUE_CAPACITY, PUMP_POLL, geoclue_bus_address, offer_path, park, pump,
+    };
+    use crate::core::solar::Location as CoreLocation;
+    use crate::daemon::{self, CoreMsg};
+    use calloop::channel::Sender as ChannelSender;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use zbus::blocking::Connection;
+    use zbus::names::InterfaceName;
+    use zbus::proxy;
+    use zbus::zvariant::{OwnedObjectPath, Value};
+
+    // ── The two proxies ────────────────────────────────────────────────────────────────
+
+    /// 🔴 **`gen_async` IS LEFT AT ITS DEFAULT AND THAT IS LOAD-BEARING.** With `gen_async = false`
+    /// the blocking proxy is named `GeoClueManagerProxy` (`zbus_macros-5.19.0/src/proxy.rs:105`)
+    /// but `#[zbus(object = …)]` looks for `GeoClueClientProxyBlocking` (`proxy.rs:520`), which
+    /// would not exist — a COMPILE failure, not a warning. Do not set `gen_async`, and do not "fix"
+    /// the breakage with `blocking_object`.
+    ///
+    /// 🔴 **`object` INHERITS THE CONNECTION (`builder(&self.0.connection())`, `proxy.rs:618`) BUT
+    /// NOT THE DESTINATION ON A METHOD** — compare the property path, which also emits
+    /// `.destination(…)` (`proxy.rs:791-797`). Harmless while both proxies carry the same
+    /// `default_service` and `.destination(…)` is never overridden on the Manager; do not "tidy"
+    /// that, and do not override the destination.
+    #[proxy(
+        interface = "org.freedesktop.GeoClue2.Manager",
+        default_service = "org.freedesktop.GeoClue2",
+        default_path = "/org/freedesktop/GeoClue2/Manager",
+    )]
+    pub trait GeoClueManager {
+        /// 🔴 F1: GeoClue2 creates on first call from a peer and returns the SAME client
+        /// thereafter. `CreateClient()` would make a new one every time and is wrong here.
+        ///
+        /// The trait method spells the WIRE form (`OwnedObjectPath`); the macro rewrites the return
+        /// type to the client proxy built at the returned path (`proxy.rs:612-645`).
+        #[zbus(object = "GeoClueClient")]
+        fn get_client(&self) -> zbus::Result<OwnedObjectPath>;
+    }
+
+    /// The client, at whatever path `GetClient()` returned.
+    ///
+    /// 🔴 **NO `default_path`, and that is intentional.** The path is the method's return, and
+    /// `build()` fails with `Error::MissingParameter("path")` (`zbus-5.19.0/src/proxy/builder.rs:
+    /// 100`) without one — which is why only the builder is ever used for this trait and `new()`
+    /// never is.
+    ///
+    /// Wire property names are the PascalCase of the Rust method
+    /// (`src/control/mod.rs:347-356` records the `override_state` → `OverrideState` counterexample).
+    /// All six GeoClue2 names here are the plain PascalCase, so no `name = "…"` override is needed —
+    /// and the fixture's introspection assertion is what keeps that true.
+    #[proxy(
+        interface = "org.freedesktop.GeoClue2.Client",
+        default_service = "org.freedesktop.GeoClue2",
+    )]
+    pub trait GeoClueClient {
+        #[zbus(property)]
+        fn desktop_id(&self) -> zbus::Result<String>;
+        #[zbus(property)]
+        fn set_desktop_id(&self, value: &str) -> zbus::Result<()>;
+        #[zbus(property)]
+        fn requested_accuracy_level(&self) -> zbus::Result<u32>;
+        #[zbus(property)]
+        fn set_requested_accuracy_level(&self, value: u32) -> zbus::Result<()>;
+        #[zbus(property)]
+        fn distance_threshold(&self) -> zbus::Result<u32>;
+        #[zbus(property)]
+        fn set_distance_threshold(&self, value: u32) -> zbus::Result<()>;
+        #[zbus(property)]
+        fn time_threshold(&self) -> zbus::Result<u32>;
+        #[zbus(property)]
+        fn set_time_threshold(&self, value: u32) -> zbus::Result<()>;
+        #[zbus(property)]
+        fn location(&self) -> zbus::Result<OwnedObjectPath>;
+        #[zbus(property)]
+        fn active(&self) -> zbus::Result<bool>;
+
+        fn start(&self) -> zbus::Result<()>;
+        fn stop(&self) -> zbus::Result<()>;
+
+        /// 🔴 **THE PARAMETER NAMES BECOME THE ARG-STRUCT FIELDS** (`zbus_macros-5.19.0/src/proxy.rs:
+        /// 1117-1142`), which is why they are `old` and `new` rather than positional — but they are
+        /// **fields, not methods**, so the receiver closure reads `args.new`, not `args.new()`.
+        ///
+        /// 🔴 **THE WIRE FORM IS `oo` — TWO OBJECT PATHS AND NOTHING ELSE.** GeoClue2 does NOT put
+        /// coordinates in this signal: `Latitude`, `Longitude`, `Accuracy` and `Timestamp` are
+        /// properties of the two `org.freedesktop.GeoClue2.Location` objects the paths name, which is
+        /// why the receiver posts a **path** and the reader reads the object. RESEARCH's `oo` claim is
+        /// corroborated by GeoClue's own reference manual
+        /// (`LocationUpdated (o old, o new)`), not merely asserted.
+        ///
+        /// ⚠️ `OwnedObjectPath`, not `ObjectPath<'_>`: the args struct is generic over `'s`, so an
+        /// owned path keeps it `'static` and needs no lifetime plumbing in the receiver closure.
+        #[zbus(signal)]
+        fn location_updated(&self, old: OwnedObjectPath, new: OwnedObjectPath) -> zbus::Result<()>;
+    }
+
+    /// 🔴 **THE MANAGER IS SERVED ON THE SYSTEM BUS, THE CLIENT ON WHATEVER PATH IT RETURNS.** No
+    /// `NewClient(desktop_id)` exists in GeoClue2 and none is invented here.
+    pub const CLIENT_INTERFACE: &str = "org.freedesktop.GeoClue2.Client";
+    pub const LOCATION_INTERFACE: &str = "org.freedesktop.GeoClue2.Location";
+
+    /// 🔴 F1: `DesktopId`'s value is a PROPERTY VALUE, not a method argument. It is the variant
+    /// WITHOUT a `.desktop` suffix, because GeoClue matches it against the installed desktop file's
+    /// basename.
+    pub const DESKTOP_ID: &str = "org.meredian.Meredian";
+
+    /// 🔴 PD-6: this is a CATEGORY, not a radius in metres. GeoClue2's enum is `0 = City`,
+    /// `1 = Neighborhood`, `2 = Street`, `3 = Exact`. F2's correction, in code.
+    pub const REQUESTED_ACCURACY_LEVEL: u32 = 1;
+
+    /// 🔴 `0` IS A DELIBERATE CHOICE, NOT AN OVERSIGHT. Zero metres means "report every fix", which
+    /// is what a scheduler wants — it re-evaluates cheaply and the sanity gates downstream are what
+    /// decide whether a fix is usable.
+    pub const DISTANCE_THRESHOLD_M: u32 = 0;
+
+    /// 🔴 `0` SECONDS IS THE SAME DELIBERATE CHOICE: report every fix rather than one per interval.
+    pub const TIME_THRESHOLD_S: u32 = 0;
+
+    /// The four property NAMES, as constants rather than literals at four call sites.
+    ///
+    /// 🔴 A property name spelled twice is a second thing to change when GeoClue2 renames it, and
+    /// the journal in the fixture asserts these exact spellings — so a divergence cannot be a quiet
+    /// one.
+    pub const DESKTOP_ID_PROPERTY: &str = "DesktopId";
+    pub const REQUESTED_ACCURACY_LEVEL_PROPERTY: &str = "RequestedAccuracyLevel";
+    pub const DISTANCE_THRESHOLD_PROPERTY: &str = "DistanceThreshold";
+    pub const TIME_THRESHOLD_PROPERTY: &str = "TimeThreshold";
+
+    /// 🔴 F4 / D5: **TWO DISTINGUISHABLE CONDITIONS, NEVER DIAGNOSED FROM A MISSING SIGNAL.** A
+    /// `Start()` error is reported with the error's OWN words, because GeoClue2's `AccessDenied`
+    /// carries the agent's explanation and that string is the only place it exists. "Started, no fix
+    /// yet" is **not** an `Err` from here: it is a `Fix`-less success whose `Location` is `/`.
+    #[derive(Debug, PartialEq)]
+    pub enum AcquireError {
+        GetClient(String),
+        SetProperty { property: &'static str, detail: String },
+        Subscribe(String),
+        StartDenied(String),
+    }
+
+    /// 🔴 D5 / F4's other half is a SUCCESSFUL start. A successful acquisition carrying no fix is
+    /// `Acquired`, not `AcquireError::StartDenied`.
+    pub struct Acquired<'p> {
+        pub client: GeoClueClientProxyBlocking<'p>,
+        /// 🔴 **THE GENERATED ITERATOR, NOT A BARE `SignalIterator`.** The plan's sketch says
+        /// `zbus::blocking::proxy::SignalIterator<'p>`, but the `#[zbus(signal)]` declaration makes the
+        /// macro emit a typed newtype — `LocationUpdatedIterator`, whose `Item` is `LocationUpdated` and
+        /// which carries the `.args()` accessor the receiver closure is written against
+        /// (`zbus_macros-5.19.0/src/proxy.rs:1177-1183, 1235-1256`). A bare `SignalIterator`
+        /// would yield a raw `Message` and would have no `.args()` at all. ⚠️ The newtype takes **NO**
+        /// lifetime of its own — the `SignalIterator<'static>` it wraps is what is pinned, and
+        /// `proxy.rs:1237` declares the struct with no generic parameter at all.
+        pub updates: LocationUpdatedIterator,
+    }
+
+    /// D7's connect. The override bus if one is named, else **the system bus** — and there is no
+    /// session fallback, for the reason [`geoclue_bus_address`](super::geoclue_bus_address) gives.
+    pub fn connect() -> zbus::Result<Connection> {
+        match geoclue_bus_address() {
+            // 🔴 `&str`, NOT `String`: `ProxyBuilder::address` wants `A: TryInto<Address>`, and
+            // `Address` implements `TryFrom<&str>` and `From<Transport>` but NOT `From<String>`
+            // (`zbus-5.19.0/src/address/mod.rs:174-182`). The borrow also keeps `geoclue_bus_address`
+            // free of an allocation on the common override path.
+            Some(addr) => zbus::blocking::connection::Builder::address(addr.as_str())?.build(),
+            None => zbus::blocking::connection::Builder::system()?.build(),
+        }
+    }
+
+    /// 🔴 **THE SETTLED SEQUENCE, ONE FUNCTION BODY (PD-3).** The order IS LOCATION-1's, and putting
+    /// it in one body is what makes that order a checkable fact rather than a claim about two
+    /// functions: ordering across two bodies is not a byte offset.
+    ///
+    /// 1. `GetClient` — the client proxy, on the SAME connection (`#[zbus(object)]` inherits it).
+    /// 2. One `Properties` proxy, from the SAME connection, at the client's path.
+    /// 3. Four `Properties.Set` calls, in LOCATION-1's order: `DesktopId`,
+    ///    `RequestedAccuracyLevel`, `DistanceThreshold`, `TimeThreshold`.
+    /// 4. `receive_location_updated` — **before** `Start`, because `receive_signal` performs
+    ///    `conn.add_match(…)` synchronously (`zbus-5.19.0/src/proxy/mod.rs:1156` →
+    ///    `message_stream.rs:134`) and a signal emitted between `Start()` and that round trip is
+    ///    DROPPED by the bus: there is nowhere for it to queue. This order also satisfies a
+    ///    prerequisite for free — for a well-known destination `receive_signal` first does a
+    ///    `GetNameOwner` (`blocking/proxy/mod.rs:281-283`), which succeeds precisely because
+    ///    `GetClient()` already answered.
+    /// 5. `Start`, with its `Result` **INSPECTED**.
+    pub fn acquire_and_start<'p>(conn: &'p Connection) -> Result<Acquired<'p>, AcquireError> {
+        let manager = GeoClueManagerProxyBlocking::builder(conn)
+            .build()
+            .map_err(|e| AcquireError::GetClient(e.to_string()))?;
+        let client = manager
+            .get_client()
+            .map_err(|e| AcquireError::GetClient(e.to_string()))?;
+
+        // 🔴 THE SAME CONNECTION, not a second one. `builder` takes `&Connection` and this is that
+        // connection; nothing below re-derives it.
+        let client_iface = InterfaceName::try_from(CLIENT_INTERFACE).map_err(|e| {
+            AcquireError::SetProperty { property: "InterfaceName", detail: e.to_string() }
+        })?;
+
+        // 🔴 **THE PATH IS COPIED OUT BEFORE THE PROXY IS BUILT, AND THAT IS LOAD-BEARING.** Reading
+        // `client.0.path().as_str()` inline keeps a borrow of `client` alive inside `props`, and
+        // `props` lives until the end of this function — so `client` could not then be moved into
+        // the returned `Acquired` (E0505). The `OwnedObjectPath` ends the borrow at the semicolon.
+        //
+        // 🔴 `client.0` — the blocking proxy is a TUPLE NEWTYPE over the async proxy
+        // (`zbus_macros-5.19.0/src/proxy.rs:398`) and the blocking half exposes `connection()`,
+        // `destination()` and `interface()` but **NOT** `path()`
+        // (`zbus-5.19.0/src/blocking/proxy/mod.rs:135-156`), so the object path is reached through
+        // the inner proxy. `ObjectPath<'p> → OwnedObjectPath` is the widening step
+        // (`zvariant-5.15.0/src/object_path.rs:312`).
+        let client_path: OwnedObjectPath = client.0.path().clone().into();
+
+        let props = zbus::blocking::fdo::PropertiesProxy::builder(conn)
+            .path(client_path)
+            .map_err(|e| AcquireError::GetClient(e.to_string()))?
+            .build()
+            .map_err(|e| AcquireError::GetClient(e.to_string()))?;
+
+        // 🔴 F1 IS THIS LINE: `DesktopId` is a PROPERTY, written after `GetClient`, not an argument
+        // to a constructor that does not exist.
+        set_one(&props, &client_iface, DESKTOP_ID_PROPERTY, Value::from(DESKTOP_ID))?;
+        set_one(
+            &props,
+            &client_iface,
+            REQUESTED_ACCURACY_LEVEL_PROPERTY,
+            Value::from(REQUESTED_ACCURACY_LEVEL),
+        )?;
+        set_one(
+            &props,
+            &client_iface,
+            DISTANCE_THRESHOLD_PROPERTY,
+            Value::from(DISTANCE_THRESHOLD_M),
+        )?;
+        set_one(&props, &client_iface, TIME_THRESHOLD_PROPERTY, Value::from(TIME_THRESHOLD_S))?;
+
+        // 🔴 BEFORE `Start` — see the doc comment above for the mechanism.
+        let updates = client
+            .receive_location_updated()
+            .map_err(|e| AcquireError::Subscribe(e.to_string()))?;
+
+        client.start().map_err(classify_start_error)?;
+
+        Ok(Acquired { client, updates })
+    }
+
+    /// One `Properties.Set`, mapped to a `SetProperty` that NAMES the property — so a failure says
+    /// WHICH one failed, rather than collapsing four possible causes into one string.
+    fn set_one(
+        props: &zbus::blocking::fdo::PropertiesProxy<'_>,
+        iface: &InterfaceName<'_>,
+        property: &'static str,
+        value: Value<'_>,
+    ) -> Result<(), AcquireError> {
+        props
+            .set(iface.clone(), property, value)
+            .map_err(|e| AcquireError::SetProperty { property, detail: e.to_string() })
+    }
+
+    /// 🔴 **D5: THE ERROR'S OWN WORDS ARE THE DIAGNOSIS.** GeoClue2's `AccessDenied` carries the
+    /// agent's explanation (`'meredian' disallowed, no agent for UID 1001`) and it is the ONLY place
+    /// that explanation exists; discarding it turns an actionable error into "something went wrong".
+    ///
+    /// `zbus::Error::MethodError(OwnedErrorName, Option<String>, Message)`
+    /// (`zbus-5.19.0/src/error.rs:40`) is the shape, so a missing message gets a visibly DIFFERENT
+    /// form rather than being flattened onto the same text.
+    fn classify_start_error(err: zbus::Error) -> AcquireError {
+        let words = match &err {
+            zbus::Error::MethodError(name, Some(msg), _) => format!("{name}: {msg}"),
+            zbus::Error::MethodError(name, None, msg) => format!("{name}: <no message> {msg:?}"),
+            other => format!("{other}"),
+        };
+        AcquireError::StartDenied(words)
+    }
+
+    /// 🔴 **LOCATION-3, AND THE FUNCTION'S WHOLE SHAPE IS THE REQUIREMENT.**
+    ///
+    /// `Ok(None)` ⇔ the path is `/` ⇔ "no fix yet" — and the function returns **before any read is
+    /// attempted**, so nothing is parsed from a path that does not exist. Every other path is read
+    /// through `Properties.GetAll` on the SAME connection, and the four fields are extracted through
+    /// their D-Bus types rather than stringly.
+    pub fn read_location(conn: &Connection, new_path: &str) -> Result<Option<Fix>, String> {
+        if new_path == "/" {
+            return Ok(None);
+        }
+        let iface = InterfaceName::try_from(LOCATION_INTERFACE).map_err(|e| e.to_string())?;
+        // 🔴 `ProxyBuilder::path` wants `TryInto<ObjectPath<'static>>` (`zbus-5.19.0/src/proxy/
+        // builder.rs:60`). A `&str` here is NOT `'static`, and the only `From<&ObjectPath<'o>>`
+        // impl (`zvariant-5.15.0/src/object_path.rs:172`) preserves `'o` rather than widening it, so
+        // the borrowed object path cannot be passed either. `OwnedObjectPath` → `ObjectPath<'static>`
+        // (`object_path.rs:294`) is the route that does widen, and it is where the validation error
+        // belongs anyway.
+        let owned = OwnedObjectPath::try_from(new_path).map_err(|e| e.to_string())?;
+        let props = zbus::blocking::fdo::PropertiesProxy::builder(conn)
+            .path(owned)
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())?;
+        let all = props.get_all(iface).map_err(|e| e.to_string())?;
+        Ok(Some(Fix {
+            lat: double_field(&all, "Latitude")?,
+            lon: double_field(&all, "Longitude")?,
+            accuracy_m: double_field(&all, "Accuracy")?,
+            timestamp: timestamp_field(&all, "Timestamp")?,
+        }))
+    }
+
+    /// One `d` out of the `GetAll` map. 🔴 Typed through the `OwnedValue`'s D-Bus type, NOT
+    /// stringly — RESEARCH's Don't-Hand-Roll table names this. A missing key is an `Err` naming the
+    /// key, because 05-02 turns it into a diagnostic and a diagnostic that cannot say which field
+    /// is missing is not one.
+    fn double_field(
+        all: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        key: &str,
+    ) -> Result<f64, String> {
+        let raw = all
+            .get(key)
+            .ok_or_else(|| format!("the location object has no `{key}` property"))?;
+        f64::try_from(raw).map_err(|e| format!("`{key}` is not a double: {e}"))
+    }
+
+    /// `tt` is a D-Bus STRUCT of two int64 — seconds since the epoch, then microseconds. Read as a
+    /// `Structure` and then as the typed pair, never as text.
+    fn timestamp_field(
+        all: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        key: &str,
+    ) -> Result<(u64, u64), String> {
+        let raw = all
+            .get(key)
+            .ok_or_else(|| format!("the location object has no `{key}` property"))?;
+        // 🔴 **DIRECTLY FROM THE `OwnedValue` — NOT VIA A `Structure`.** `zvariant` implements
+        // `TryFrom<OwnedValue>` for tuples (`zvariant-5.15.0/src/structure.rs:366-368`), which is the
+        // typed route and checks both the `(tt)` signature and each field's `t`. There is deliberately
+        // **no** `Structure` intermediate: `Structure<'_>: TryFrom<&OwnedValue>` does not exist (only
+        // `TryFrom<&Value>` at `structure.rs:340`), so reaching for it is a compile error, and the
+        // hand-rolled "read field 0 and field 1" alternative is exactly the stringly-adjacent
+        // extraction RESEARCH's Don't-Hand-Roll table warns against.
+        <(u64, u64)>::try_from(raw.clone())
+            .map_err(|e| format!("`{key}` is not a `(tt)` pair of uint64: {e}"))
+    }
+
+    /// 🔴 **THE WHOLE LOCATION THREAD, AND THE STOP PATH IS ITS FIRST STEP.** Separated from
+    /// [`spawn_location_thread`](super::spawn_location_thread) so the live-bus witnesses can drive
+    /// the REAL assembly — the receiver, the bounded queue, the reader and the drop count — against
+    /// a private bus without mutating the process environment.
+    ///
+    /// Step order is `start_secondary_thread`'s, for its reasons: **stop check, then connect, then
+    /// acquire.** Every failure past the stop check is ADVISORY — it prints, then parks until the
+    /// stop sender drops, because GeoClue is advisory (LOCATION-5) and a machine with no geoclue,
+    /// no agent and no bus must still dim on time.
+    pub fn serve(inward: ChannelSender<CoreMsg>, offset: chrono::FixedOffset, stop_rx: Receiver<String>) {
+        // STEP 1 — the stop check, FIRST and non-blocking.
+        if stop_rx.try_recv().is_ok() {
+            return;
+        }
+
+        let conn = match connect() {
+            Ok(conn) => conn,
+            Err(e) => {
+                advisory(format!("no usable GeoClue bus ({e})"));
+                park(&stop_rx);
+                return;
+            }
+        };
+
+        let acquired = match acquire_and_start(&conn) {
+            Ok(acquired) => acquired,
+            Err(e) => {
+                advisory(format!("could not acquire a GeoClue2 client: {e:?}"));
+                park(&stop_rx);
+                return;
+            }
+        };
+
+        // STEP 3 — the bounded queue (D3) and the receiver, then the pump (D4).
+        let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+            sync_channel(PATH_QUEUE_CAPACITY);
+        // ⚠️ NOT `mut`: the `for` loop takes the iterator BY VALUE, so nothing here needs a mutable
+        // binding. It was `mut` only while the body spelled out `updates.next()`.
+        let updates = acquired.updates;
+        // A SECOND HANDLE ON THE SAME CONNECTION, and it is load-bearing. `Connection: Clone`
+        // shares one socket, so closing this handle closes the socket the receiver is parked on —
+        // which is what makes the receiver's blocked `next()` return and bounds the scope's join.
+        // The main handle cannot be used for that: it is immutably borrowed by `updates`.
+        let closer = conn.clone();
+
+        let report = std::thread::scope(|scope| {
+            // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY**: for each signal, take the `new`
+            // argument and `offer_path` it. No method call, no read, no loop body of its own. A
+            // blocking read here would stall the D-Bus dispatch loop for every client on the bus.
+            let receiver = scope.spawn(move || {
+                let mut dropped = 0usize;
+                // `for`, not `while let … = updates.next()`: clippy's `while_let_on_iterator` fires under the
+                // gate's `-D warnings`, and the `for` is also the honest spelling — this is a loop
+                // over an iterator, not a manual polling protocol.
+                for signal in updates {
+                    // A malformed signal is SKIPPED, not fatal and not propagated: one undecodable
+                    // message must not end the subscription that LOCATION-1's ordering bought.
+                    let Ok(args) = signal.args() else { continue };
+                    // 🔴 `args.new` IS A FIELD, not a method: `zbus_macros` puts the signal's
+                    // parameter names on the args struct (`proxy.rs:1117-1142`). And it is the **`new`**
+                    // path, never `old` and never a hardcoded one — the whole of LOCATION-3.
+                    if !offer_path(&path_tx, args.new.as_str()) {
+                        dropped += 1;
+                    }
+                }
+                dropped
+            });
+
+            // 🔴 `pump` IS THE PARK LOOP — the only one. `read_location` is the ONLY place a
+            // blocking `GetAll` is issued, and it is reached only from this closure.
+            let mut report = pump(
+                path_rx,
+                stop_rx,
+                PUMP_POLL,
+                |path| read_location(&conn, path),
+                |fix| {
+                    // 🔴 THE LOOP'S OWN SENDER, and `send` rather than `try_send` is CORRECT here:
+                    // this is a DIFFERENT channel from D3's bounded path queue — the loop's
+                    // `calloop` channel, which blocks only until the loop drains it. Dropping a fix
+                    // because the loop was busy for a microsecond would be losing data to avoid a
+                    // wait that is bounded by construction.
+                    //
+                    // ⚠️ PD-5: the variant is posted **as it stands today**. `CoreMsg::
+                    // LocationAccepted` is NOT extended here — D6 belongs to 05-02 — and this
+                    // reaches the already-wired engine arm unchanged.
+                    //
+                    // 🔴 AND `on_fix` IS THE ONLY CLOCK READ on this thread: `sample_now(offset)`
+                    // with the offset the loop already sampled, never a second derivation of it.
+                    let _ = inward.send(CoreMsg::LocationAccepted {
+                        location: CoreLocation { lat: fix.lat, lon: fix.lon },
+                        observed: daemon::sample_now(offset),
+                    });
+                },
+            );
+
+            // The pump returned, so a stop arrived. Break the receiver out of its blocked `next()`.
+            // ⚠️ The ORDER is the whole point: without the close below, the join would wait for a
+            // signal that may never arrive — a shutdown that hangs because no GeoClue2 exists.
+            let _ = closer.close();
+            report.dropped = receiver.join().unwrap_or(0);
+            report
+        });
+
+        if report.read_failures > 0 || report.no_fix > 0 {
+            eprintln!(
+                "meredian: the location thread stopped after {} fixes, {} 'no fix yet', \
+                 {} dropped and {} unreadable paths",
+                report.fixes, report.no_fix, report.dropped, report.read_failures
+            );
+        } else {
+            eprintln!(
+                "meredian: the location thread stopped after {} fixes ({} paths dropped)",
+                report.fixes, report.dropped
+            );
+        }
+    }
+
+    /// 🔴 **ADVISORY, NEVER FATAL (LOCATION-5).** A daemon with no geoclue, no agent and no bus must
+    /// still dim on time, so every bus-side failure prints and parks. It is deliberately NOT a
+    /// `panic!` and deliberately NOT `std::process::exit`.
+    fn advisory(detail: impl std::fmt::Display) {
+        eprintln!("meredian: {detail}; the schedule and the fade are unaffected");
+    }
+}
+
+#[cfg(feature = "dbus")]
+pub use geoclue::{
+    AcquireError, Acquired, GeoClueClientProxyBlocking, GeoClueManagerProxyBlocking,
+    LocationUpdated, LocationUpdatedArgs, LocationUpdatedIterator, acquire_and_start, connect,
+    read_location, serve, CLIENT_INTERFACE,
+    DESKTOP_ID, DESKTOP_ID_PROPERTY, DISTANCE_THRESHOLD_M, DISTANCE_THRESHOLD_PROPERTY,
+    LOCATION_INTERFACE, REQUESTED_ACCURACY_LEVEL, REQUESTED_ACCURACY_LEVEL_PROPERTY,
+    TIME_THRESHOLD_PROPERTY, TIME_THRESHOLD_S,
+};

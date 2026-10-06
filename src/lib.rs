@@ -78,3 +78,13 @@ pub mod privacy;
 // the override state machine stays testable in the no-D-Bus closure that `tests/core_boundary.rs`
 // guards, while `--features backend-hyprland` without `dbus` still compiles.
 pub mod control;
+
+// ⚠️ `location` is a NINTH such departure (plan 05-01): LOCATION-1's thread identity and
+// LOCATION-3's GeoClue2 client. A top-level sibling of `core/`, NOT a member — and the load-bearing
+// detail is the same one `control` sets: only its `geoclue` submodule is `#[cfg(feature = "dbus")]`,
+// while `LOCATION_THREAD_NAME`, `GEOCLUE_BUS_ADDRESS_VAR`, `PATH_QUEUE_CAPACITY`, `PUMP_POLL`,
+// `geoclue_bus_address`, `Fix`, `PumpReport`, `offer_path`, `pump`, `park` and
+// `spawn_location_thread` are unconditional. So the bus-address switch and the whole bounded
+// hand-off stay testable in the no-D-Bus closure that `tests/core_boundary.rs` guards, and
+// `--features backend-hyprland` without `dbus` still compiles.
+pub mod location;
