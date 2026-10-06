@@ -63,12 +63,27 @@
 //! bare `Ping` for the always-present periodic fade tick — so "conflating them is a compile error"
 //! survives the substitution.
 //!
-//! ## THREAD 2 IS A SKELETON HERE, AND SAYS SO
+//! ## THREADS 2 AND 3, AND WHAT EACH ONE CARRIES
 //!
-//! LIFECYCLE-1 names a second thread running blocking zbus on a shared session connection. **zbus is
-//! Phase 4.** Adding it now would put `zbus` in `[dependencies]`, which TWO MORE recorded gates
-//! contest (`meredian-ci`'s `BANNED_DEPS` and two needles in `tests/core_boundary.rs`). So thread 2
-//! exists, is named, is started, and parks on a receiver owning nothing.
+//! LIFECYCLE-1 named a second thread running blocking zbus on a shared session connection. When it
+//! was written, **zbus was still Phase 4**, so thread 2 existed, was named, was started, and parked
+//! on a receiver owning nothing.
+//!
+//! **zbus is Phase 5's now**, and this is where that lands:
+//!
+//! - **Thread 2** (`meredian-dbus`) is the **control plane's, and its own alone.** It gained no
+//!   GeoClue work and no new name.
+//! - **Thread 3** (`meredian-geoclue`) carries the GeoClue2 client. It lives in
+//!   `crate::location::LOCATION_THREAD_NAME` — a **sibling** of thread 2's name, never a reuse of it,
+//!   because `tests/control_thread.rs` asserts thread 2's name literally and
+//!   `tests/location_thread.rs` asserts the two differ. One name serving both threads would make
+//!   both assertions vacuous.
+//!
+//! 🔴 **THIS FILE GAINS NO `zbus` SPELLING, AND THAT IS THE POINT.** Every blocking call lives in
+//! `crate::location`, on the location thread's own thread. A `zbus` symbol here would be an
+//! invitation to move one back onto the event loop, which is the failure this whole arrangement
+//! exists to prevent. `tests/core_boundary.rs`'s needles and `meredian-ci`'s banned-dependency list
+//! both still hold.
 //!
 //! ## ONE CLOCK READ PER ITERATION
 //!
@@ -90,6 +105,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::backend::{AdapterError, CtmBackend};
 use crate::{notify, startup_fade};
 use crate::control::{self, Override, Verb};
+use crate::location;
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
 use crate::core::fade::Fade;
 use crate::core::solar::Location;
@@ -964,7 +980,26 @@ pub fn run_code(mut state: AppState) -> u8 {
     // ⚠️ The offset is the ENGINE's, not a second one computed here: `run_code` already samples
     // `state.engine.snapshot().offset`, and a thread that derived its own would be a second source
     // of truth for the same question.
+    // ⚠️ ONE CHANNEL, TWO SENDERS (D2). `_outward` is the sender built at the
+    // `calloop::channel::channel()` line above. `.clone()` on a `ChannelSender` clones the HANDLE,
+    // not the channel, so this is the same channel with a second owner — NOT a second inward path.
+    // `calloop::channel::channel()` MUST NOT appear a second time in this file, and
+    // `tests/location_thread.rs::exactly_one_executable_calloop_channel_serves_core_msgs` proves the
+    // executable count is still exactly one.
+    //
+    // 🔴 THE CLONE IS TAKEN **BEFORE** `start_secondary_thread`, AND THAT IS LOAD-BEARING: that
+    // function takes its sender BY VALUE, so `_outward` is moved into thread 2 and any clone taken
+    // afterwards would be a use-after-move (E0382). Thread 3 gets the clone and thread 2 keeps the
+    // original — which of the two ends up holding the original is immaterial to D2, and both are the
+    // same channel either way.
+    let location_sender = _outward.clone();
     let (_tx2, thread2) = start_secondary_thread(_outward, state.engine.snapshot().offset);
+
+    // Thread 3: the GeoClue2 client, on its own named thread. See the module doc for what each
+    // thread carries and why neither reuses the other's name.
+    // ⚠️ THE ENGINE'S OFFSET AGAIN, for the same reason as thread 2: one sample, threaded through.
+    let (_tx3, thread3) =
+        location::spawn_location_thread(location_sender, state.engine.snapshot().offset);
 
     let mut running = true;
     while running {
@@ -976,8 +1011,16 @@ pub fn run_code(mut state: AppState) -> u8 {
     }
 
     state.shutdown();
+    // 🔴 ORDER IS THE WHOLE POINT. `drop(stop)` must come BEFORE `join()` for BOTH threads:
+    // `tests/control_thread.rs::shutdown_returns_even_while_a_call_is_in_flight` already carries the
+    // message "`join()` did not return after the stop sender was dropped, so the daemon would hang on
+    // shutdown". Joining a thread that is still waiting on its channel is a deadlock, not a slow
+    // shutdown. Thread 3 is no exception — its pump re-checks its stop sender once per poll period,
+    // so the wait is bounded rather than absent, which is why the same discipline applies.
     drop(_tx2);
     let _ = thread2.join();
+    drop(_tx3);
+    let _ = thread3.join();
     0
 }
 

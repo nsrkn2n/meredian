@@ -382,9 +382,28 @@ pub mod dbus_iface {
     /// `04-01`'s plan text has the test call `__zbus_get_interfaces()`. That function does not exist
     /// in zbus 5.19 (measured: `zbus_macros-5.19.0/src/iface.rs` emits `impl Interface` whose
     /// introspection entry point is `fn introspect_to_writer(&self, writer, level)`; there is no
-    /// `__zbus_get_interfaces` in the crate). And `zbus` is an OPTIONAL dependency, not a
-    /// dev-dependency, so an integration test cannot name it — and `04-01` must not add a
-    /// dev-dependency, because that would move the dependency graph the boundary gate measures.
+    /// `__zbus_get_interfaces` in the crate).
+    ///
+    /// 🔴 **`04-01` ALSO SAID SOMETHING HERE THAT WAS FALSE, AND `05-01` FALSIFIED IT.** The original
+    /// clause read: *"`zbus` is an OPTIONAL dependency, not a dev-dependency, so an integration test
+    /// cannot name it — and `04-01` must not add a dev-dependency, because that would move the
+    /// dependency graph the boundary gate measures."* **The "cannot name it" part is wrong.**
+    ///
+    /// The measured truth: `zbus` is an activated **optional `[dependencies]`** entry, and Cargo
+    /// passes `--extern` for every activated dependency to test targets. Two witnesses, both local:
+    ///
+    /// 1. `05-01` names `zbus` from `tests/location_geoclue.rs` — serving a fake GeoClue2 on a
+    ///    private bus through `#[zbus::interface]` — with **no manifest change at all**.
+    /// 2. `target/debug/deps/control_client-*` contains monomorphised
+    ///    `zbus::connection::{impl#1}::request_name_with_flags`,
+    ///    `zbus::object_server::dispatch_method_call_try` and
+    ///    `zbus::connection::start_object_server` — i.e. the test target links and instantiates
+    ///    `zbus` symbols, which is only possible if `--extern zbus` reached it.
+    ///
+    /// ⚠️ **THE SECOND HALF OF THE ORIGINAL REASONING STILL STANDS, AND IS STILL THE REAL ONE:**
+    /// adding a dev-dependency *would* move the dependency graph the boundary gate measures, so
+    /// `Cargo.toml` stays byte-untouched. That is the reason this function exists, and it is a
+    /// different reason from the one `04-01` gave.
     ///
     /// So the introspection happens HERE, where `zbus` is legitimately in scope, and the test parses
     /// the XML this returns. That keeps the assertion honest — the name set it checks is the name set
