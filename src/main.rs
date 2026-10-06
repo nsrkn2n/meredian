@@ -289,6 +289,14 @@ fn hydration_exit_code(e: &meredian::hydration::HydrationError) -> ExitCode {
     }
 }
 
+/// LIFECYCLE-7: the zone-resolution failure → exit-code mapping. The number is OWNED by
+/// `timezone::zone_exit_code` (4) and never re-derived here; the function exists because
+/// `run_loop` may contain no literal exit code at all (asserted by tests/hydration_order.rs)
+/// and an inline conversion there would bypass the mapping exactly like M46-b did.
+fn zone_failure_exit_code(e: &meredian::timezone::ZoneError) -> ExitCode {
+    ExitCode::from(meredian::timezone::zone_exit_code(e))
+}
+
 fn load_and_run_from_defaults() -> ExitCode {
     let cfg = built_in_config();
     if let Some(code) = refuse_or_exit(&detect::ProcEnvironment, &detect::ProcTree) {
@@ -417,6 +425,30 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
 /// ⚠️ **The readiness signal is sent by `daemon::start_after_hydration`, not here.** LIFECYCLE-5 requires
 /// it AFTER hydration completes, so it must not be sent on this path — this function IS the hydration.
 fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
+    // ⚠️ THE OFFSET IS RESOLVED FIRST, BEFORE THE BACKEND IS BUILT, and the position is the point.
+    // Building the backend is the FIRST compositor contact on this path, so a zone failure must be
+    // able to exit before any Wayland connection is opened — that is LIFECYCLE-2's fail-fast-before-
+    // compositor ordering, and it is why the two statements below are in this order rather than
+    // merely both present.
+    //
+    // LIFECYCLE-7: the offset comes from the filesystem resolver (src/timezone.rs) rather than from
+    // a literal. `chrono::Local` is NOT used as the oracle: 03-CONTEXT.md records that it follows
+    // `$TZ` and returns `+00:00` for an EMPTY `TZ` on this machine, which would silently run every
+    // schedule on UTC — the common case. Two clock reads microseconds apart (this one and the
+    // crate's single read inside `sample_now`) are harmless: the offset is hour-granular.
+    // Downstream threading is unchanged — ONE offset binding feeds `sample_now(offset)`, exactly as
+    // the retired Detroit-EDT placeholder did.
+    let offset = match meredian::timezone::resolve_local_offset(chrono::Utc::now()) {
+        Ok(o) => o,
+        Err(e) => {
+            // ⚠️ ONE mapping, ONE return, and the number is not re-derived here: this function may
+            // carry no literal exit code at all, so an inline conversion would bypass the mapping
+            // exactly like M46-b did.
+            eprintln!("meredian: cannot resolve the timezone from /etc/localtime: {e}");
+            return zone_failure_exit_code(&e);
+        }
+    };
+
     // `mut` because hydration drives the BARE `CtmBackend::probe` on it, and a probe is `&mut self`.
     //
     // ⚠️ A backend that cannot even be constructed is the SAME verdict as a backend that reports no
@@ -443,18 +475,11 @@ fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
     // there is exactly one place the journal is written and no way to hand it a different sink
     // mid-sequence.
     //
-    // ⚠️ THE OFFSET IS A NAMED PLACEHOLDER, and the literal is deliberate rather than clever. Plan
-    // 03-07 owns the timezone resolver (`src/timezone.rs`, LIFECYCLE-7) and is a LATER WAVE, so it
-    // cannot have landed here and there is no race to wait on: a partial state would be worse than a
-    // recorded placeholder. `chrono::Local` is NOT used as a stand-in — `03-CONTEXT.md` records that it
-    // follows `$TZ` and returns `+00:00` for an EMPTY `TZ` on this `America/Detroit` machine, which
-    // would silently run every schedule on UTC. The value is read ONCE here and threaded through
-    // `hydrate`, so a second read inside it is impossible by construction.
-    //
-    // 2026-10-04 offset for `America/Detroit` is UTC-4 (EDT). REPLACED by plan 03-07 with a filesystem
-    // resolution; see the SUMMARY for that handoff.
-    let offset = chrono::FixedOffset::west_opt(4 * 3600)
-        .expect("4 * 3600 seconds is a valid whole-hour offset");
+    // ⚠️ THE OFFSET IS THE BINDING RESOLVED AT THE TOP OF THIS FUNCTION, and it is read ONCE there and
+    // threaded through `hydrate`, so a second clock read inside `hydrate` is impossible by
+    // construction. It is bound HERE rather than read here on purpose: the backend build sits between
+    // the two, and the fail-fast ordering argument is stated once, at the top, instead of being
+    // restated after a statement whose position is load-bearing.
     let sample = meredian::daemon::sample_now(offset);
 
     let mut sink = meredian::hydration::JournalSink;
