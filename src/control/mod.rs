@@ -1,4 +1,5 @@
-//! The meredian control surface: CONTROL-1's bus identity and CONTROL-2's fixed method set.
+//! The meredian control surface: CONTROL-1's bus identity and CONTROL-2's fixed method set — four
+//! methods, as amended by the recorded `Off()` correction [`METHOD_NAMES`] carries.
 //!
 //! ## WHY THE OVERRIDE STATE MACHINE IS A PURE FUNCTION
 //!
@@ -76,16 +77,37 @@ pub const BUS_NAME: &str = "org.meredian.Meredian";
 pub const BUS_PATH: &str = "/org/meredian/Meredian";
 pub const IFACE_NAME: &str = "org.meredian.Meredian1";
 
-/// CONTROL-2's fixed method set, as zbus's own wire spelling — MEASURED from the generated
-/// introspection XML, which really does emit `Toggle`, `SetEnabled`, `Status` in PascalCase, not the
-/// Rust snake_case names.
+/// CONTROL-2's fixed method set — FOUR methods now, as zbus's own wire spelling, MEASURED from the
+/// generated introspection XML, which really does emit PascalCase names, not Rust snake_case ones.
+///
+/// ## 🔴 RECORDED AMENDMENT: `Off()` IS THE FOURTH METHOD (CONTROL-2's fourth correction)
+///
+/// This constant read `["Toggle", "SetEnabled", "Status"]` — three — and the third entry's absence
+/// was justified in prose that this plan FALSIFIED. `Off()` joins the set because:
+///
+/// - CONTROL-3's own four verbs are `toggle|on|off|status`, and `off` is one of them. It is not a
+///   new capability invented for the wire; it is an existing user command with no transport.
+/// - CONTROL-5 requires `off-for-now` and `disabled` to be **distinguishable to a user**, and
+///   `04-CONTEXT.md:104` LOCKED the mapping: `off ⇒ if Enabled then Override = OffForNow`. With no
+///   `Off()`, the client sent `SetEnabled(false)` and `apply()` produced `Disabled` — so the
+///   ephemeral state existed in the engine and in the pure table and was unreachable from every
+///   delivered surface (04-VERIFICATION gap 1, live-measured as `Override=u2`).
+/// - ROADMAP exit gate 3 runs `meredian off ; meredian status --json | jq '.override'` and expects
+///   `off-for-now`. That line cannot pass without a transport for the `off` verb.
+///
+/// **WHAT IS STILL FORBIDDEN, UNCHANGED.** `SetStrength` and `SetSchedule` are the *named* methods
+/// CONTROL-2 prohibits, because they would reach adapter internals. `Off()` is a scheduling command
+/// over the same channel `Toggle`/`SetEnabled` already use; it reads and writes the daemon's own
+/// policy and touches nothing an adapter can reach. The prohibition survives the widening, and
+/// `tests/control_interface.rs` still refuses both names — that refusal is the reason widening was
+/// safe, not an oversight it justified.
 ///
 /// ⚠️ `tests/control_interface.rs` does NOT assert against this constant. It collects the names
 /// from the macro's OWN introspection output via [`dbus_iface::interface_xml`] and asserts a whole-set
 /// equality, then separately asserts that this constant agrees with that output. A constant checked
 /// only against itself proves nothing; a constant checked against the real XML is a drift alarm.
 #[cfg(feature = "dbus")]
-pub const METHOD_NAMES: [&str; 3] = ["Toggle", "SetEnabled", "Status"];
+pub const METHOD_NAMES: [&str; 4] = ["Toggle", "SetEnabled", "Status", "Off"];
 
 /// The two property names as the bus spells them, and the one signal name.
 #[cfg(feature = "dbus")]
@@ -288,7 +310,8 @@ pub mod dbus_iface {
             }
         }
 
-        /// One round trip through the loop, for both changing methods. A bounded wait belongs in
+        /// One round trip through the loop, for every CHANGING method (`Toggle`, `Off`,
+        /// `SetEnabled`). A bounded wait belongs in
         /// `04-03`'s `dispatch`; here we only translate a vanished loop into a D-Bus error rather
         /// than panicking in a handler, because a panic in an interface method is a crash of the
         /// whole daemon and a control client must never be able to cause one.
@@ -301,11 +324,29 @@ pub mod dbus_iface {
         }
     }
 
-    /// CONTROL-1 + CONTROL-2. Three methods, two properties, one signal — no more.
+    /// CONTROL-1 + CONTROL-2, AS AMENDED: four methods, two properties, one signal. No `Set*` except
+    /// `SetEnabled`, and no `SetStrength`/`SetSchedule` ever.
     #[zbus::interface(name = "org.meredian.Meredian1", spawn = false)]
     impl<D: ControlDispatch> Meredian<D> {
         async fn toggle(&mut self) -> zbus::fdo::Result<bool> {
             Ok(self.ask(Verb::Toggle, None)?.enabled())
+        }
+
+        /// 🔴 THE FOURTH METHOD, and the one that makes `off-for-now` reachable.
+        ///
+        /// `04-02` deliberately routed the `off` verb to `SetEnabled(false)`, arguing that an
+        /// `Off()` method would put a fourth method on CONTROL-2's interface. **That argument was
+        /// wrong, and this method is the falsification:** `apply(_, Verb::Off, _)` already produced
+        /// `OffForNow` (`mod.rs:172-175`), and with no transport it was dead code on every reachable
+        /// path, so `meredian off` yielded `Disabled` — live-measured `Override=u2`, the exact
+        /// silent substitution CONTROL-5 exists to prevent.
+        ///
+        /// The return is the resulting `Enabled`, matching `toggle`'s convention. ⚠️ That is
+        /// `true` for BOTH `None` and `OffForNow`, so the return value CANNOT distinguish them — the
+        /// `Override` property and `Status()` are where the state is read. It is not a defect: a
+        /// temporary exception does not change the persistent policy.
+        async fn off(&mut self) -> zbus::fdo::Result<bool> {
+            Ok(self.ask(Verb::Off, None)?.enabled())
         }
 
         async fn set_enabled(&mut self, enabled: bool) -> zbus::fdo::Result<()> {

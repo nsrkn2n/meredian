@@ -281,7 +281,11 @@ pub mod bus {
     pub fn method_name(verb: Verb) -> &'static str {
         match verb {
             Verb::Toggle => "Toggle",
-            Verb::SetEnabled | Verb::On | Verb::Off => "SetEnabled",
+            Verb::SetEnabled | Verb::On => "SetEnabled",
+            // 🔴 CONTROL-2's fourth, RECORDED method. `off` gets its own transport because routing
+            // it through `SetEnabled(false)` silently substituted the STANDING override for the
+            // ephemeral one — see `argument_for`.
+            Verb::Off => "Off",
         }
     }
 
@@ -360,14 +364,39 @@ pub mod bus {
 
     /// The wire argument for each verb.
     ///
-    /// ⚠️ `on`/`off` map onto `SetEnabled`, NOT onto separate `On()`/`Off()`
-    /// methods. Adding those would put a fourth method on the interface and
-    /// break CONTROL-2's fixed set of exactly `Toggle`, `SetEnabled`, `Status`.
+    /// ## 🔴 WHY `off` IS ITS OWN METHOD AND NOT `SetEnabled(false)` — CONTROL-2's FOURTH AMENDMENT
+    ///
+    /// The previous body of this comment read:
+    ///
+    /// > ⚠️ `on`/`off` map onto `SetEnabled`, NOT onto separate `On()`/`Off()` methods. Adding those
+    /// > would put a fourth method on the interface and break CONTROL-2's fixed set of exactly
+    /// > `Toggle`, `SetEnabled`, `Status`.
+    ///
+    /// **That is falsified, and it is falsified by behaviour, not by taste.** The mapping was
+    /// load-bearing in a way nobody measured: `SetEnabled(false)` is the STANDING override, so
+    /// `meredian off` produced `Override = Disabled` (live-measured `u 2`) and
+    /// `apply(_, Verb::Off, _) -> OffForNow` — the sole producer of the ephemeral state, and the whole
+    /// content of CONTROL-5's user-facing distinction — was unreachable from every delivered surface.
+    /// `04-CONTEXT.md:104` LOCKS the mapping (`off ⇒ if Enabled then Override = OffForNow`), so the
+    /// argument here contradicted a locked decision rather than interpreting it.
+    ///
+    /// **The amended rule.** `on` still rides `SetEnabled(true)` — it clears an ephemeral override and
+    /// is policy, exactly as before. `off` gets `Off()`, which is **one of CONTROL-3's own four
+    /// verbs** (`toggle|on|off|status`), so it adds no capability: it gives an existing user command
+    /// the transport it never had.
+    ///
+    /// **What is still forbidden, unchanged and still tested.** `SetStrength` and `SetSchedule` — the
+    /// methods that would reach adapter internals — remain refused, and
+    /// `the_client_sends_exactly_the_methods_control_two_declares` still pins their absence. See
+    /// `REQUIREMENTS.md`'s CONTROL-2 block, which carries this as a recorded amendment with its
+    /// forcing function and its ordinal.
+    ///
+    /// ⚠️ `Off` takes NO argument, the same shape as `Toggle`, so `call_verb`'s `None` arm covers it
+    /// and the `-> bool` return deserialises on the existing path.
     fn argument_for(verb: Verb) -> Option<bool> {
         match verb {
-            Verb::Toggle | Verb::SetEnabled => None,
+            Verb::Toggle | Verb::Off | Verb::SetEnabled => None,
             Verb::On => Some(true),
-            Verb::Off => Some(false),
         }
     }
 }

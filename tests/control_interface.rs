@@ -260,12 +260,20 @@ mod method_set {
         strip_xml_comments(&dbus_iface::interface_xml(Inert))
     }
 
+    /// 🔴 FOUR methods now: `Off()` is CONTROL-2's RECORDED fourth, added because `apply(_, Verb::Off,
+    /// _)` produced `OffForNow` from a path no user command could reach.
+    ///
+    /// ⚠️ THE TWO `Set*` REFUSALS BELOW ARE THE POINT, and they are unchanged. CONTROL-2's *named*
+    /// prohibition is on methods that would reach adapter internals, and `Off()` is not one — it is
+    /// a scheduling command over the same channel `Toggle` already uses. Widening the set is exactly
+    /// what makes refusing these two load-bearing rather than decorative, so if someone "tidies" the
+    /// widening by dropping them, the CONTROL-2 boundary stops being witnessed at all.
     #[test]
-    fn the_interface_exposes_exactly_the_three_named_methods() {
+    fn the_interface_exposes_exactly_the_four_named_methods() {
         let mut names = element_names(&introspected(), "method");
         let count = names.len();
         names.sort();
-        let mut want = vec!["SetEnabled", "Status", "Toggle"];
+        let mut want = vec!["Off", "SetEnabled", "Status", "Toggle"];
         want.sort();
 
         // 🔴 PLANTED POSITIVE FIRST. Without it, a collector returning an EMPTY list satisfies
@@ -288,9 +296,12 @@ mod method_set {
             !names.iter().any(|n| n == "SetSchedule"),
             "🔴 CONTROL-2's set is fixed: SetSchedule must not be exposed"
         );
-        assert_eq!(names, want, "🔴 the method set must be EXACTLY Toggle/SetEnabled/Status");
         assert_eq!(
-            count, 3,
+            names, want,
+            "🔴 the method set must be EXACTLY Toggle/SetEnabled/Status/Off"
+        );
+        assert_eq!(
+            count, 4,
             "the method COUNT is part of the contract: an added method must be a deliberate act"
         );
     }

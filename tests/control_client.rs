@@ -210,52 +210,77 @@ fn the_bus_address_variable_is_named_by_one_constant() {
     );
 }
 
-/// 🔴 THE CLIENT SENDS EXACTLY THE METHODS CONTROL-2 DECLARES — no more, no fewer.
-///
-/// Asserted as a whole set against `METHOD_NAMES`, the same constant the daemon's own exported
-/// interface is generated from, so the two cannot drift. A client growing a `SetStrength` call
-/// would satisfy "the methods I declared are all callable" while breaking CONTROL-2.
-#[cfg(feature = "dbus")]
-#[test]
-fn the_client_sends_exactly_the_methods_control_two_declares() {
-    let sent = [
-        method_name(Verb::Toggle),
-        method_name(Verb::SetEnabled),
-        method_name(Verb::On),
-        method_name(Verb::Off),
-    ];
+// 🔴 THE CLIENT SENDS EXACTLY THE METHODS CONTROL-2 DECLARES — no more, no fewer.
+    ///
+    /// Asserted as a whole set against `METHOD_NAMES`, the same constant the daemon's own exported
+    /// interface is generated from, so the two cannot drift. A client growing a `SetStrength` call
+    /// would satisfy "the methods I declared are all callable" while breaking CONTROL-2.
+    ///
+    /// ## 🔴 CONTROL-2's FOURTH METHOD, AND WHY THIS TEST'S ARGUMENT CHANGED WITH IT
+    ///
+    /// The two length asserts below used to read `2` and `3`, and their messages argued that `on`
+    /// and `off` MUST collapse onto two wire methods because an `Off()` would "put a FOURTH method on
+    /// the interface". **That argument was wrong and it cost a requirement.** `SetEnabled(false)` is
+    /// the STANDING override, so collapsing `off` onto it made `meredian off` yield `Disabled`
+    /// (live-measured `Override=u2`) and left `apply(_, Verb::Off, _) -> OffForNow` — CONTROL-5's
+    /// entire user-facing distinction — unreachable from every delivered surface. `Off()` is now a
+    /// recorded method, so three of the four verbs span three wire methods.
+    ///
+    /// **The messages are part of the contract, not decoration.** A `assert_eq!` whose message
+    /// argues for the opposite of the code is the defect this project has been hunted for twice
+    /// over; leaving the old text beside the new number would re-seed it. The amended rule, in both
+    /// messages: `Off` is one of CONTROL-3's OWN four verbs (`toggle|on|off|status`), so widening
+    /// adds no capability — and `SetStrength`/`SetSchedule` remain the prohibition, which is why
+    /// the `METHOD_NAMES` set beside it still refuses both.
+    #[cfg(feature = "dbus")]
+    #[test]
+    fn the_client_sends_exactly_the_methods_control_two_declares() {
+        let sent = [
+            method_name(Verb::Toggle),
+            method_name(Verb::SetEnabled),
+            method_name(Verb::On),
+            method_name(Verb::Off),
+        ];
 
-    let mut declared: Vec<&str> = METHOD_NAMES.to_vec();
-    declared.sort_unstable();
-    declared.dedup();
+        let mut declared: Vec<&str> = METHOD_NAMES.to_vec();
+        declared.sort_unstable();
+        declared.dedup();
 
-    // The three verbs collapse onto two DISTINCT wire methods, so the set is DEDUPED before it is
-    // counted. Counting the raw four entries would assert an impossibility and would pass/fail for
-    // the wrong reason — `["SetEnabled","SetEnabled","SetEnabled","Toggle"]` is not four methods.
-    let mut sent: Vec<&str> = sent.to_vec();
-    sent.sort_unstable();
-    sent.dedup();
+        // Four verbs collapse onto THREE DISTINCT wire methods — `on` shares `SetEnabled` with the
+        // raw `SetEnabled` verb — so the set is DEDUPED before it is counted. Counting the raw four
+        // entries would assert an impossibility and would pass/fail for the wrong reason.
+        let mut sent: Vec<&str> = sent.to_vec();
+        sent.sort_unstable();
+        sent.dedup();
 
-    // `Status` is a method the daemon exposes and the client never needs, so the client's set is
-    // a SUBSET of the declared one — asserted as such, rather than as equality, because demanding
-    // equality would force the client to read status it has no reason to read.
-    assert!(
-        sent.iter().all(|m| declared.contains(m)),
-        "🔴 the client sends {:?}, which is not a subset of the declared methods {declared:?}. A \
-         method the daemon does not export would fail at runtime, on a keybind press.",
-        sent
-    );
-    assert_eq!(
-        sent.len(),
-        2,
-        "🔴 three verbs (`toggle`, `on`, `off`) must collapse onto TWO wire methods: `on`/`off` \
-         both map to `SetEnabled`. Adding an `On()`/`Off()` method would put a FOURTH method on the \
-         interface and break CONTROL-2's fixed set of exactly Toggle, SetEnabled, Status. Found \
-         {} distinct method(s): {sent:?}",
-        sent.len()
-    );
-    assert_eq!(declared.len(), 3, "🔴 CONTROL-2 fixes the interface at exactly three methods.");
-}
+        // `Status` is a method the daemon exposes and the client never needs, so the client's set is
+        // a SUBSET of the declared one — asserted as such, rather than as equality, because demanding
+        // equality would force the client to read status it has no reason to read. (Task 2 adds the
+        // `Status()` reader for `status --json`; the subset assertion stays the weaker, correct shape.)
+        assert!(
+            sent.iter().all(|m| declared.contains(m)),
+            "🔴 the client sends {:?}, which is not a subset of the declared methods {declared:?}. A \
+             method the daemon does not export would fail at runtime, on a keybind press.",
+            sent
+        );
+        assert_eq!(
+            sent.len(),
+            3,
+            "🔴 three of the four CONTROL-3 verbs span THREE wire methods: `Toggle`, `SetEnabled` (on \
+             behalf of `on`) and `Off`. `Off` is one of CONTROL-3's OWN verbs (`toggle|on|off|status`), \
+             not a new capability — it exists because collapsing `off` onto `SetEnabled(false)` yielded \
+             the STANDING override `Disabled` and made `off-for-now` unreachable. CONTROL-2's \
+             prohibition is on `SetStrength`/`SetSchedule`, which must never appear here. Found {} \
+             distinct method(s): {sent:?}",
+            sent.len()
+        );
+        assert_eq!(
+            declared.len(),
+            4,
+            "🔴 CONTROL-2's interface is exactly four methods (Toggle, SetEnabled, Status, Off) after \
+             its RECORDED fourth amendment. A fifth must be a deliberate, recorded act."
+        );
+    }
 
 // ---------------------------------------------------------------------------
 // CONTROL-8's keybind string, and the sysexits usage code
