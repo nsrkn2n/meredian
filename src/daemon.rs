@@ -822,19 +822,87 @@ pub fn serve_control_plane(
     inward: ChannelSender<CoreMsg>,
     offset: chrono::FixedOffset,
 ) -> Option<zbus::blocking::Connection> {
+    // 🔴 TWO LINES, AND THE PRODUCTION PATH IS EXACTLY TODAY'S. `session()` is zbus's own
+    // resolution of `DBUS_SESSION_BUS_ADDRESS`, and handing the builder to the shared body leaves
+    // every link of the chain — `serve_at`, `name`, `build`, and `and_then` at each — untouched.
+    // The alternative, an `Option<&str>` address parameter here, would put a test-only concept
+    // ("maybe use this address") into the function every production boot goes through.
+    match zbus::blocking::connection::Builder::session() {
+        Ok(builder) => serve_control_plane_on(inward, offset, builder),
+        Err(e) => {
+            report_bus_failure(&e);
+            None
+        }
+    }
+}
+
+/// 🔴 THE EXPLICIT-ADDRESS SEAM: SERVE THE CONTROL PLANE ON A NAMED BUS.
+///
+/// ## WHY AN ARGUMENT AND NOT AN ENVIRONMENT VARIABLE
+///
+/// Same intent as `MEREDIAN_GEOCLUE_BUS_ADDRESS` (`src/location.rs:65`) and a much smaller diff:
+/// **no new env var, no new const, no process-global state.** `tests/control_cli.rs` hands a
+/// test-owned `dbus-daemon`'s address straight in, and the address reaches the CLI subprocesses as
+/// `.env(...)` on THEIR spawn. Nothing in the test process is mutated.
+///
+/// 🔴 WHY A `set_var` SEAM WOULD HAVE BEEN WRONG HERE. `04-06` adds `tests/control_signals.rs`,
+/// which runs several bus tests in PARALLEL inside one test binary. `DBUS_SESSION_BUS_ADDRESS` is
+/// process-global: two tests setting it differently race, and whichever lost would silently probe the
+/// other's bus. That is not a flake you can reproduce, it is a test that asserts about a stranger's
+/// daemon. An argument cannot race.
+///
+/// The failure posture is IDENTICAL to [`serve_control_plane`], deliberately: a bad address prints
+/// and returns `None`, because M101's contract — "a machine with no session bus must still dim on
+/// time" — is about the daemon surviving, not about which address it failed on.
+#[cfg(feature = "dbus")]
+pub fn serve_control_plane_at(
+    inward: ChannelSender<CoreMsg>,
+    offset: chrono::FixedOffset,
+    bus_address: &str,
+) -> Option<zbus::blocking::Connection> {
+    match zbus::blocking::connection::Builder::address(bus_address) {
+        Ok(builder) => serve_control_plane_on(inward, offset, builder),
+        Err(e) => {
+            report_bus_failure(&e);
+            None
+        }
+    }
+}
+
+/// The ONE body both entry points share: register the interface, claim the name, build.
+///
+/// ⚠️ The chain and its `and_then`s are load-bearing and unchanged — see the note on
+/// [`serve_control_plane`] about `serve_at` being fallible and about interfaces having to be
+/// advertised before the name is claimed.
+#[cfg(feature = "dbus")]
+fn serve_control_plane_on(
+    inward: ChannelSender<CoreMsg>,
+    offset: chrono::FixedOffset,
+    builder: zbus::blocking::connection::Builder<'_>,
+) -> Option<zbus::blocking::Connection> {
     let plane = control::dbus_iface::Meredian::new(ControlPlane::new(inward, offset));
-    match zbus::blocking::connection::Builder::session()
-        .and_then(|b| b.serve_at(control::BUS_PATH, plane))
+    match builder
+        .serve_at(control::BUS_PATH, plane)
         .and_then(|b| b.name(control::BUS_NAME))
         .and_then(|b| b.build())
     {
         Ok(connection) => Some(connection),
         Err(e) => {
-            eprintln!("meredian: no session bus, so `meredian toggle|on|off|status` will not work");
-            eprintln!("meredian: ({e}) — the schedule and the fade are unaffected");
+            report_bus_failure(&e);
             None
         }
     }
+}
+
+/// 🔴 ONE place that reports a bus failure, so both entry points say the SAME words.
+///
+/// Before this existed the message lived inline in `serve_control_plane`'s error arm; duplicating
+/// it would make the two entry points able to drift into saying different things about the same
+/// failure, which is how a user ends up looking for a daemon that is serving fine.
+#[cfg(feature = "dbus")]
+fn report_bus_failure(e: &zbus::Error) {
+    eprintln!("meredian: no session bus, so `meredian toggle|on|off|status` will not work");
+    eprintln!("meredian: ({e}) — the schedule and the fade are unaffected");
 }
 
 /// 🔴 D2's BOUNDED WAIT, and it is a CEILING, never a target.
