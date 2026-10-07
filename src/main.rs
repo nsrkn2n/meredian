@@ -40,6 +40,9 @@ const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-
                        meredian probe --registry-dump      list wl_registry and report whether\n\
                                                            hyprland_ctm_control_manager_v1 is there\n\
                        meredian status                     report capability, write path and CTM verdict\n\
+                       meredian status [--json]            the DAEMON's control state as one JSON line:\n\
+                                                           enabled, override, t, transitioning,\n\
+                                                           next_transition — needs a daemon, not a display\n\
                        meredian run [--config <path>]      run the daemon: fade on the schedule\n\
                        meredian reset [--quiet]            destroy the CTM manager and leave identity\n\
                        meredian check-session              ExecCondition self-check: is there a session?\n\
@@ -761,6 +764,20 @@ fn chosen_capability(detection: &detect::Detection) -> ChosenCapability {
 // `meredian status` — BACKEND-2's second named reporting surface
 // ---------------------------------------------------------------------------
 
+/// The `status` flags this function has not already consumed.
+///
+/// ⚠️ It removes exactly ONE flag, `--json`, and nothing else. Passing `--json` through to
+/// `control::client::status_json` would make the client's own `parse_args` reject it as an unknown
+/// flag and exit 64, so the flag has to be consumed HERE, by the dispatch table that decided to
+/// branch on it. Removing a named flag rather than "the flag we happened to branch on" keeps the
+/// two in agreement: `run_status` matched `--json` and `status_rest` removes `--json`.
+fn status_rest(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    args.iter()
+        .filter(|a| a.to_str() != Some("--json"))
+        .cloned()
+        .collect()
+}
+
 /// A REPORTING surface: it grades nothing, writes nothing, and touches no reconciliation path.
 ///
 /// It reuses [`wayland_env_present`] and [`exit_for`] verbatim rather than re-implementing either,
@@ -771,15 +788,33 @@ fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
     // (2), never a config error (4).
     let flags: Vec<String> = args.iter().filter_map(|a| a.to_str().map(str::to_string)).collect();
     for flag in &flags {
-        if flag != "--help" && flag != "-h" {
+        if flag != "--help" && flag != "-h" && flag != "--json" {
             eprintln!("meredian status: unknown flag `{flag}`");
             eprint!("{USAGE}");
             return ExitCode::from(2);
         }
     }
     if flags.iter().any(|f| f == "--help" || f == "-h") {
-        println!("usage: meredian status");
+        println!("usage: meredian status [--json]");
         return ExitCode::SUCCESS;
+    }
+
+    // 🔴 `--json` RETURNS HERE, BETWEEN THE HELP CHECK AND THE WAYLAND GATE. The position is the
+    // whole feature and both neighbours are load-bearing:
+    //
+    //   * ABOVE the help check would make `meredian status --json --help` print a JSON read error
+    //     instead of the usage line, so the flag's own documentation would be unreachable.
+    //   * BELOW the `wayland_env_present()` gate would make `status --json` exit 4 on a host with
+    //     no Wayland session — a headless box, an SSH shell, a container — and never reach the bus
+    //     at all. The state being reported belongs to the DAEMON; the compositor has no say in it.
+    //
+    // ⚠️ IT IS A PURE D-Bus CLIENT AND NOTHING ELSE. No `adapters::`, no `graded_probe()`, no
+    // `detect::` — CONTROL-3's amended boundary names `status`, and
+    // `the_json_branch_of_status_reaches_no_adapter` witnesses the shape with a planted positive.
+    // Everything below this point is BACKEND-2's capability report, untouched, and its seven tests
+    // in `tests/status_cli.rs` are the regression witness that this branch did not eat it.
+    if flags.iter().any(|f| f == "--json") {
+        return ExitCode::from(control::client::status_json(&status_rest(args)));
     }
 
     // The SAME environment gate `run_probe` uses, with the same wording and the same code. Keyed on

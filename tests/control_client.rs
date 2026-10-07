@@ -105,19 +105,27 @@ fn a_positive_control_proves_the_taxonomy_is_real() {
 /// behavioural test could therefore never see steps 2 and 4 and would pass on any ordering. The
 /// only honest witness is to read the order out of the source.
 ///
-/// ⚠️ Each marker is matched in its CALL-SITE shape (`match name(…) {`) rather than by bare name.
-/// The bare name appears twice for most steps — once at the `fn` definition and once at the call —
-/// so a bare-name search could be satisfied by the definition, which is always earlier in the file
-/// and would make the ordering assertion vacuously true. Pinning the `match ` prefix, and asserting
-/// each marker occurs EXACTLY ONCE, removes both escapes.
+/// ⚠️ Each marker is matched in its CALL-SITE shape rather than by bare name. The bare name appears
+/// at the `fn` definition too — which is always earlier in the file and would make the ordering
+/// assertion vacuously true — so two of the four markers carry their binding (`let addr = …`,
+/// `let conn = …`) and the other two are `match name(…) {` calls. Pinning the call-site shape, and
+/// asserting each marker occurs EXACTLY once, removes both escapes.
+///
+/// 🔴 AND THE MARKERS MOVED WITH THE CODE ON PURPOSE. This ladder was lifted out of
+/// `probe_and_call` so `status_json` could reach the bus without re-implementing it, and clippy's
+/// `question_mark` then rewrote the two fallible bindings as `?`. The alternative was an
+/// `#[allow(clippy::question_mark)]` on the function — which would have suppressed the lint for
+/// the crate and hidden the next real occurrence, the exact trade this file's own comments argue
+/// against. What the test witnesses is ORDER and UNIQUENESS, not the presence of a `match`
+/// keyword, so tracking the code is correct; a duplicated ladder would still make the count 2.
 #[cfg(feature = "dbus")]
 #[test]
 fn probe_order_is_the_contract() {
     let src = include_str!("../src/control/client.rs");
 
     let markers = [
-        "match read_bus_address() {",
-        "match open_connection(&addr) {",
+        "let addr = read_bus_address()?",
+        "let conn = open_connection(&addr)?",
         "match ask_name_has_owner(&conn) {",
         "match call_verb(&conn, verb, arg) {",
     ];
@@ -508,12 +516,12 @@ fn no_arm_of_a_control_verb_reaches_an_adapter() {
     let needle = format!("{}::", "adapters");
     let main_rs = include_str!("../src/main.rs");
 
-    // The three verbs CONTROL-3 names that exist as CLI arms. ⚠️ The requirement text also
-    // names `status [--json]`, which is deliberately NOT an arm: `meredian status` already
-    // exists as BACKEND-2's capability report and is pinned by `tests/probe_cli.rs`, while
-    // CONTROL-2's `Status()` is a D-Bus METHOD with a different question. Adding a state
-    // subcommand would break a ticked requirement to satisfy a wording that 04-02's D1
-    // decision had already resolved.
+    // 🔴 CONTROL-3 names FOUR verbs, and all four now have arms in `main.rs`. `toggle`, `on` and
+    // `off` are `run_verb` dispatches; `status` is `run_status`, which existed before this phase as
+    // BACKEND-2's capability report and now ALSO carries the `--json` control reader. The first
+    // three are checked arm-by-arm below; the fourth is checked by its own test,
+    // `the_json_branch_of_status_reaches_no_adapter`, because its adapter-free region is not a
+    // whole arm — the arm contains BACKEND-2's report, which legitimately reaches adapters.
     let arms = ["toggle", "on", "off"];
 
     for verb in arms {
@@ -544,6 +552,489 @@ fn no_arm_of_a_control_verb_reaches_an_adapter() {
         "🔴 THE MATCHER IS BROKEN: an adapter reference planted inside a real control arm was \
          not detected, so the zero-hit assertions above are vacuous."
     );
+}
+
+/// 🔴 THE FOURTH VERB: `--json` IS A CONTROL PATH AND MAY NOT REACH AN ADAPTER.
+///
+/// ## WHAT THE DOC BLOCK ABOVE USED TO SAY, AND WHY IT IS REPLACED RATHER THAN LEFT
+///
+/// `no_arm_of_a_control_verb_reaches_an_adapter` used to carry this paragraph:
+///
+/// > The requirement text also names `status [--json]`, which is deliberately NOT an arm …
+/// > Adding a state subcommand would break a ticked requirement to satisfy a wording that 04-02's
+/// > D1 decision had already resolved.
+///
+/// **That paragraph is now false, and the history is kept rather than deleted.** 04-02's D1 was a
+/// real decision — `meredian status` already existed as BACKEND-2's capability report, and
+/// CONTROL-2's `Status()` is a D-Bus *method* asking a different question — so declining a second,
+/// colliding subcommand was sensible *then*. What D1 could not do was amend the ROADMAP gates that
+/// still assumed the reader, and it did not try. `04-VERIFICATION` gap 2 is the bill for that:
+/// `meredian status --json` exited 2 with `unknown flag --json`, and ROADMAP criterion 6 and exit
+/// gate 3 could not be run at all. This branch is 04-05 closing that gap, and the paragraph is
+/// replaced because a comment arguing against code that now exists is the defect this project has
+/// been hunted for twice over.
+///
+/// ## WHY THE REGION IS THE BRANCH AND NOT THE ARM
+///
+/// `status`'s arm legitimately reaches adapters — `graded_probe()` is BACKEND-2's whole job — so
+/// "the arm is adapter-free" is false and asserting it would be a test that cannot pass, which is
+/// worse than no test. The claim CONTROL-3's amendment actually makes is about the `--json` control
+/// PATH, so that is the region extracted.
+///
+/// ⚠️ BALANCED-PAREN EXTRACTION, AND WHY THE BRANCH IS WRITTEN AS ONE CALL. `arm_text` stops at the
+/// first balanced `(...)`, which is correct for `Some("toggle") => …` and WRONG for a branch body
+/// containing `()` before its payload: a `let` line with a function call would terminate the scan
+/// early and leave the `return` line — the actual control path — unexamined. So the `--json` branch
+/// is written as a single call, which makes the first balanced group the whole body. If that shape
+/// ever changes, the planted positive below fails and says so, rather than the zero-hit assertion
+/// passing on a truncated slice.
+#[test]
+fn the_json_branch_of_status_reaches_no_adapter() {
+    let needle = format!("{}::", "adapters");
+    let main_rs = include_str!("../src/main.rs");
+
+    let region = arm_text(main_rs, "if flags.iter().any(|f| f == \"--json\") {");
+    let hits = region.matches(&needle).count();
+    assert_eq!(
+        hits,
+        0,
+        "🔴 CONTROL-3 names `status [--json]` as a thin D-Bus client, so the `--json` branch must \
+         reach no adapter code — but it carries {hits} adapter reference(s). A state reader that can \
+         touch the compositor fails on exactly the headless host it exists to serve."
+    );
+
+    // 🔴 THE PLANTED POSITIVE, IN THE `--json` BRANCH. Same job as the one above and for the same
+    // reason: an extraction that silently returned a short or empty slice would satisfy the
+    // zero-hit assertion perfectly. This proves the slice reaches the branch's real code.
+    let planted = region.replace(
+        "ExitCode::from(",
+        "let _ = meredian::adapters::inspect; ExitCode::from(",
+    );
+    assert_ne!(
+        planted, region,
+        "🔴 THE PLANTING FAILED: the `--json` branch no longer contains `ExitCode::from(`, so the \
+         planted positive cannot be injected and this test proves nothing. If the branch was \
+         restructured, re-key this test's marker — and check that a single-call body is still what \
+         the balanced-paren extractor needs."
+    );
+    assert!(
+        planted.matches(&needle).count() > 0,
+        "🔴 THE MATCHER IS BROKEN: an adapter reference planted inside the real `--json` branch was \
+         not detected, so the zero-hit assertion above is vacuous."
+    );
+
+    // 🔴 AND THE BOUNDARY IS NOT VACUOUS EITHER: the same needle must find adapter references in
+    // the arm this branch lives in, or "zero hits in the branch" could mean "the needle is dead".
+    let whole_file = main_rs.matches(&needle).count();
+    assert!(
+        whole_file > 0,
+        "🔴 THE MATCHER IS BROKEN, NOT THE CODE: the same assembled needle finds {whole_file} \
+         occurrence(s) in main.rs, which is expected to have them."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `meredian status --json` — the CLI half of the daemon's state document
+// ---------------------------------------------------------------------------
+//
+// `render_status_json` is PURE: no bus, no environment, no clock. That is what makes the five-key
+// shape, the `"off-for-now"` spelling, the `"unknown"` fallback and the `null` next-transition
+// testable on a machine with no session bus at all — the same reason this file's exit taxonomy is
+// a classifier rather than a transport.
+
+#[cfg(feature = "dbus")]
+mod status_json_shape {
+    use std::collections::HashMap;
+    use zbus::zvariant::OwnedValue;
+
+    /// A `Status()` reply assembled the way `dbus_iface::status` builds one.
+    ///
+    /// ⚠️ `next_transition` is `OwnedValue::from(0_i64)`, NOT a typed `Optional`. That is not a
+    /// shortcut: `zvariant`'s `Optional<T>` has no wire form of its own and serialises `None` as the
+    /// DEFAULT `T`, so what actually crosses the bus for "no next transition" IS the integer `0`.
+    /// Building the fixture any other way would test a value the daemon never sends.
+    fn reply(enabled: bool, override_u: u32, t: f64, transitioning: bool, next: i64) -> HashMap<String, OwnedValue> {
+        let mut map = HashMap::new();
+        map.insert("enabled".to_string(), OwnedValue::from(enabled));
+        map.insert("override".to_string(), OwnedValue::from(override_u));
+        map.insert("t".to_string(), OwnedValue::from(t));
+        map.insert("transitioning".to_string(), OwnedValue::from(transitioning));
+        map.insert("next_transition".to_string(), OwnedValue::from(next));
+        map
+    }
+
+    /// 🔴 THE WHOLE DOCUMENT, AS A GOLDEN LINE — KEYS, VALUES, ORDER AND COMPACTNESS AT ONCE.
+    ///
+    /// ## ⚠️ WHY THE ORDER IS READ FROM THE RAW STRING AND NOT FROM A RE-PARSE
+    ///
+    /// This test first read the key order back out of `serde_json::from_str::<Value>`, and it
+    /// **FAILED on code that was already correct**: `serde_json::Map` is a `BTreeMap` on this
+    /// build, so re-parsing SORTS the keys into `enabled, next_transition, override, t,
+    /// transitioning`. The emitted line was in `STATUS_KEYS` order the whole time — the parser ate
+    /// the evidence. A test that re-parses to check ORDER is structurally incapable of checking
+    /// order on this dependency configuration.
+    ///
+    /// So the contract is asserted on the RAW LINE. `04-CONTEXT.md:112-117` shows the document with
+    /// its keys in `STATUS_KEYS` order, and an alphabetical rendering would be valid JSON that `jq`
+    /// reads identically — so no gate would ever notice, while the shape silently contradicted the
+    /// document it came from.
+    ///
+    /// 🔴 IT IS ALSO THE DRIFT ALARM for the renderer's own field list. `StatusDocument` restates
+    /// `STATUS_KEYS`; a sixth field or a reordered one makes this red rather than a silent interface
+    /// change. The rendered line is COMPACT (no spaces) because `status --json | jq` is a
+    /// line-oriented pipe, and a pretty-printed document would break every such reader.
+    #[test]
+    fn the_document_is_exactly_the_five_status_keys_in_status_keys_order() {
+        let text = meredian::control::client::render_status_json(&reply(true, 1, 0.73, true, 0));
+        assert_eq!(
+            text,
+            r#"{"enabled":true,"override":"off-for-now","t":0.73,"transitioning":true,"next_transition":null}"#,
+            "🔴 `status --json` must emit exactly STATUS_KEYS, in that order, with `override` as the \
+             human-readable string and a compact one-line body. Got: {text}"
+        );
+
+        // 🔴 THE PLANTED POSITIVE, ON THE SAME LINE. An empty document `{}` would satisfy a
+        // "contains no unexpected keys" check vacuously; it cannot satisfy this one.
+        assert!(
+            text.contains("\"override\":"),
+            "🔴 the rendered document must carry `override`; got {text}"
+        );
+
+        // And the ORDER claim stated separately, as the key NAMES in order of appearance, so a
+        // failure names which key moved rather than printing two whole documents to be diffed.
+        let order: Vec<&str> = ["\"enabled\":", "\"override\":", "\"t\":", "\"transitioning\":", "\"next_transition\":"]
+            .into_iter()
+            .collect();
+        let mut previous = 0usize;
+        for key in order {
+            let at = text.find(key).unwrap_or_else(|| panic!("🔴 {key} is missing from {text}"));
+            assert!(
+                at > previous,
+                "🔴 the keys are out of STATUS_KEYS order in the rendered line: {key} sits at {at}, \
+                 not after {previous}. Got: {text}"
+            );
+            previous = at;
+        }
+    }
+
+    /// The document is VALID JSON, and `jq`-shaped access to `override` works on the raw line.
+    ///
+    /// ⚠️ Separate from the golden-line test because it answers a different question: not "is the
+    /// text right" but "can a machine reader consume it" — which is what `jq '.override'` in
+    /// ROADMAP exit gate 3 actually does.
+    #[test]
+    fn the_line_is_valid_json_a_parser_can_read_the_override_key_from() {
+        let text = meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 0));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).expect("🔴 the renderer must emit VALID JSON, not a Debug print");
+        assert_eq!(
+            parsed["override"].as_str(),
+            Some("off-for-now"),
+            "🔴 `jq '.override'` must find the key by that exact name. Got: {text}"
+        );
+        assert_eq!(
+            parsed["next_transition"].as_str(),
+            None,
+            "🔴 with Optional::None the value is JSON null, so a reader sees absence rather than a \
+             string. Got: {text}"
+        );
+    }
+
+    /// `override` is a HUMAN-READABLE STRING, and `off-for-now` is spelled exactly that way.
+    ///
+    /// 🔴 ROADMAP exit gate 3 compares against the literal `off-for-now`, so the spelling IS the
+    /// contract — `"off_for_now"`, `"OffForNow"` or `"1"` would all be a failed gate while the
+    /// document stayed structurally perfect. All three states are enumerated rather than only the
+    /// one the gate happens to name.
+    #[test]
+    fn override_is_the_human_readable_string_for_every_state() {
+        for (u, expected) in [(0_u32, "none"), (1, "off-for-now"), (2, "disabled")] {
+            let text = meredian::control::client::render_status_json(&reply(true, u, 0.0, false, 0));
+            let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+            assert_eq!(
+                parsed["override"].as_str(),
+                Some(expected),
+                "🔴 Override::from_u({u}) must serialise as {expected:?} — 04-CONTEXT:112-117 fixes \
+                 the spelling and exit gate 3 greps for it literally. Document was {text}"
+            );
+            // ⚠️ NOT the number. A document that emitted the wire `u` would satisfy "there is an
+            // override field" while making the stable public API unreadable to the thing that
+            // needs it — the gate line itself.
+            assert_ne!(
+                parsed["override"].as_u64(),
+                Some(u64::from(u)),
+                "🔴 `override` must be the human-readable string, not the wire integer {u}"
+            );
+        }
+    }
+
+    /// 🔴 AN UNRECOGNISED `Override` VALUE IS `"unknown"` AND MUST NOT READ AS "RUNNING".
+    ///
+    /// `04-CONTEXT.md:125-127` is the forward-compat rule, and it has two halves: treat the value
+    /// as unknown, and **must not assume the schedule is running**. `7` is a state a future daemon
+    /// could add; a client that read it as `off-for-now`, or silently defaulted it to `none`,
+    /// would be asserting a schedule state it was never told.
+    #[test]
+    fn an_unrecognised_override_value_reads_unknown_not_running() {
+        let text = meredian::control::client::render_status_json(&reply(true, 7, 0.0, false, 0));
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(
+            parsed["override"].as_str(),
+            Some("unknown"),
+            "🔴 an Override value outside 0..=2 is UNKNOWN (04-CONTEXT:125-127). Defaulting it to \
+             `none` would tell a client the schedule owns the tint when nobody said so. Got {text}"
+        );
+        assert_ne!(
+            parsed["override"].as_str(),
+            Some("none"),
+            "🔴 `unknown` must not degrade to `none`: that is the exact silent-substitution defect \
+             04-VERIFICATION found when `meredian off` yielded `disabled`."
+        );
+    }
+
+    /// `next_transition` is an RFC3339 string when there is one, and JSON `null` when there is not.
+    ///
+    /// 🔴 The `null` half is the one that needed measuring: `zvariant`'s `Optional::<i64>::from
+    /// (None)` crosses the wire as the integer `0`, so a renderer that did not special-case `0`
+    /// would print `1970-01-01T00:00:00Z` — a real timestamp naming a transition that does not
+    /// exist. Both halves are asserted here, and the `null` case is the one the daemon actually
+    /// produces today.
+    #[test]
+    fn next_transition_is_a_timestamp_or_json_null_never_1970() {
+        let absent =
+            meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 0));
+        let parsed: serde_json::Value = serde_json::from_str(&absent).expect("valid JSON");
+        assert!(
+            parsed["next_transition"].is_null(),
+            "🔴 `next_transition` must be JSON null when the daemon reports Optional::None. Got \
+             {absent} — and note that a rendered `1970-01-01T00:00:00Z` would be a plausible-looking \
+             timestamp for a transition that does not exist."
+        );
+
+        let present = meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 1_790_000_000));
+        let parsed: serde_json::Value = serde_json::from_str(&present).expect("valid JSON");
+        assert_eq!(
+            parsed["next_transition"].as_str(),
+            Some("2026-09-21T14:13:20+00:00"),
+            "🔴 a real unix instant must render as RFC3339 UTC, so a consumer can parse it without \
+             knowing the epoch. Got {present}"
+        );
+    }
+
+    /// `enabled`, `t` and `transitioning` pass through with the daemon's own values.
+    ///
+    /// ⚠️ `t` is TRANSITION-LOCAL progress (`0.0`→`1.0` across one fade), not an applied-tint
+    /// fraction — `src/control/mod.rs`'s `StatusReport` doc is the authority. This test pins the
+    /// pass-through so a future "helpful" remap cannot quietly redefine it; the meaning is asserted
+    /// there, not here.
+    #[test]
+    fn the_informational_keys_pass_through_unchanged() {
+        let text = meredian::control::client::render_status_json(&reply(false, 2, 0.42, true, 0));
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(parsed["enabled"].as_bool(), Some(false), "enabled must pass through: {text}");
+        assert_eq!(
+            parsed["transitioning"].as_bool(),
+            Some(true),
+            "transitioning must pass through: {text}"
+        );
+        assert_eq!(
+            parsed["t"].as_f64(),
+            Some(0.42),
+            "🔴 `t` is transition-local progress and must be emitted verbatim; a remap would \
+             redefine a field 04-CONTEXT:140-143 defines precisely. Got {text}"
+        );
+    }
+}
+
+#[cfg(feature = "dbus")]
+mod daemonless_status_json {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    /// A private `dbus-daemon`, killed and reaped on `Drop`. Copied from
+    /// `tests/location_geoclue.rs:93-140` rather than shared: two integration-test files are two
+    /// separate crates, so sharing would mean a `tests/common/` module — a new shared-harness
+    /// convention this plan does not get to introduce. Thirty lines of duplication is cheaper than
+    /// that, and the copy is named so the alternative is discoverable.
+    struct PrivateBus {
+        child: Child,
+        address: String,
+    }
+
+    impl PrivateBus {
+        fn start() -> std::io::Result<Self> {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--print-address=1", "--nofork", "--nopidfile"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            // EXACTLY ONE LINE, on fd 1; bounded because the daemon writes its address before it
+            // begins serving.
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
+            Ok(Self { child, address: line.trim().to_string() })
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            // kill AND wait: `wait` is what reaps it, and `Drop` fires on unwind too.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Skip rather than fail when the host has no `dbus-daemon` — a missing TOOL, not broken code.
+    fn private_bus(test: &str) -> Option<PrivateBus> {
+        let probe = Command::new("sh").args(["-c", "command -v dbus-daemon"]).output().ok()?;
+        if !probe.status.success() {
+            eprintln!(
+                "SKIP {test}: no `dbus-daemon` on PATH, so there is no private bus. Missing tool, \
+                 not a failure of the code."
+            );
+            return None;
+        }
+        match PrivateBus::start() {
+            Ok(bus) => Some(bus),
+            Err(e) => {
+                eprintln!("SKIP {test}: could not start `dbus-daemon` ({e}). Missing tool.");
+                None
+            }
+        }
+    }
+
+    /// 🔴 THE DAEMONLESS WITNESS, AND WHY A BARE INVOCATION COULD NOT BE THE TEST.
+    ///
+    /// `status --json`'s exit code depends on whether the **test process** exports
+    /// `DBUS_SESSION_BUS_ADDRESS`: unset ⇒ 69, set-but-unowned ⇒ 70. A bare invocation therefore
+    /// asserts whatever the runner's environment happens to be — it would pass on a machine with no
+    /// session bus and FAIL on the very desktop the requirement is written for. Both arms are
+    /// spawned here with the variable set or removed EXPLICITLY, so the outcome is decided by this
+    /// test and not by the machine.
+    #[test]
+    fn a_reachable_bus_with_no_daemon_exits_seventy_and_prints_no_json() {
+        let Some(bus) = private_bus("a_reachable_bus_with_no_daemon_exits_seventy_and_prints_no_json")
+        else {
+            return;
+        };
+
+        // Arm 1 — address PRESENT, nobody owns `org.meredian.Meredian` ⇒ 70.
+        let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+            .arg("status")
+            .arg("--json")
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .output()
+            .expect("🔴 the binary must be runnable by absolute path");
+
+        assert_eq!(
+            out.status.code(),
+            Some(70),
+            "🔴 a REACHABLE bus with no owner is EX_SOFTWARE (70), not 69 and not 1. stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // 🔴 EMPTY STDOUT. A document on stdout alongside a failure code would let a pipeline read
+        // stale-looking state it never received — `status --json | jq` would print `null` and a
+        // caller could mistake it for "no override".
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "",
+            "🔴 a failed `status --json` must print NOTHING on stdout; got {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Assert the NAME, not a sentence: the actionable thing in a "daemon not running" message is
+        // the bus name, and a wording change should not break this test.
+        assert!(
+            stderr.contains("org.meredian.Meredian"),
+            "🔴 CONTROL-7 requires the message to NAME the bus name nobody owns. Got: {stderr}"
+        );
+
+        // Arm 2 — variable REMOVED ⇒ 69, naming the variable. `.env_remove` rather than
+        // `env_clear`, so the child still has a PATH and cannot fail for an unrelated reason.
+        let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+            .arg("status")
+            .arg("--json")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()
+            .expect("🔴 the binary must be runnable by absolute path");
+
+        assert_eq!(
+            out.status.code(),
+            Some(69),
+            "🔴 with NO DBUS_SESSION_BUS_ADDRESS the reader must exit 69 (EX_UNAVAILABLE) — never \
+             contact a bus and never wait. stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("DBUS_SESSION_BUS_ADDRESS"),
+            "🔴 the only actionable thing in the message is the variable's name. Got: {stderr}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "",
+            "🔴 a failed `status --json` must print NOTHING on stdout. Got {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    /// `status` WITHOUT `--json` is still BACKEND-2's capability report — the regression witness
+    /// that the new branch did not eat the old surface.
+    ///
+    /// ⚠️ It is asserted on the SHAPE (`exit_for` codes 0/3/4, never the JSON) rather than on the
+    /// text: the report's content is `tests/status_cli.rs`'s contract, seven pinned tests, and
+    /// duplicating it here would be a second thing to keep honest. What is new here is that the
+    /// flag-less path still does NOT emit a JSON document.
+    #[test]
+    fn status_without_the_flag_is_still_the_capability_report() {
+        // No Wayland session variables ⇒ BACKEND-2's environment error (4). `env_clear` makes that
+        // deterministic rather than dependent on whether the runner has a display.
+        let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+            .arg("status")
+            .env_clear()
+            .output()
+            .expect("🔴 the binary must be runnable by absolute path");
+
+        assert_ne!(
+            out.status.code(),
+            Some(70),
+            "🔴 `meredian status` with no --json must NOT take the D-Bus branch: 70 is the \
+             control client's exit code and BACKEND-2's report never speaks D-Bus. stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.trim_start().starts_with('{'),
+            "🔴 `meredian status` without --json must stay BACKEND-2's human report, not the JSON \
+             document. It printed: {stdout}"
+        );
+    }
+
+    /// `--json --help` prints the usage line that documents the flag, and `--json` alone on a
+    /// help-seeking invocation does not become a D-Bus read.
+    #[test]
+    fn json_and_help_together_print_the_usage_line() {
+        let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+            .args(["status", "--json", "--help"])
+            .env_clear()
+            .output()
+            .expect("🔴 the binary must be runnable by absolute path");
+
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "🔴 `--help` must win over `--json`, or the flag's own documentation is unreachable. \
+             stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("usage: meredian status [--json]"),
+            "🔴 the help line must NAME the flag, or `meredian status --bogus` prints a usage that \
+             cannot produce the documented output. Got: {stdout}"
+        );
+    }
+
 }
 
 /// Extract one match arm's text, from its marker to the close of the first balanced `(...)`.

@@ -1,4 +1,5 @@
-//! The `meredian toggle` / `on` / `off` client — the thing a compositor keybind runs.
+//! The `meredian toggle` / `on` / `off` client, and `status --json`'s state reader — the things a
+//! compositor keybind runs and a script pipes.
 //!
 //! # WHY THIS MODULE IS SPLIT IN HALVES
 //!
@@ -178,11 +179,16 @@ pub fn parse_args(args: &[OsString]) -> Result<Flags, UsageKind> {
 #[cfg(feature = "dbus")]
 pub mod bus {
     use super::{exit_code, parse_args, Flags, Probe, BUS_ADDRESS_VAR};
-    use crate::control::{Verb, BUS_NAME, BUS_PATH, IFACE_NAME};
+    use crate::control::{Override, STATUS_KEYS, Verb, BUS_NAME, BUS_PATH, IFACE_NAME};
     use std::ffi::OsString;
     use std::time::Duration;
     use zbus::blocking::{connection, fdo, Connection, Proxy};
     use zbus::names::BusName;
+    use zbus::zvariant::OwnedValue;
+
+    /// `Status()`'s wire name. A `const` so the source-shape probes and the tests can match the
+    /// NAME rather than a duplicated literal — the same reason `BUS_ADDRESS_VAR` exists.
+    const STATUS_METHOD: &str = "Status";
 
     /// How long we wait for the bus socket itself.
     ///
@@ -241,6 +247,29 @@ pub mod bus {
         dbus.name_has_owner(name).map_err(|_| Probe::TimedOut)
     }
 
+    /// 🔴 STEPS 1-3 OF THE LADDER, ONCE, so every caller pays the same order.
+    ///
+    /// This was lifted out of `probe_and_call` verbatim so `status_json` could reach the bus
+    /// WITHOUT re-implementing (and therefore without ever re-ordering) the probe. ⚠️ The three
+    /// `match` markers below are pinned BY NAME and BY COUNT by
+    /// `tests/control_client.rs::probe_order_is_the_contract`: each must appear exactly once, and
+    /// in this order. Copying the ladder into a second function would make that count 2 and fail —
+    /// which is the correct outcome, because a duplicated ladder is a second thing to keep in sync
+    /// and CONTROL-7's three distinguishable exit codes depend on which one runs.
+    fn reach_the_daemon() -> Result<Connection, Probe> {
+        // 1. environment
+        let addr = read_bus_address()?;
+        // 2. connect
+        let conn = open_connection(&addr)?;
+        // 3. ownership
+        match ask_name_has_owner(&conn) {
+            Ok(false) => return Err(Probe::NoOwner),
+            Ok(true) => {}
+            Err(probe) => return Err(probe),
+        }
+        Ok(conn)
+    }
+
     /// Run one verb against a live daemon. The transport half of [`super::run_verb`].
     ///
     /// ⚠️ THE ORDER OF THE FOUR STEPS IS THE CONTRACT, and it is not
@@ -248,22 +277,11 @@ pub mod bus {
     /// distinguishable from an unreachable bus (71) and from a bus with nobody
     /// home (70), so each is decided by its own probe before the next is tried.
     fn probe_and_call(verb: Verb, arg: Option<bool>) -> Probe {
-        // 1. environment
-        let addr = match read_bus_address() {
-            Ok(addr) => addr,
-            Err(probe) => return probe,
-        };
-        // 2. connect
-        let conn = match open_connection(&addr) {
+        // 1-3. environment, connect, ownership — shared, never re-spelled.
+        let conn = match reach_the_daemon() {
             Ok(conn) => conn,
             Err(probe) => return probe,
         };
-        // 3. ownership
-        match ask_name_has_owner(&conn) {
-            Ok(false) => return Probe::NoOwner,
-            Ok(true) => {}
-            Err(probe) => return probe,
-        }
         // 4. the real call
         match call_verb(&conn, verb, arg) {
             Ok(()) => Probe::Ready,
@@ -311,6 +329,190 @@ pub mod bus {
                 .call::<_, _, ()>(method_name(verb), &enabled)
                 .map_err(|e| classify(&e, "call")),
         }
+    }
+
+    /// One blocking `Status()` read — the value-returning sibling of [`call_verb`].
+    ///
+    /// ⚠️ It takes the ALREADY-PROBED connection rather than reading the environment, so
+    /// `status_json` cannot skip a step of the ladder. The method name is the literal `Status`
+    /// rather than a `method_name()` call: `Status` is a READ, not a `Verb`, and `Verb`
+    /// deliberately excludes it ("a read is not a transition").
+    fn call_status(conn: &Connection) -> Result<StatusMap, Probe> {
+        let proxy = Proxy::new(conn, BUS_NAME, BUS_PATH, IFACE_NAME)
+            .map_err(|e| classify(&e, "proxy"))?;
+        proxy
+            .call::<_, _, StatusMap>(STATUS_METHOD, &())
+            .map_err(|e| classify(&e, "call"))
+    }
+
+    /// The wire shape of `Status()`: `a{sv}`, exactly as `dbus_iface::status` returns it.
+    type StatusMap = std::collections::HashMap<String, OwnedValue>;
+
+    /// 🔴 RENDER THE DAEMON'S FIVE-KEY STATE DOCUMENT — PURE, AND SEPARATE ON PURPOSE.
+    ///
+    /// It takes an already-decoded `Status()` reply and produces the single line of JSON that
+    /// `meredian status --json` prints. **No bus, no environment, no clock**, so every claim this
+    /// function makes about the document's shape is testable on a machine with no session bus at
+    /// all — which is the whole reason it is not inlined into `status_json`.
+    ///
+    /// ## THE KEY SET IS FIXED AND READ IN `STATUS_KEYS` ORDER
+    ///
+    /// `serde_json::Map` preserves insertion order, so a `json!`-style object built by iterating
+    /// `STATUS_KEYS` serialises in the documented order. A sixth key cannot appear: this function
+    /// iterates the constant, it does not iterate the map.
+    ///
+    /// ## 🔴 `"unknown"` IS A REAL VALUE HERE, NOT A FALLBACK FOR A MISSING KEY
+    ///
+    /// `04-CONTEXT.md:125-127` is the forward-compat rule: *"A client that does not recognise an
+    /// `Override` value **MUST** treat it as unknown, **MUST NOT** assume the schedule is
+    /// running."* `Override::from_u` returns `None` for any `u` outside `0..=2`, and THAT is the
+    /// case `"unknown"` is for — a future daemon adding a fourth state must not read as "the
+    /// schedule owns the tint" here.
+    ///
+    /// ⚠️ A **missing** key is a different failure and `status_json` rejects it BEFORE calling this
+    /// (`Probe::Malformed`, exit 1). Without that gate a missing `enabled` would serialise as
+    /// `false` and a missing `override` as `"unknown"` — the renderer would be asserting a policy
+    /// it never received, which is the same class of error in the other direction.
+    /// 🔴 RENDER THE DAEMON'S FIVE-KEY STATE DOCUMENT — PURE, AND SEPARATE ON PURPOSE.
+    ///
+    /// It takes an already-decoded `Status()` reply and produces the single line of JSON that
+    /// `meredian status --json` prints. **No bus, no environment, no clock**, so every claim this
+    /// function makes about the document's shape is testable on a machine with no session bus at
+    /// all — which is the whole reason it is not inlined into `status_json`.
+    ///
+    /// ## 🔴 WHY A DERIVED STRUCT AND NOT `serde_json::Map`
+    ///
+    /// `serde_json::Map` is a `BTreeMap` unless the crate's non-default `preserve_order` feature is
+    /// on, and it is not — enabling it would mean editing `Cargo.toml`, which this project's
+    /// boundary gates measure. So a map-built document serialises **alphabetically**:
+    /// `enabled, next_transition, override, t, transitioning`. That is valid JSON and `jq` would
+    /// read it identically, so it would pass every gate — while silently contradicting the
+    /// documented shape at `04-CONTEXT.md:112-117`, which shows the keys in `STATUS_KEYS` order.
+    /// A derived struct emits its fields in declaration order, so the order is a property of the
+    /// code rather than of a feature flag.
+    ///
+    /// ⚠️ **The field list is a restatement of `STATUS_KEYS`, and that is a drift risk** — so the
+    /// order is pinned from the other side too:
+    /// `the_document_carries_exactly_the_five_status_keys_in_order` reads the rendered keys and
+    /// compares them to `STATUS_KEYS` itself. A sixth field, or a reordered one, is a RED test
+    /// rather than a silent shape change.
+    #[derive(serde::Serialize)]
+    struct StatusDocument<'a> {
+        enabled: bool,
+        /// 🔴 RENAMED, and the rename is the whole point of the field: `override` is a Rust
+        /// keyword, and without `#[serde(rename)]` the wire key would be `override_` — a document
+        /// that is correct JSON and wrong for every consumer, including `jq '.override'`.
+        #[serde(rename = "override")]
+        override_name: &'a str,
+        t: f64,
+        transitioning: bool,
+        next_transition: Option<&'a str>,
+    }
+
+    pub fn render_status_json(map: &StatusMap) -> String {
+        let read_bool = |key: &str| map.get(key).and_then(|v| v.downcast_ref::<bool>().ok());
+        let override_name = map
+            .get("override")
+            .and_then(|v| v.downcast_ref::<u32>().ok())
+            .and_then(Override::from_u)
+            .map(|o| o.as_str())
+            // 🔴 Unrecognised `u`, or no readable `override` at all: unknown, and NOT a claim
+            // about the schedule. See this function's forward-compat note.
+            .unwrap_or("unknown");
+        let t = map
+            .get("t")
+            .and_then(|v| v.downcast_ref::<f64>().ok())
+            .unwrap_or(0.0);
+        // 🔴 `next_transition` IS AN `i64`, AND ZERO MEANS ABSENT — measured, not assumed.
+        //
+        // `zvariant`'s `Optional<T>` has no wire representation of its own: `Optional::<i64>::from
+        // (None)` serialises as the DEFAULT `i64`, i.e. the integer `0` (`zvariant-5.15.0`'s
+        // `impl<T> NoneValue for T where T: Default`). So `dbus_iface::status`'s "no next
+        // transition" arrives HERE as `0`, not as a D-Bus NULL, and a plain `.map(|secs| …)` would
+        // render `1970-01-01T00:00:00Z` — a real timestamp naming a transition that does not exist.
+        // Filtering `0` out is what makes the JSON `null` honest. A schedule instant is never 0.
+        let next_transition = map
+            .get("next_transition")
+            .and_then(|v| v.downcast_ref::<i64>().ok())
+            .filter(|secs| *secs != 0)
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+            .map(|dt| dt.to_rfc3339());
+
+        let document = StatusDocument {
+            enabled: read_bool("enabled").unwrap_or(false),
+            override_name,
+            t,
+            transitioning: read_bool("transitioning").unwrap_or(false),
+            next_transition: next_transition.as_deref(),
+        };
+        // ⚠️ `to_string` on a struct of primitives cannot fail; `unwrap_or_else` is here so a future
+        // non-primitive field degrades to a printed `null` rather than panicking in a keybind path.
+        serde_json::to_string(&document).unwrap_or_else(|_| String::from("null"))
+    }
+
+    /// `meredian status --json`: read the daemon's state document and print it as one JSON line.
+    ///
+    /// 🔴 IT IS A PURE D-Bus CLIENT, and that is the point of the branch `src/main.rs` takes before
+    /// its Wayland gate: `status --json` must work on a host with no colour-capable compositor,
+    /// because the state it reports belongs to the daemon and not to the display. It therefore
+    /// contains no adapter call, no `graded_probe()` and no `detect::` read — CONTROL-3's amended
+    /// code-path boundary names `status`, and
+    /// `the_json_branch_of_status_reaches_no_adapter` witnesses it.
+    ///
+    /// ⚠️ The exit-code contract is `run_verb`'s, inherited rather than re-derived: the same four
+    /// probe steps in the same order, the same `probe_message` on stderr, the same silence on
+    /// success. A second taxonomy here would be a second thing to keep honest.
+    pub fn status_json(args: &[OsString]) -> u8 {
+        let flags: Flags = match parse_args(args) {
+            Ok(flags) => flags,
+            Err(kind) => {
+                eprintln!("{}", crate::control::client::usage_message(kind));
+                return exit_code(&Probe::Usage(kind));
+            }
+        };
+        // Read once, deliberately unused — same inert flag `run_verb` accepts, for the same reason.
+        let _inert = flags.suppresses_notification();
+
+        // 🔴 ONE ROUND TRIP, THEN PRINT. The document is rendered from the reply we already hold,
+        // so the fast-fail path is byte-for-byte the same four probes `run_verb` walks and the
+        // success path costs one `Status()` call — not two.
+        let document = match reach_the_daemon() {
+            Err(probe) => {
+                eprintln!("{}", super::probe_message(&probe));
+                return exit_code(&probe);
+            }
+            Ok(conn) => match call_status(&conn) {
+                Ok(map) if missing_status_key(&map).is_some() => {
+                    // 🔴 A reply missing one of the five keys is NOT a partial success. Zero is the
+                    // only code a keybind is told means "it worked", and `Probe::Malformed`'s own
+                    // doc exists so an unreadable reply never wears it — see `render_status_json`.
+                    let absent = missing_status_key(&map).unwrap_or("unknown");
+                    eprintln!(
+                        "meredian: the daemon's Status() reply is missing the `{absent}` key, so \
+                         this client cannot read its state."
+                    );
+                    return exit_code(&Probe::Malformed);
+                }
+                Ok(map) => render_status_json(&map),
+                Err(probe) => {
+                    eprintln!("{}", super::probe_message(&probe));
+                    return exit_code(&probe);
+                }
+            },
+        };
+        println!("{document}");
+        // ⚠️ SILENT ON SUCCESS, like `run_verb`: the one line on stdout is the payload, and a
+        // successful control command adds no commentary.
+        exit_code(&Probe::Ready)
+    }
+
+    /// The first `STATUS_KEYS` entry the reply does not carry, if any.
+    ///
+    /// ⚠️ A `Status()` REPLY is a hash map, and a hash map cannot promise it carries the keys a
+    /// reader needs — that is why this exists rather than a `serde`-shaped decode with a default.
+    /// `render_status_json` assumes the set is complete and is called only once it is.
+    fn missing_status_key(map: &StatusMap) -> Option<&'static str> {
+        STATUS_KEYS.iter().copied().find(|key| !map.contains_key(*key))
     }
 
     /// Turn one transport failure into the probe that names it.
@@ -481,10 +683,31 @@ pub fn usage_message(kind: UsageKind) -> String {
 /// With the `dbus` feature this delegates to [`bus::run_verb`]; without it the
 /// verbs report that control is unavailable rather than pretending to work.
 #[cfg(feature = "dbus")]
-pub use bus::{method_name, run_verb, CALL_TIMEOUT, CONNECT_TIMEOUT};
+pub use bus::{
+    method_name, render_status_json, run_verb, status_json, CALL_TIMEOUT, CONNECT_TIMEOUT,
+};
 
 #[cfg(not(feature = "dbus"))]
 pub fn run_verb(_args: &[OsString], _verb: Verb) -> u8 {
+    eprintln!(
+        "meredian: this build has no D-Bus support, so the control client is unavailable.\n\
+         Rebuild with --features dbus."
+    );
+    exit_code(&Probe::Usage(UsageKind::UnknownVerb))
+}
+
+/// 🔴 `status_json`'s NO-D-BUS HALF. It exists because `cargo check --no-default-features
+/// --features backend-hyprland` compiles the **BIN** target, not just the library — measured, and
+/// the reason this is a pair rather than a bare `#[cfg(feature = "dbus")]` re-export.
+///
+/// `src/main.rs`'s `run_status` names `control::client::status_json` unconditionally (the
+/// `--json` branch must be in the dispatch table whatever the feature set), so a re-export that
+/// exists only under `dbus` leaves the bin referring to a symbol that is absent in that closure —
+/// `error[E0425]` pointing at this file. Mirroring `run_verb`'s pair verbatim keeps both shapes
+/// honest: the message says the same thing for the same reason, and the exit code is the same
+/// usage code `run_verb` returns rather than a new number.
+#[cfg(not(feature = "dbus"))]
+pub fn status_json(_args: &[OsString]) -> u8 {
     eprintln!(
         "meredian: this build has no D-Bus support, so the control client is unavailable.\n\
          Rebuild with --features dbus."
