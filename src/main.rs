@@ -1195,4 +1195,77 @@ mod tests {
              been added, this composition can be revisited"
         );
     }
+
+    /// LIFECYCLE-7: **every** zone-resolution failure row exits 4 through the ONE mapping, and to
+    /// nothing else.
+    ///
+    /// ⚠️ WHY ALL FOUR ROWS ARE DRIVEN RATHER THAN ONE. `timezone::zone_exit_code` is TOTAL — it
+    /// ignores its argument — so a test with a single row would be satisfied by a mapper that
+    /// ignored the error entirely, and by one that only knew the variant it was handed. The four rows
+    /// are what make "the mapping is a function of the error" a claim rather than a hope.
+    ///
+    /// ⚠️ WHY THE DEBUG-FORMAT EQUALITY. `std::process::ExitCode` has no value accessor, which is why
+    /// these assertions read like indirection. Do NOT "clean them up" into an accessor: the
+    /// `assert_ne!` arms below use `PartialEq` directly and that is the same comparison the positive
+    /// arms are expressing through `Debug`. This is the shape
+    /// `the_refusal_call_site_returns_five_not_just_the_constant_declares_it` uses, for the same
+    /// measured reason — asserting the CONSTANT proved nothing when a call site was mutated.
+    ///
+    /// ⚠️ The `assert_ne!` list is the interesting half. 1 is `check-session`'s "no display" skip, 2 is
+    /// the no-capability verdict `meredian probe` gives, 3 is the CTM-conflict code and 5 is the
+    /// nesting refusal. A zone failure that reported any of them would be claiming a *different*
+    /// diagnosis: an operator reading exit 5 would go looking for a compositor nesting problem that
+    /// does not exist.
+    #[test]
+    fn zone_failures_exit_four_through_the_mapping() {
+        use meredian::timezone::ZoneError;
+
+        // All four constructible rows, named by their own variant. Every one is reachable from a real
+        // `/etc/localtime` state on a NixOS-style host (03-CONTEXT.md records the 4-hop chain), which
+        // is why constructing them in-process is honest coverage rather than a synthetic shape.
+        let rows: Vec<ZoneError> = vec![
+            ZoneError::LocaltimeAbsent { path: "/etc/localtime".into() },
+            ZoneError::NotASymlink { path: "/etc/localtime".into() },
+            ZoneError::NoZoneInfoComponent { resolved: "/opt/bundle/UTC".into() },
+            ZoneError::NoOffsetAt {
+                zone: "America/Detroit".into(),
+                at: "2026-03-08T02:30:00".into(),
+            },
+        ];
+        assert_eq!(
+            rows.len(),
+            4,
+            "all four ZoneError rows must be driven — a partial list would let a mapper that only \
+             knows one variant pass"
+        );
+
+        for row in &rows {
+            let code = zone_failure_exit_code(row);
+            assert_eq!(
+                format!("{code:?}"),
+                format!("{:?}", ExitCode::from(4)),
+                "every zone-resolution failure must map to 4, the crate's 'this will not work here' \
+                 code — the number is owned by `timezone::zone_exit_code`, never re-derived here"
+            );
+            for wrong in [1u8, 2, 3, 5] {
+                assert_ne!(
+                    code,
+                    ExitCode::from(wrong),
+                    "a zone failure must never be reported as {wrong}: that is a DIFFERENT \
+                     diagnosis (no-display skip / no-capability / CTM conflict / nesting refusal)"
+                );
+            }
+        }
+
+        // ⚠️ THE POSITIVE CONTROL. `zone_exit_code` is total and returns a constant, so the loop above
+        // is satisfiable by a mapper that is itself a constant. Without this the assertion "4 is the
+        // number the timezone module owns" is untested — and a change to `ZONE_FAILURE_EXIT_CODE`
+        // would silently drag this mapping with it, which is a change nobody asked for. This reads
+        // the OWNER, not the mapping, so the two are pinned to each other rather than one tracking
+        // the other by accident.
+        assert_eq!(
+            meredian::timezone::ZONE_FAILURE_EXIT_CODE, 4,
+            "the number the mapping delegates to is 4, and it is owned by `timezone`, not by this file"
+        );
+    }
 }

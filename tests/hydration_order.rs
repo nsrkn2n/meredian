@@ -448,3 +448,152 @@ fn hydration_does_not_read_the_clock_or_the_filesystem() {
         "…and the ORDER must be identical regardless, which is the actual requirement"
     );
 }
+
+/// **LIFECYCLE-7 at the RUN PATH: the shipped daemon resolves its offset from the filesystem.**
+///
+/// ## WHAT THIS IS, AND WHAT IT IS NOT
+///
+/// This is a **source-shape** test and it is labelled as one. It is NOT a behavioural run-path
+/// execution, and it is not dressed up as one: on this host the run path cannot be executed, because
+/// `system_zone()` hardcodes `/etc/localtime` (so no seeded zone link can steer it) and `meredian run`
+/// builds a backend that would contact the compositor — forbidden here by `03-CONTEXT.md`, on a niri
+/// session with no CTM. Those two facts together are why the 03-VERIFICATION gap named a STRUCTURAL
+/// GUARD as the one acceptable automated form, and why this test says so out loud rather than
+/// claiming coverage it does not have.
+///
+/// The measured fact this closes: `grep -rn 'timezone::' src/` outside `src/timezone.rs` returned
+/// **zero** hits, and every pre-existing test (`tests/hydration_order.rs:77`, `tests/notify_cli.rs:146`,
+/// `tests/packaging.rs:228`) constructed its OWN literal offset. So `src/timezone.rs` was
+/// mutation-hardened in isolation and consumed by nothing — a guarantee with no observer.
+///
+/// ## THE POSITIVE-CONTROL RULE
+///
+/// Every absence assertion below names the **specific mutation it springs**, and every presence
+/// needle is counted rather than merely `contains`-checked, because a `contains` assertion cannot
+/// distinguish "called once, deliberately" from "called twice because someone added a second drift-prone
+/// clock read".
+#[test]
+fn run_path_resolves_its_offset_from_the_filesystem() {
+    let main_src = include_str!("../src/main.rs");
+
+    // ⚠️ The extractor is `hydration_refusal_maps_to_exit_five_specifically`'s, reused VERBATIM. The
+    // section ends at the first column-0 `}`; every nested arm inside `run_loop` is indented, so the
+    // section is the whole function body and not a truncated prefix of it.
+    //
+    // ⚠️ Both `.expect()`s carry the arm-naming marker from `tests/control_client.rs:546`: an extractor
+    // that silently yields a SHORT or EMPTY section would make every downstream `index` comparison
+    // throw rather than vacuously pass — but only if the marker text is loud enough that a reader can
+    // tell a missing marker from a genuine ordering failure. That is the entire difference between a
+    // check that can fail and one that cannot.
+    let run_loop = main_src
+        .split("fn run_loop(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("🔴 `fn run_loop(` is missing from main.rs, so this check cannot see it at all");
+    assert!(
+        run_loop.contains("hyprland_backend_concrete"),
+        "🔴 the compositor-contact arm is missing from the `run_loop` section, so the ordering \
+         comparison below would be comparing the resolver against nothing"
+    );
+    assert!(
+        !run_loop.trim().is_empty(),
+        "🔴 the `run_loop` section extracted as EMPTY — the splitter is broken, not the code"
+    );
+
+    // ---- 1. The CALL SITE EXISTS.
+    //
+    // Springs: reverting to the retired Detroit-EDT literal (the exact 03-VERIFICATION blocker), or
+    // deleting the resolver call outright. Before 03-09 this needle had **no** occurrence anywhere in
+    // the run path, which is why the module was an orphan.
+    assert!(
+        run_loop.contains("timezone::resolve_local_offset"),
+        "the run path must CALL the filesystem resolver — `meredian run` resolving its zone from a \
+         literal is the LIFECYCLE-7 gap this test exists to close"
+    );
+
+    // ---- 2. IT IS CALLED EXACTLY ONCE.
+    //
+    // Springs: a second, drift-prone clock read added later. Two reads microseconds apart are
+    // harmless for an hour-granular offset, but two reads ACROSS a DST boundary would feed
+    // hydration and the engine different offsets in the same iteration — a class of bug with no other
+    // observer in this repository.
+    assert_eq!(
+        run_loop.matches("resolve_local_offset").count(),
+        1,
+        "the resolver must be called EXACTLY ONCE in `run_loop` — a second read would let \
+         hydration and the engine see different offsets in one iteration"
+    );
+
+    // ---- 3. IT PRECEDES THE FIRST COMPOSITOR CONTACT.
+    //
+    // Springs: moving the resolution below `hyprland_backend_concrete()` — which still builds and
+    // still resolves, so every presence assertion above stays green. Only the POSITION tells the
+    // difference, and position is the whole of LIFECYCLE-2's fail-fast-before-compositor ordering: a
+    // zone failure must exit 4 with no Wayland connection opened.
+    let resolver_at = run_loop
+        .find("resolve_local_offset")
+        .expect("🔴 the resolver call is missing from the `run_loop` section, so ordering cannot be measured");
+    let compositor_at = run_loop
+        .find("hyprland_backend_concrete")
+        .expect("🔴 the compositor-contact arm is missing from the `run_loop` section, so ordering cannot be measured");
+    assert!(
+        resolver_at < compositor_at,
+        "the zone resolution must come BEFORE `hyprland_backend_concrete()`: building the backend is \
+         the first compositor contact, so a zone failure has to be able to exit without a Wayland \
+         connection ever being opened (resolver at {resolver_at}, compositor at {compositor_at})"
+    );
+
+    // ---- 4. THE ERROR ARM ROUTES THROUGH THE NAMED MAPPING.
+    //
+    // Springs: an inline `ExitCode::from(2)` (or any other number) in the error arm — the M46-b
+    // bypass, which a measured mutation left BOTH suites green on. The number stays owned by
+    // `src/timezone.rs`, and assertion 6 below pins that delegation.
+    assert!(
+        run_loop.contains("zone_failure_exit_code"),
+        "the zone error arm must route through the named mapping function — an inline exit code here \
+         is the M46-b bypass that a measured mutation left every suite green"
+    );
+
+    // ---- 5. `run_loop` STILL CARRIES NO LITERAL EXIT CODE.
+    //
+    // ⚠️ Duplicates part of `hydration_refusal_maps_to_exit_five_specifically` deliberately. That test
+    // owns the property generally; this copy names the SPECIFIC bypass this plan introduces a new arm
+    // for, so that the witness for LIFECYCLE-7 fails for LIFECYCLE-7's reason rather than incidentally.
+    assert!(
+        !run_loop.contains("ExitCode::from("),
+        "`run_loop` must contain NO literal exit code — the zone arm included. Both mappings are \
+         functions precisely so that a value, not a declaration, is what a test can pin"
+    );
+
+    // ---- 6. THE MAPPING DEFINITION DELEGATES: the number is still OWNED by `src/timezone.rs`.
+    //
+    // Springs: changing `zone_failure_exit_code`'s body to `ExitCode::from(4)` — a hardcoded copy of
+    // today's number. Assertion 7 below would still pass (the four rows still map to 4) and the
+    // mapping's tests would still pass; only "main's number is not its own" fails.
+    let mapping = main_src
+        .split("fn zone_failure_exit_code")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("🔴 `fn zone_failure_exit_code` is missing from main.rs, so the delegation cannot be seen");
+    assert!(
+        mapping.contains("timezone::zone_exit_code"),
+        "`zone_failure_exit_code` must DELEGATE to `timezone::zone_exit_code` — a copy of the number \
+         here would make main.rs its own owner, and a later change to the contract would leave it \
+         silently behind"
+    );
+
+    // ---- 7. THE STALE PLACEHOLDER CANNOT COME BACK ANYWHERE IN THE BINARY.
+    //
+    // ⚠️ Counted over the WHOLE file, comments included, and that is honest rather than incidental:
+    // this repository's own 03-08 truth #2 is that its absence needles are defeated by its own
+    // prescribed prose, so a needle that only ever lived in a comment is a needle that cannot be
+    // grepped for. Zero occurrences therefore means the retired placeholder is absent from CODE and
+    // from every comment that documents it.
+    assert_eq!(
+        main_src.matches("west_opt").count(),
+        0,
+        "the retired Detroit-EDT placeholder must appear NOWHERE in src/main.rs — code or comment. \
+         `meredian run` firing schedules on a hardcoded UTC-4 rather than the host's zone is the \
+         exact defect 03-09 closes"
+    );
+}
