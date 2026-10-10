@@ -111,7 +111,8 @@ pub fn geoclue_bus_address() -> Option<String> {
 /// ⚠️ **NOT `core::solar::Location`**, and the reason is F2: that struct carries `lat` and `lon` and
 /// nothing else — no accuracy, no age — while LOCATION-4's gates and LOCATION-7's status block need
 /// both. `src/core/` is Phase 1's and stays untouched; the quality fields travel in the source
-/// layer's own type, and D6 (deferred to 05-02) is what eventually carries them inward.
+/// layer's own type, and D6 — landed in 05-02 — is what carries them inward on
+/// `CoreMsg::LocationAccepted`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fix {
     pub lat: f64,
@@ -125,8 +126,9 @@ pub struct Fix {
     /// the value's range, so a `(i64, i64)` extraction would reject every real `tt` as a type
     /// mismatch rather than merely accepting a range it happens to cover. The plan's own stated
     /// implementation therefore cannot work as written; `u64` is the reading of the signature it
-    /// names. Nothing consumes this field yet — `CoreMsg::LocationAccepted` carries `lat`, `lon` and
-    /// `observed` only (PD-5) — so the correction is confined to this type.
+    /// names. **05-02 consumes it:** `CoreMsg::LocationAccepted` now carries the fix's quality, and
+    /// `quality.timestamp` is this field verbatim — so a wire correction here is a provenance
+    /// correction there too, not merely a parse fix.
     pub timestamp: (u64, u64),
 }
 
@@ -244,6 +246,17 @@ pub enum GateVerdict {
 /// cannot drift apart.
 pub const DEFAULT_MAX_ACCURACY_M: f64 = 50_000.0;
 pub const DEFAULT_MAX_JUMP_M: f64 = 100_000.0;
+
+/// The pair [`Gate::new`] takes, in the ORDER the constructor takes it: `(max_accuracy_m,
+/// max_jump_m)`, metres.
+///
+/// 🔴 **THE ONE PLACE THE REQUIREMENT'S DEFAULTS ARE RESOLVED, AND IT IS `pub` SO THE TWO CONSUMERS
+/// CANNOT DISAGREE.** [`spawn_location_thread`](super::spawn_location_thread) hands this pair to the
+/// thread when the caller has nothing better, and the `[location]` keys' `None` resolves to it on
+/// the way in. A default spelled twice is two numbers to change when the requirement moves.
+pub fn default_gate_config() -> (f64, f64) {
+    (DEFAULT_MAX_ACCURACY_M, DEFAULT_MAX_JUMP_M)
+}
 
 /// 🔴 **LOCATION-4'S GATE, AND IT IS PURE STATE: TWO NUMBERS AND THE LAST ACCEPTED FIX.**
 ///
@@ -449,6 +462,14 @@ pub fn pump(
 /// REASONS: STOP CHECK, THEN CONNECT, THEN PARK.** A shutdown that arrives while the thread is being
 /// spawned must not be missed, so the check is first and non-blocking.
 ///
+/// 🔴 **`gate_config` IS SAMPLED ONCE, BY THE CALLER, AND NEVER RE-READ ON THIS THREAD.** The two
+/// numbers are LOCATION-4's thresholds — `(max_accuracy_m, max_jump_m)` in metres — resolved at
+/// startup and handed across the thread boundary as a plain pair, exactly as the offset is. That
+/// is deliberate: thread 3 must not read configuration after hand-off, because a threshold that
+/// changed under a running gate would move the jump reference mid-flight and nothing downstream
+/// could tell. Re-resolving them means editing one call site in [`crate::daemon`], not a re-read
+/// here.
+///
 /// ⚠️ **UNLIT, WITH THE TRANSPORT HALF GATED — and that is deliberate.** `src/daemon.rs`'s
 /// `run_code` is ungated, so a `#[cfg]`-gated spawn would force a `cfg` pair into the event-loop
 /// wiring, and `daemon::start_secondary_thread` sets the precedent this mirrors: an ungated function
@@ -457,13 +478,14 @@ pub fn pump(
 pub fn spawn_location_thread(
     inward: ChannelSender<CoreMsg>,
     offset: chrono::FixedOffset,
+    gate_config: (f64, f64),
 ) -> (Sender<String>, std::thread::JoinHandle<()>) {
     let (stop_tx, stop_rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name(LOCATION_THREAD_NAME.to_string())
         .spawn(move || {
             #[cfg(feature = "dbus")]
-            geoclue::serve(inward, offset, stop_rx);
+            geoclue::serve(inward, offset, gate_config, stop_rx);
             // 🔴 The no-D-Bus build carries no bus at all: the parameters are consumed and the thread
             // parks exactly as it would if the acquisition had failed, so the stop discipline is
             // identical and an unused parameter is not an error under `-D warnings`.
@@ -475,7 +497,7 @@ pub fn spawn_location_thread(
             // no-D-Bus closure last.
             #[cfg(not(feature = "dbus"))]
             {
-                let _ = (inward, offset);
+                let _ = (inward, offset, gate_config);
                 park(&stop_rx);
             }
         })
@@ -499,7 +521,8 @@ fn park(stop_rx: &Receiver<String>) {
 #[cfg(feature = "dbus")]
 mod geoclue {
     use super::{
-        Fix, PATH_QUEUE_CAPACITY, PUMP_POLL, geoclue_bus_address, offer_path, park, pump,
+        Fix, FixSource, Gate, GateVerdict, LocationQuality, PATH_QUEUE_CAPACITY, PUMP_POLL,
+        PumpReport, geoclue_bus_address, offer_path, park, pump,
     };
     use crate::core::solar::Location as CoreLocation;
     use crate::daemon::{self, CoreMsg};
@@ -878,18 +901,88 @@ mod geoclue {
     /// acquire.** Every failure past the stop check is ADVISORY — it prints, then parks until the
     /// stop sender drops, because GeoClue is advisory (LOCATION-5) and a machine with no geoclue,
     /// no agent and no bus must still dim on time.
-    pub fn serve(inward: ChannelSender<CoreMsg>, offset: chrono::FixedOffset, stop_rx: Receiver<String>) {
+    ///
+    /// ⚠️ This is the PRODUCTION entry point and it owns the stderr report. The reasoning — the gate,
+    /// the counters, the attempt loop — lives in [`serve_with`], which takes the seams a test needs
+    /// (an injectable connection factory and, from 05-02's Task 3, the backoff schedule and the log
+    /// line) and RETURNS what it counted instead of printing it.
+    pub fn serve(
+        inward: ChannelSender<CoreMsg>,
+        offset: chrono::FixedOffset,
+        gate_config: (f64, f64),
+        stop_rx: Receiver<String>,
+    ) {
+        match serve_with(inward, offset, gate_config, stop_rx, connect) {
+            // 05-01's behaviour on the advisory paths: the advisory itself already said why, and a
+            // second line about a thread that never ran would be noise.
+            ServeOutcome::NeverAcquired => {}
+            ServeOutcome::Stopped(report) => {
+                if report.read_failures > 0 || report.no_fix > 0 {
+                    eprintln!(
+                        "meredian: the location thread stopped after {} fixes, {} withheld by the \
+                         sanity gates, {} 'no fix yet', {} dropped and {} unreadable paths",
+                        report.fixes, report.rejected, report.no_fix, report.dropped,
+                        report.read_failures
+                    );
+                } else {
+                    eprintln!(
+                        "meredian: the location thread stopped after {} fixes ({} withheld by the \
+                         sanity gates, {} paths dropped)",
+                        report.fixes, report.rejected, report.dropped
+                    );
+                }
+            }
+        }
+    }
+
+    /// 🔴 **WHAT THE LOCATION THREAD DID WITH ITS LIFE, REPORTED ONCE WHEN IT RETURNS.**
+    ///
+    /// The distinction the enum exists for: a thread that never acquired a client has NOTHING to
+    /// report — its advisory already said why — and a caller that printed a zero-filled summary for
+    /// it would describe a run that never happened.
+    #[derive(Debug, PartialEq)]
+    pub enum ServeOutcome {
+        /// Acquisition never succeeded — no bus, or a denied or absent client. The advisory was
+        /// printed and the thread parked until the stop sender dropped. Nothing was ever read.
+        NeverAcquired,
+        /// The bounded queue and the pump ran until a stop arrived. Carries every count, INCLUDING
+        /// the sanity gates' withheld fixes on [`PumpReport::rejected`].
+        Stopped(PumpReport),
+    }
+
+    /// 🔴 **THE THREAD, WITH ITS SEAMS EXPOSED — and this is what the live-bus witnesses drive.**
+    ///
+    /// Every parameter beyond [`serve`]'s own exists so a test can observe the real assembly without
+    /// touching the process environment or scraping stderr:
+    ///
+    /// - `connect_once` is the connection FACTORY, not a connection. It is called once per attempt,
+    ///   which is RESEARCH OQ-1's "one connection per attempt": a wedged GeoClue connection is
+    ///   discarded with its attempt rather than inherited by the next one. A test hands it a private
+    ///   bus address's connection, which is also why this module never reads
+    ///   [`GEOCLUE_BUS_ADDRESS_VAR`](super::GEOCLUE_BUS_ADDRESS_VAR) on a test's behalf — the env
+    ///   var is a PRODUCTION override, and `set_var` on a thread-spawning test is unsound.
+    /// - `gate_config` is LOCATION-4's `(max_accuracy_m, max_jump_m)`, sampled once by the caller.
+    ///
+    /// The body is `serve`'s body, statement for statement — there is no second implementation to
+    /// drift from the first.
+    pub fn serve_with(
+        inward: ChannelSender<CoreMsg>,
+        offset: chrono::FixedOffset,
+        gate_config: (f64, f64),
+        stop_rx: Receiver<String>,
+        connect_once: impl Fn() -> zbus::Result<Connection>,
+    ) -> ServeOutcome {
         // STEP 1 — the stop check, FIRST and non-blocking.
         if stop_rx.try_recv().is_ok() {
-            return;
+            return ServeOutcome::NeverAcquired;
         }
 
-        let conn = match connect() {
+        let conn = match connect_once() {
             Ok(conn) => conn,
             Err(e) => {
                 advisory(format!("no usable GeoClue bus ({e})"));
                 park(&stop_rx);
-                return;
+                return ServeOutcome::NeverAcquired;
             }
         };
 
@@ -898,7 +991,7 @@ mod geoclue {
             Err(e) => {
                 advisory(format!("could not acquire a GeoClue2 client: {e:?}"));
                 park(&stop_rx);
-                return;
+                return ServeOutcome::NeverAcquired;
             }
         };
 
@@ -914,7 +1007,17 @@ mod geoclue {
         // The main handle cannot be used for that: it is immutably borrowed by `updates`.
         let closer = conn.clone();
 
-        let report = std::thread::scope(|scope| {
+        // 🔴 LOCATION-4's GATE, OWNED FOR THE THREAD'S LIFE. Two numbers and the last accepted fix,
+        // and it holds no bus, no thread and no clock — which is why the rules it enforces are
+        // testable in `tests/location_gates.rs` with no `dbus-daemon` anywhere.
+        let mut gate = Gate::new(gate_config.0, gate_config.1);
+        // 🔴 THE WITHHELD COUNT, KEPT BESIDE THE GATE RATHER THAN INSIDE `pump`. `pump`'s `on_fix`
+        // contract is `FnMut(Fix)` and returns nothing, so the closure is the only place a verdict
+        // can be observed; the count is folded onto the report below, where
+        // [`PumpReport::rejected`]'s own doc says it lives.
+        let mut withheld = 0usize;
+
+        let mut report = std::thread::scope(|scope| {
             // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY** — [`forward_updates`], called
             // rather than inlined. For each signal it takes the `new` argument and `offer_path`s it.
             // No method call, no read, no loop body of its own. A blocking read here would stall the
@@ -935,16 +1038,33 @@ mod geoclue {
                     // because the loop was busy for a microsecond would be losing data to avoid a
                     // wait that is bounded by construction.
                     //
-                    // ⚠️ PD-5: the variant is posted **as it stands today**. `CoreMsg::
-                    // LocationAccepted` is NOT extended here — D6 belongs to 05-02 — and this
-                    // reaches the already-wired engine arm unchanged.
+                    // 🔴 LOCATION-4: the gate runs BEFORE the send, so a rejected fix never reaches
+                    // the loop's channel and never moves the gate's reference.
+                    //
+                    // 🔴 D6: an ACCEPTED fix posts its provenance with it — `source`, `accuracy_m`
+                    // and the fix's OWN `Timestamp` — because a loop that could not attribute a fix
+                    // could not tell `status` anything honest about its own inputs. 05-05's movement
+                    // gate and LOCATION-7's status block are the first consumers.
                     //
                     // 🔴 AND `on_fix` IS THE ONLY CLOCK READ on this thread: `sample_now(offset)`
                     // with the offset the loop already sampled, never a second derivation of it.
-                    let _ = inward.send(CoreMsg::LocationAccepted {
-                        location: CoreLocation { lat: fix.lat, lon: fix.lon },
-                        observed: daemon::sample_now(offset),
-                    });
+                    match gate.check(&fix) {
+                        GateVerdict::Accept => {
+                            let _ = inward.send(CoreMsg::LocationAccepted {
+                                location: CoreLocation { lat: fix.lat, lon: fix.lon },
+                                observed: daemon::sample_now(offset),
+                                quality: LocationQuality {
+                                    source: FixSource::Geoclue,
+                                    accuracy_m: fix.accuracy_m,
+                                    timestamp: fix.timestamp,
+                                },
+                            });
+                        }
+                        // Counted, and never posted. The per-verdict NUMBERS stay on the
+                        // `GateVerdict` — this counter's claim is only "N were read, N were
+                        // withheld", which is exactly the claim it can make.
+                        _ => withheld += 1,
+                    }
                 },
             );
 
@@ -956,18 +1076,8 @@ mod geoclue {
             report
         });
 
-        if report.read_failures > 0 || report.no_fix > 0 {
-            eprintln!(
-                "meredian: the location thread stopped after {} fixes, {} 'no fix yet', \
-                 {} dropped and {} unreadable paths",
-                report.fixes, report.no_fix, report.dropped, report.read_failures
-            );
-        } else {
-            eprintln!(
-                "meredian: the location thread stopped after {} fixes ({} paths dropped)",
-                report.fixes, report.dropped
-            );
-        }
+        report.rejected = withheld;
+        ServeOutcome::Stopped(report)
     }
 
     /// 🔴 **THE RECEIVER, EXTRACTED INTO A NAMED FUNCTION AND `pub` SO A TEST DRIVES *THIS*, NOT A
@@ -1013,8 +1123,8 @@ mod geoclue {
 #[cfg(feature = "dbus")]
 pub use geoclue::{
     AcquireError, Acquired, GeoClueClientProxyBlocking, GeoClueManagerProxyBlocking,
-    LocationUpdated, LocationUpdatedArgs, LocationUpdatedIterator, acquire_and_start, connect,
-    forward_updates, read_location, serve, CLIENT_INTERFACE, SERVICE,
+    LocationUpdated, LocationUpdatedArgs, LocationUpdatedIterator, ServeOutcome, acquire_and_start,
+    connect, forward_updates, read_location, serve, serve_with, CLIENT_INTERFACE, SERVICE,
     DESKTOP_ID, DESKTOP_ID_PROPERTY, DISTANCE_THRESHOLD_M, DISTANCE_THRESHOLD_PROPERTY,
     LOCATION_INTERFACE, REQUESTED_ACCURACY_LEVEL, REQUESTED_ACCURACY_LEVEL_PROPERTY,
     TIME_THRESHOLD_PROPERTY, TIME_THRESHOLD_S,

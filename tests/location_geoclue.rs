@@ -40,13 +40,14 @@
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use meredian::location::{
-    AcquireError, Acquired, CLIENT_INTERFACE, Fix, GEOCLUE_BUS_ADDRESS_VAR, LOCATION_INTERFACE,
-    PATH_QUEUE_CAPACITY, PUMP_POLL, acquire_and_start, forward_updates, offer_path, pump,
-    read_location,
+    AcquireError, Acquired, CLIENT_INTERFACE, Fix, FixSource, GEOCLUE_BUS_ADDRESS_VAR,
+    LOCATION_INTERFACE, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome, default_gate_config,
+    acquire_and_start, forward_updates, offer_path, pump, read_location, serve_with,
 };
 use zbus::zvariant::OwnedObjectPath;
 
@@ -85,6 +86,12 @@ const ALT_LATITUDE: f64 = -45.75;
 const ALT_LONGITUDE: f64 = -120.5;
 const ALT_ACCURACY_M: f64 = 7.5;
 const ALT_TIMESTAMP: (u64, u64) = (1_700_000_900, 250_000);
+
+/// 05-02's LOCATION-4 gate case: an accuracy 60 km past the requirement's 50 km ceiling. The
+/// requirement names the reject example in metres, so this is the number its own text uses.
+const GATE_BAD_ACCURACY_M: f64 = 60_000.0;
+/// The matching accept case — LOCATION-7's own example figure, 3 km.
+const GATE_GOOD_ACCURACY_M: f64 = 3_000.0;
 
 // ---------------------------------------------------------------------------
 // The private bus
@@ -200,6 +207,13 @@ struct FakeClient {
     active: bool,
     deny_start: bool,
     sets: Sets,
+    /// 🔴 05-02's RACE-FREE ORDERING WITNESS, and it exists because `serve_with` drives the
+    /// acquisition on another thread. A test that emitted its signal as soon as it saw four
+    /// `Properties.Set` calls could still lose it: the fake records the fourth Set BEFORE it
+    /// replies, and production subscribes only AFTER that reply. `Start()`, however, is issued
+    /// strictly after the subscription — so a bump here is the first moment an emit cannot be
+    /// missed.
+    starts: Arc<AtomicUsize>,
 }
 
 /// The agent's explanation — GeoClue2's `AccessDenied` carries it and it is the only place it exists.
@@ -276,6 +290,9 @@ impl FakeClient {
     }
 
     async fn start(&mut self) -> zbus::fdo::Result<()> {
+        // 🔴 BUMPED BEFORE THE DENIAL CHECK: the fake is answering `Start`, which production only
+        // issues after the subscription is registered (see the field's doc).
+        self.starts.fetch_add(1, Ordering::SeqCst);
         if self.deny_start {
             return Err(zbus::fdo::Error::AccessDenied(AGENT_EXPLANATION.into()));
         }
@@ -311,6 +328,18 @@ struct FakeLocation {
     longitude: f64,
     accuracy: f64,
     timestamp: (u64, u64),
+    /// 🔴 05-02's READ WITNESS. One `Properties.GetAll` reads every property, so one full read is
+    /// exactly four increments — the deterministic, race-free signal that production's pump has
+    /// READ the served object, which is the moment the gate has run. A test that slept instead
+    /// would be guessing when to look; a test that looked at nothing would assert a count that was
+    /// still zero for the wrong reason.
+    reads: Arc<AtomicUsize>,
+}
+
+impl FakeLocation {
+    fn one_read(&self) {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[zbus::interface(
@@ -321,11 +350,13 @@ struct FakeLocation {
 impl FakeLocation {
     #[zbus(property)]
     fn latitude(&self) -> f64 {
+        self.one_read();
         self.latitude
     }
 
     #[zbus(property)]
     fn longitude(&self) -> f64 {
+        self.one_read();
         self.longitude
     }
 
@@ -333,37 +364,73 @@ impl FakeLocation {
     /// reads THIS property.
     #[zbus(property)]
     fn accuracy(&self) -> f64 {
+        self.one_read();
         self.accuracy
     }
 
     /// `tt` — seconds since the epoch, then microseconds.
     #[zbus(property)]
     fn timestamp(&self) -> (u64, u64) {
+        self.one_read();
         self.timestamp
     }
 }
 
+/// 🔴 **WHAT THE FAKE SERVES AT THE WELL-KNOWN `Location` PATH.**
+///
+/// 05-01 needed exactly one served object, so `Fixture::start` took a `serve_alt: bool`. 05-02's
+/// gate cases need the served VALUES to be test-chosen — a 60 km accuracy is not expressible as a
+/// bool — and the bool's own meaning has to survive for the LOCATION-3 witnesses that already use
+/// it. So the third parameter becomes this enum rather than growing a second one.
+#[derive(Clone, Copy)]
+enum Recipe {
+    /// The 05-01 default object: [`LATITUDE`], [`LONGITUDE`], [`ACCURACY_M`], [`TIMESTAMP`].
+    Default,
+    /// 🔴 05-02's gate cases: a test-chosen fix at the well-known path, so each LOCATION-4
+    /// rejection can be emitted as a REAL signal and read through a REAL `GetAll` — not
+    /// constructed at the pump boundary and called a wire test.
+    Fix(Fix),
+    /// The well-known object PLUS the alt object at [`ALT_LOCATION_PATH`] — LOCATION-3's "the path
+    /// comes from the signal's `new`" shape.
+    DefaultPlusAlt,
+}
+
 /// The default, well-known location.
-fn default_location() -> FakeLocation {
+fn default_location(reads: Arc<AtomicUsize>) -> FakeLocation {
     FakeLocation {
         latitude: LATITUDE,
         longitude: LONGITUDE,
         accuracy: ACCURACY_M,
         timestamp: TIMESTAMP,
+        reads,
     }
 }
 
 /// A **different** location, served at [`ALT_LOCATION_PATH`].
-fn alt_location() -> FakeLocation {
+fn alt_location(reads: Arc<AtomicUsize>) -> FakeLocation {
     FakeLocation {
         latitude: ALT_LATITUDE,
         longitude: ALT_LONGITUDE,
         accuracy: ALT_ACCURACY_M,
         timestamp: ALT_TIMESTAMP,
+        reads,
     }
 }
 
-fn fake_client(sets: Sets) -> FakeClient {
+/// 🔴 **THE TEST-CHOSEN FIX, LAID OVER THE WELL-KNOWN PATH.** The gate case's numbers arrive
+/// through the same four properties a real GeoClue fix would, so what the gate judges is what
+/// `read_location` actually parsed off the wire.
+fn location_from(fix: Fix, reads: Arc<AtomicUsize>) -> FakeLocation {
+    FakeLocation {
+        latitude: fix.lat,
+        longitude: fix.lon,
+        accuracy: fix.accuracy_m,
+        timestamp: fix.timestamp,
+        reads,
+    }
+}
+
+fn fake_client(sets: Sets, starts: Arc<AtomicUsize>) -> FakeClient {
     FakeClient {
         desktop_id: String::new(),
         requested_accuracy_level: 0,
@@ -373,6 +440,7 @@ fn fake_client(sets: Sets) -> FakeClient {
         active: false,
         deny_start: false,
         sets,
+        starts,
     }
 }
 
@@ -387,19 +455,30 @@ struct Fixture {
     _service: zbus::blocking::Connection,
     bus: PrivateBus,
     sets: Sets,
+    /// 🔴 05-02's ordering witness: how many `Start()` calls the fake has answered.
+    starts: Arc<AtomicUsize>,
+    /// 🔴 05-02's read witness: how many property reads the served `Location` object has answered.
+    /// One `GetAll` reads four properties, so the first full read lands this at exactly 4.
+    reads: Arc<AtomicUsize>,
 }
 
 impl Fixture {
-    /// Serves the fake with `deny_start` set as given. `serve_alt` additionally serves a second,
-    /// differently-valued location at a non-well-known path.
-    fn start(test: &str, deny_start: bool, serve_alt: bool) -> Option<Self> {
+    /// Serves the fake with `deny_start` set as given, and the `Location` object the recipe names.
+    fn start(test: &str, deny_start: bool, recipe: Recipe) -> Option<Self> {
         let bus = private_bus(test)?;
         let sets = Sets::default();
-        let mut client = fake_client(sets.clone());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut client = fake_client(sets.clone(), Arc::clone(&starts));
         // 🔴 `deny_start` is what makes F4/D5's two conditions distinguishable, and it has to reach
         // the SERVED object — a fixture that accepted the argument and dropped it would make every
         // denial test below silently vacuous.
         client.deny_start = deny_start;
+
+        let served = match recipe {
+            Recipe::Default | Recipe::DefaultPlusAlt => default_location(Arc::clone(&reads)),
+            Recipe::Fix(fix) => location_from(fix, Arc::clone(&reads)),
+        };
 
         let mut builder = zbus::blocking::connection::Builder::address(bus.address.as_str())
             .expect("private bus address is well-formed")
@@ -409,16 +488,26 @@ impl Fixture {
             .expect("Manager registers")
             .serve_at(CLIENT_PATH, client)
             .expect("Client registers")
-            .serve_at(LOCATION_PATH, default_location())
+            .serve_at(LOCATION_PATH, served)
             .expect("Location registers");
-        if serve_alt {
+        if matches!(recipe, Recipe::DefaultPlusAlt) {
             builder = builder
-                .serve_at(ALT_LOCATION_PATH, alt_location())
+                .serve_at(ALT_LOCATION_PATH, alt_location(Arc::clone(&reads)))
                 .expect("the alt Location registers");
         }
 
         let service = builder.build().expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
-        Some(Self { _service: service, bus, sets })
+        Some(Self { _service: service, bus, sets, starts, reads })
+    }
+
+    /// How many `Start()` calls the fake has answered.
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    /// How many property reads the served `Location` object has answered — four per `GetAll`.
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 
     /// The **production** client's own connection, pointed at this bus.
@@ -463,7 +552,7 @@ impl Fixture {
 /// records satisfies every "the journal equals []" comparison below.
 #[test]
 fn the_settled_sequence_sets_four_properties_in_order() {
-    let Some(fx) = Fixture::start("the_settled_sequence_sets_four_properties_in_order", false, false)
+    let Some(fx) = Fixture::start("the_settled_sequence_sets_four_properties_in_order", false, Recipe::Default)
     else {
         return;
     };
@@ -538,7 +627,7 @@ fn the_settled_sequence_sets_four_properties_in_order() {
 /// journal would be empty.
 #[test]
 fn everything_after_get_client_uses_the_same_connection() {
-    let Some(fx) = Fixture::start("everything_after_get_client_uses_the_same_connection", false, false)
+    let Some(fx) = Fixture::start("everything_after_get_client_uses_the_same_connection", false, Recipe::Default)
     else {
         return;
     };
@@ -610,7 +699,7 @@ fn subscribe_happens_before_start() {
     );
 
     // (b) The behavioural half: a REAL signal crosses the bus and produces a REAL fix.
-    let Some(fx) = Fixture::start("subscribe_happens_before_start", false, false) else {
+    let Some(fx) = Fixture::start("subscribe_happens_before_start", false, Recipe::Default) else {
         return;
     };
     let conn = fx.client();
@@ -632,7 +721,7 @@ fn subscribe_happens_before_start() {
 /// came after `Start()`, this fix would never arrive.
 #[test]
 fn a_signal_emitted_right_after_acquisition_is_not_missed() {
-    let Some(fx) = Fixture::start("a_signal_emitted_right_after_acquisition_is_not_missed", false, false)
+    let Some(fx) = Fixture::start("a_signal_emitted_right_after_acquisition_is_not_missed", false, Recipe::Default)
     else {
         return;
     };
@@ -660,7 +749,7 @@ fn a_signal_emitted_right_after_acquisition_is_not_missed() {
 /// explanation exists. Discarding it turns an actionable error into "something went wrong".
 #[test]
 fn a_denied_start_is_reported_with_the_error_s_own_words() {
-    let Some(fx) = Fixture::start("a_denied_start_is_reported_with_the_error_s_own_words", true, false)
+    let Some(fx) = Fixture::start("a_denied_start_is_reported_with_the_error_s_own_words", true, Recipe::Default)
     else {
         return;
     };
@@ -671,7 +760,7 @@ fn a_denied_start_is_reported_with_the_error_s_own_words() {
     // 🔴 THE PLANTED POSITIVE, and it is the OTHER HALF of this test's pair: the success variant's
     // fake — the same fake with `deny_start` false — produces `Ok`, so a classifier that ALWAYS
     // returned `StartDenied` fails here.
-    let Some(ok_fixture) = Fixture::start("the success half of the pair", false, false) else {
+    let Some(ok_fixture) = Fixture::start("the success half of the pair", false, Recipe::Default) else {
         return;
     };
     let ok_conn = ok_fixture.client();
@@ -720,7 +809,7 @@ fn a_denied_start_is_reported_with_the_error_s_own_words() {
 /// has been emitted, `Location` is `/`, and nothing failed.
 #[test]
 fn a_started_client_with_no_fix_is_not_a_denial() {
-    let Some(fx) = Fixture::start("a_started_client_with_no_fix_is_not_a_denial", false, false) else {
+    let Some(fx) = Fixture::start("a_started_client_with_no_fix_is_not_a_denial", false, Recipe::Default) else {
         return;
     };
     let conn = fx.client();
@@ -752,7 +841,7 @@ fn a_started_client_with_no_fix_is_not_a_denial() {
 /// [`LATITUDE`], so both alternatives are asserted **absent**.
 #[test]
 fn the_object_path_comes_from_the_signal_s_new_argument() {
-    let Some(fx) = Fixture::start("the_object_path_comes_from_the_signal_s_new_argument", false, true)
+    let Some(fx) = Fixture::start("the_object_path_comes_from_the_signal_s_new_argument", false, Recipe::DefaultPlusAlt)
     else {
         return;
     };
@@ -788,7 +877,7 @@ fn the_object_path_comes_from_the_signal_s_new_argument() {
 /// another, reading `old` returns the wrong fix. This kills exactly that mistake.
 #[test]
 fn the_fix_is_read_from_the_new_path_and_not_the_old_one() {
-    let Some(fx) = Fixture::start("the_fix_is_read_from_the_new_path_and_not_the_old_one", false, true)
+    let Some(fx) = Fixture::start("the_fix_is_read_from_the_new_path_and_not_the_old_one", false, Recipe::DefaultPlusAlt)
     else {
         return;
     };
@@ -822,7 +911,7 @@ fn the_fix_is_read_from_the_new_path_and_not_the_old_one() {
 /// Both needles are assembled at RUNTIME so this file's own source cannot satisfy its own check.
 #[test]
 fn nothing_is_read_from_the_slash_path() {
-    let Some(fx) = Fixture::start("nothing_is_read_from_the_slash_path", false, false) else {
+    let Some(fx) = Fixture::start("nothing_is_read_from_the_slash_path", false, Recipe::Default) else {
         return;
     };
     let conn = fx.client();
@@ -926,7 +1015,7 @@ fn exactly_one_get_all_call_lives_in_read_location() {
 /// would otherwise satisfy `dropped > 0`.
 #[test]
 fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
-    let Some(fx) = Fixture::start("a_full_path_queue_drops_instead_of_blocking_on_a_live_bus", false, false)
+    let Some(fx) = Fixture::start("a_full_path_queue_drops_instead_of_blocking_on_a_live_bus", false, Recipe::Default)
     else {
         return;
     };
@@ -1012,7 +1101,7 @@ fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
 /// pins the two-interface shape of LOCATION-1's sequence.
 #[test]
 fn the_introspection_xml_carries_the_five_geoclue_property_names() {
-    let Some(fx) = Fixture::start("the_introspection_xml_carries_the_five_geoclue_property_names", false, false)
+    let Some(fx) = Fixture::start("the_introspection_xml_carries_the_five_geoclue_property_names", false, Recipe::Default)
     else {
         return;
     };
@@ -1123,8 +1212,204 @@ fn the_geoclue_switch_does_not_move_the_control_plane() {
 }
 
 // ---------------------------------------------------------------------------
+// 7. LOCATION-4 + D6 — the gate on the accept path, through the REAL assembly
+// ---------------------------------------------------------------------------
+
+/// 🔴 **LOCATION-4's WITNESS ON THE ACCEPT PATH — and it drives `serve_with`, not a re-spelling of
+/// it.** A gate test that called `Gate::check` directly would pass with the gate unwired from the
+/// thread; a test that rebuilt the pump locally would pass with `serve` posting every fix it read.
+/// So this goes through the production assembly — real receiver, real bounded queue, real reader,
+/// real gate — with only the connection factory injected.
+///
+/// 🔴 **THE ORDERING IS RACE-FREE BY CONSTRUCTION, NOT BY SLEEP.** Three observations, each
+/// bounded and each asserted:
+///
+/// 1. the fake's `Start()` count reaches 1 — production issues `Start` strictly AFTER the
+///    subscription, so an emit after this point cannot be missed;
+/// 2. the served object's read count reaches 4 — one `GetAll` reads four properties, so the pump
+///    has READ the fix, which is the moment the gate has run (the check follows the read in the
+///    same closure);
+/// 3. only then is the stop sender dropped, and the worker joined — the pump finishes the
+///    iteration it is inside before its next non-blocking stop check, so the joined counts are
+///    FINAL rather than a snapshot taken mid-flight.
+#[test]
+fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
+    let Some(fx) = Fixture::start(
+        "the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it",
+        false,
+        Recipe::Fix(Fix {
+            lat: LATITUDE,
+            lon: LONGITUDE,
+            accuracy_m: GATE_BAD_ACCURACY_M,
+            timestamp: TIMESTAMP,
+        }),
+    ) else {
+        return;
+    };
+
+    let (inward, rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let outcome = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            serve_with(inward, offset(), default_gate_config(), stop_rx, || Ok(fx.client()))
+        });
+
+        assert!(
+            wait_until(|| fx.starts() >= 1, gate_ceiling()),
+            "🔴 the settled sequence must reach `Start()` before the signal is emitted — otherwise \
+             the emit could land before the subscription and the assertions below would be \
+             satisfied by a fix that never crossed the bus"
+        );
+        fx.emit(NO_FIX, LOCATION_PATH);
+        assert!(
+            wait_until(|| fx.reads() >= 4, gate_ceiling()),
+            "🔴 the pump must READ the served object (one `GetAll` = four property reads) within \
+             {:?}; a fix never read is a fix never judged, and the rejection count below would be \
+             zero for the wrong reason",
+            gate_ceiling()
+        );
+        drop(stop_tx);
+        worker.join().expect("serve_with returns once its stop sender drops")
+    });
+
+    let ServeOutcome::Stopped(report) = outcome else {
+        panic!(
+            "🔴 acquisition succeeded against the fake, so the pump ran. A `NeverAcquired` here \
+             means the gate was never reached at all."
+        );
+    };
+    assert_eq!(
+        report.fixes, 1,
+        "🔴 PLANTED POSITIVE: the pump DID read the fix off the wire — so the zero below is the \
+         gate WITHHOLDING it, not the fix never arriving"
+    );
+    assert_eq!(
+        report.rejected, 1,
+        "🔴 LOCATION-4: a {GATE_BAD_ACCURACY_M} m fix is past the 50 km ceiling and must be \
+         WITHHELD — counted, not silent, and never posted inward"
+    );
+    // 🔴 A queued message is returned before the senders' disconnection, so this distinguishes
+    // "nothing arrived" from "something arrived and was counted".
+    assert!(
+        rx.try_recv().is_err(),
+        "🔴 LOCATION-4: no `LocationAccepted` may reach the loop's channel for a rejected fix. \
+         The rejection is the gate's whole job."
+    );
+}
+
+/// 🔴 **D6's WITNESS: AN ACCEPTED FIX CARRIES ITS PROVENANCE.** The loop must be able to attribute
+/// every field LOCATION-7 will eventually print — the source that produced the fix, the accuracy
+/// GeoClue itself reported, and the fix's OWN `tt` — and `src/core/` must stay `{{ lat, lon }}`
+/// while it happens.
+///
+/// This is the planted positive for the test above: the same fixture at 3 km rather than 60 km,
+/// with the values asserted field by field.
+#[test]
+fn the_accepted_message_carries_the_fix_quality() {
+    let Some(fx) = Fixture::start(
+        "the_accepted_message_carries_the_fix_quality",
+        false,
+        Recipe::Fix(Fix {
+            lat: LATITUDE,
+            lon: LONGITUDE,
+            accuracy_m: GATE_GOOD_ACCURACY_M,
+            timestamp: TIMESTAMP,
+        }),
+    ) else {
+        return;
+    };
+
+    let (inward, rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let outcome = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            serve_with(inward, offset(), default_gate_config(), stop_rx, || Ok(fx.client()))
+        });
+        assert!(
+            wait_until(|| fx.starts() >= 1, gate_ceiling()),
+            "the settled sequence must reach `Start()` before the emit"
+        );
+        fx.emit(NO_FIX, LOCATION_PATH);
+        assert!(
+            wait_until(|| fx.reads() >= 4, gate_ceiling()),
+            "the pump must read the served object within {:?}",
+            gate_ceiling()
+        );
+        drop(stop_tx);
+        worker.join().expect("serve_with returns once its stop sender drops")
+    });
+
+    let ServeOutcome::Stopped(report) = outcome else {
+        panic!("acquisition succeeded, so the pump ran");
+    };
+    assert_eq!(
+        report.rejected, 0,
+        "🔴 PLANTED POSITIVE: the SAME path at 3 km must not be withheld — otherwise the \
+         rejection test above is satisfied by a gate that refuses everything"
+    );
+
+    match rx.try_recv() {
+        Ok(meredian::daemon::CoreMsg::LocationAccepted { location, quality, .. }) => {
+            assert_eq!(
+                quality.source,
+                FixSource::Geoclue,
+                "🔴 D6: the provenance names WHERE the fix came from — the live provider, not a \
+                 cache or a config value"
+            );
+            assert_eq!(
+                quality.accuracy_m, GATE_GOOD_ACCURACY_M,
+                "🔴 D6: the accuracy is GeoClue2's OWN figure, verbatim — never a re-derived or \
+                 smoothed one"
+            );
+            assert_eq!(
+                quality.timestamp, TIMESTAMP,
+                "🔴 D6: the fix's OWN `tt` rides along, so the gate's ordering arm and 05-05's \
+                 age display read the measurement's clock rather than the daemon's"
+            );
+            assert_eq!(
+                location.lat, LATITUDE,
+                "and `Location` is still `{{ lat, lon }}` — `src/core/` is untouched"
+            );
+            assert_eq!(location.lon, LONGITUDE, "and the longitude came from the same object");
+        }
+        other => panic!(
+            "🔴 a 3 km fix must be ACCEPTED and posted with its quality. Got: {:?}",
+            other.map(|_| "a different CoreMsg variant")
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// A local offset for the 05-02 witnesses. It is never re-derived on the location thread — the
+/// whole point of `observed` is that the loop's own sample is threaded through.
+fn offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(0).expect("UTC is a valid fixed offset")
+}
+
+/// 🔴 **A DERIVED CEILING, NOT A NUMBER CHOSEN AFTER A RUN.** Every 05-02 wait in this file uses
+/// the file's own `patience()` estimator — the same one `fix_through_the_receiver`'s watchdog uses
+/// — and each wait ASSERTS it held, so a ceiling that is too small fails the test rather than
+/// quietly making it vacuous.
+fn gate_ceiling() -> StdDuration {
+    patience()
+}
+
+/// Poll `cond` until it holds or the ceiling expires, then report whether it held.
+fn wait_until(cond: impl Fn() -> bool, ceiling: StdDuration) -> bool {
+    let deadline = std::time::Instant::now() + ceiling;
+    while std::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(StdDuration::from_millis(5));
+    }
+    // One final check at the deadline: a condition that became true during the last 5 ms must not
+    // be reported as a timeout.
+    cond()
+}
 
 /// Extracts one function's body: from `marker` up to the first `\n}\n`, the same idiom as
 /// `tests/hydration_order.rs:351-361` and `tests/daemon_lifecycle.rs:422`.

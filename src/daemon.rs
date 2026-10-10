@@ -583,9 +583,25 @@ pub enum CoreMsg {
     Resumed { observed: TimeSample },
     /// The civil offset changed (LIFECYCLE-7's zone, or a DST boundary).
     OffsetChanged { observed: TimeSample },
-    /// Adopt a location (Phase 5 wires this to GeoClue; the variant exists so Phase 4/5 need no
-    /// signature change).
-    LocationAccepted { location: Location, observed: TimeSample },
+    /// Adopt a location (Phase 5 wires this to GeoClue).
+    ///
+    /// 🔴 **D6, AND IT CHANGED THE SIGNATURE PHASE 3 SAID WOULD NOT CHANGE.** This variant's doc
+    /// used to read "the variant exists so Phase 4/5 need no signature change" — and that was true
+    /// until 05-02 asked what the loop could tell `status` about the fix it had just adopted. The
+    /// answer was nothing: a `{ location, observed }` pair carries no accuracy, no age and no
+    /// source, so LOCATION-4's gates, LOCATION-7's status block and LOCATION-8's movement threshold
+    /// would all have been guessing. The provenance therefore travels BESIDE the location, in
+    /// `crate::location::LocationQuality`, and `src/core/` stays untouched — `Location` remains
+    /// `{ lat, lon }`, because the solar maths needs nothing else.
+    ///
+    /// ⚠️ **`quality` IS DELIBERATELY UNUSED BY THE HANDLER IN 05-02.** The engine arm takes
+    /// `Input::LocationAccepted { location, observed }` exactly as before; 05-05's movement gate is
+    /// `quality`'s first consumer.
+    LocationAccepted {
+        location: Location,
+        observed: TimeSample,
+        quality: crate::location::LocationQuality,
+    },
     /// 04-04: apply a user override. Carries the sample like every other inward variant.
     SetOverride {
         verb: Verb,
@@ -680,7 +696,10 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         CoreMsg::OffsetChanged { observed } => {
             state.engine.handle(Input::OffsetChanged { observed });
         }
-        CoreMsg::LocationAccepted { location, observed } => {
+        CoreMsg::LocationAccepted { location, observed, quality: _quality } => {
+            // ⚠️ 05-02's D6: `quality` rides along and is deliberately unread here. The engine arm
+            // is unchanged, `src/core/` is untouched, and 05-05's movement gate is its first
+            // consumer — see the variant's own doc.
             state.engine.handle(Input::LocationAccepted { location, observed });
         }
         CoreMsg::SetOverride { verb, arg, observed, reply } => {
@@ -1368,8 +1387,22 @@ pub fn run_code(mut state: AppState) -> u8 {
     // Thread 3: the GeoClue2 client, on its own named thread. See the module doc for what each
     // thread carries and why neither reuses the other's name.
     // ⚠️ THE ENGINE'S OFFSET AGAIN, for the same reason as thread 2: one sample, threaded through.
+    //
+    // 🔴 05-02: LOCATION-4's two thresholds, RESOLVED ONCE HERE AT STARTUP and handed to thread 3
+    // as a plain pair — never re-read on that thread, so a threshold cannot move under a running
+    // gate (see `location::spawn_location_thread`'s own note).
+    //
+    // 🔴 **WHY THIS RESOLVES THE DEFAULTS RATHER THAN THE CONFIG FILE'S VALUES, AND WHERE THAT
+    // CHANGES.** `[location]`'s `max_accuracy_m`/`max_jump_m` parse and validate from 05-02 on, but
+    // the FILE's values do not reach this function in this plan: `config::load` returns the frozen
+    // `core::CoreConfig` and the `ConfigFile` dies inside it, so the hand-off would mean editing
+    // `src/main.rs`'s load path — which is 05-04's to do, beside the four-tier chain it builds. The
+    // defaults ARE the requirement's numbers (50 km / 100 km), so LOCATION-4 is fully enforced
+    // today; 05-04 replaces this one call with the resolved `[location]` values. Recorded in
+    // `05-02-SUMMARY.md`.
+    let gate_config = location::default_gate_config();
     let (_tx3, thread3) =
-        location::spawn_location_thread(location_sender, state.engine.snapshot().offset);
+        location::spawn_location_thread(location_sender, state.engine.snapshot().offset, gate_config);
 
     let mut running = true;
     while running {

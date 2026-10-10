@@ -34,7 +34,8 @@ use std::time::{Duration as StdDuration, Instant};
 
 use meredian::location::{
     Fix, GEOCLUE_BUS_ADDRESS_VAR, LOCATION_THREAD_NAME, PATH_QUEUE_CAPACITY, PUMP_POLL, PumpReport,
-    geoclue_bus_address, offer_path, parse_bus_address, pump, spawn_location_thread,
+    default_gate_config, geoclue_bus_address, offer_path, parse_bus_address, pump,
+    spawn_location_thread,
 };
 
 /// Generous enough that no slow CI box flakes it, short enough that a genuinely blocked loop still
@@ -459,7 +460,11 @@ fn location_thread_name_is_a_sibling_of_the_control_thread_name() {
 #[test]
 fn the_spawned_location_thread_carries_the_name_and_stops_on_drop() {
     let (inward, _inward_rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
-    let (stop_tx, handle) = spawn_location_thread(inward, offset());
+    // 🔴 05-02: the gate pair travels with the spawn. The DEFAULTS are what this test supplies,
+    // because what it exercises is the thread's NAME and its STOP discipline — a bus-free spawn
+    // parks before the gate is ever built. That the thresholds reach the pump is witnessed on the
+    // live bus in `tests/location_geoclue.rs`.
+    let (stop_tx, handle) = spawn_location_thread(inward, offset(), default_gate_config());
 
     assert_eq!(
         handle.thread().name(),
