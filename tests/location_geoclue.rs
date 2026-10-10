@@ -1412,9 +1412,12 @@ fn the_accepted_message_carries_the_fix_quality() {
                  cache or a config value"
             );
             assert_eq!(
-                quality.accuracy_m, GATE_GOOD_ACCURACY_M,
+                quality.accuracy_m,
+                Some(GATE_GOOD_ACCURACY_M),
                 "🔴 D6: the accuracy is GeoClue2's OWN figure, verbatim — never a re-derived or \
-                 smoothed one"
+                 smoothed one. `Some`, because a Geoclue fix ALWAYS carries a real measurement; the \
+                 value-less tiers (config, and nothing else) are the only `None` sources, and 05-04 \
+                 converted this field so that absence could be encoded honestly"
             );
             assert_eq!(
                 quality.timestamp, TIMESTAMP,

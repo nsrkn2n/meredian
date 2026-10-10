@@ -38,6 +38,10 @@ use std::time::Duration as StdDuration;
 
 use calloop::channel::Sender as ChannelSender;
 
+use crate::config::LocationSection;
+use crate::core::CoreConfig;
+use crate::core::ScheduleMode as CoreScheduleMode;
+use crate::core::solar::Location as CoreLocation;
 use crate::daemon::CoreMsg;
 
 // ---------------------------------------------------------------------------
@@ -214,9 +218,29 @@ pub enum FixSource {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocationQuality {
     pub source: FixSource,
-    /// METRES. GeoClue2's `Accuracy` verbatim — never a re-derived or smoothed figure.
-    pub accuracy_m: f64,
+    /// METRES, **or `None` WHEN NO MEASUREMENT EXISTS.**
+    ///
+    /// 🔴 **`Option<f64>`, AND THE CONVERSION FROM 05-02's BARE `f64` IS DELIBERATE.** The Config
+    /// tier of LOCATION-6 has no measurement at all: a user-typed coordinate comes with no error
+    /// estimate, and the honest encoding of that is ABSENCE, not a sentinel. An infinite sentinel
+    /// would have been the obvious filler and it is the wrong one — an infinity that later arithmetic,
+    /// a `serde` round-trip or a status renderer could quietly turn into `"inf m"` or an inf-valued
+    /// `min`. 05-05's `LocationStatus.accuracy_m` is already `Option<f64>` and renders `None` as the
+    /// literal `n/a`, so this makes that honest end-to-end instead of mapping a sentinel.
+    ///
+    /// ⚠️ **`Fix::accuracy_m` STAYS A BARE `f64`, AND THE TWO TYPES ARE DIFFERENT FOR EXACTLY THIS
+    /// REASON.** Every `Fix` this phase builds is built from a REAL measurement — a GeoClue fix read
+    /// off the bus, or a cache record only the Geoclue accept path ever wrote — so a `Fix` never
+    /// needs the absence case, and giving it one would let the gate accept a measurement-less value.
+    pub accuracy_m: Option<f64>,
     /// The fix's OWN `Timestamp` as it came off the wire, `(seconds, microseconds)`.
+    ///
+    /// ⚠️ **`(0, 0)` FOR A SEEDED TIER, AND THAT IS INERT RATHER THAN LAZY.** `quality.timestamp` is
+    /// only ever READ by the gate's out-of-order arm ([`Gate::check`]'s arm 4), which runs on the
+    /// GeoClue path alone — a Config or Cache seed never passes through it, because a seed is POSTED
+    /// INWARD, not offered to the gate. And `status` computes `age_s` from the cache FILE's
+    /// `timestamp_s`, not from this field. So the zero pair is never observed as a time, and
+    /// widening it to a second `Option` would encode a distinction nothing reads.
     pub timestamp: (u64, u64),
 }
 
@@ -349,6 +373,215 @@ impl Gate {
         self.last = Some(*fix);
         GateVerdict::Accept
     }
+}
+
+// ---------------------------------------------------------------------------
+// LOCATION-6 — the four-tier coordinate chain. PURE: no bus, no I/O, no clock.
+//
+// The requirement lists the tiers in an order and that order is the whole design: config `[location]`
+// lat/lon → manual schedule times (no coordinates needed) → GeoClue2 → the cached last fix. Wiring
+// them as a nest of `if`s in `run_code` would make the order a reading of control flow; making it ONE
+// decision function makes it a tested fact, and makes tier 2's "skip everything" reachable from a
+// test with no compositor and no bus.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **WHAT THE DAEMON IS GOING TO DO ABOUT LOCATION, DECIDED ONCE AT STARTUP.**
+///
+/// The arms are the requirement's tiers, and the ORDER OF THE MATCH ARMS BELOW IS THE ORDER OF THE
+/// REQUIREMENT — which is why the file's own ordering is the witness, and why each arm carries the
+/// tier number it implements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StartupPlan {
+    /// 🔴 **TIER 2 — A MANUAL SCHEDULE WANTS NO LOCATION MACHINERY AT ALL.**
+    ///
+    /// No coordinates are needed, so no acquisition starts and NOTHING is posted: the behaviour is
+    /// Phase 3's, byte for byte. A manual mode is a manual mode — `mode = "auto"` is the opt-in to
+    /// the automatic schedule, and config coordinates alone must not resurrect a schedule the user
+    /// switched off. [`plan_startup`] asserts this even when coordinates ARE present.
+    ManualSchedule,
+    /// 🔴 **TIER 1 — EXPLICIT `[location] lat` / `lon`. SEED THE SCHEDULE AND DO NOT ACQUIRE.**
+    ///
+    /// Battery, privacy and LOCATION-10's "works with geoclue entirely absent" all follow from the
+    /// skip: with coordinates in the file there is nothing to ask a provider for, so the thread is
+    /// never started and the provider is never contacted.
+    UseConfig { lat: f64, lon: f64 },
+    /// 🔴 **TIERS 3 AND 4 — ACQUIRE, AND MEANWHILE RUN ON THE CACHED LAST FIX IF THERE IS ONE.**
+    ///
+    /// The thread starts either way; `seed` is what the loop holds until a live fix supersedes it.
+    /// If 05-02's gate rejects everything, the seed stands: a 40-hour-old cached fix still beats "no
+    /// location", and the age (05-05's `age_s`) is what keeps that honest rather than silent.
+    Acquire { seed: Option<CacheSeed> },
+}
+
+/// 🔴 **TIER 4's PAYLOAD: the cached fix, as the schedule will run on it.**
+///
+/// ⚠️ **THIS CARRIES MORE THAN THE PLAN'S THREE-FIELD SKETCH, AND THAT IS FORCED RATHER THAN
+/// DECORATIVE.** A `{ lat, lon, age_s }` seed cannot produce the Cache-sourced message the wiring
+/// must post: `LocationQuality::accuracy_m` needs a measurement and `quality.timestamp` needs the
+/// record's own `timestamp_s`. So the seed carries both, copied out of the cache record the
+/// Geoclue accept path wrote — which is also why `accuracy_m` here is a real measurement and only
+/// the Config tier's is `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CacheSeed {
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f64,
+    pub timestamp_s: u64,
+    /// Seconds between the record's `updated_s` and the startup instant. `u64`, saturating, so a
+    /// cache file stamped in the future (a clock change) reads as `0` rather than wrapping.
+    pub age_s: u64,
+}
+
+/// 🔴 **THE DECISION, AS ONE PURE FUNCTION OF THREE INPUTS AND A CLOCK READING PASSED IN.**
+///
+/// `now_s` is a PARAMETER rather than a `Utc::now()` read, for the same reason [`pump`] takes its
+/// estimator as a parameter: the tier decision is then testable with no clock at all, and the caller
+/// does the one read. A pure function that reads the system clock is not a pure function.
+///
+/// The match order is the requirement's order, and it is exhaustive with no `_` arm, so a new tier
+/// cannot be added by falling through to a wrong default.
+pub fn plan_startup(
+    mode: &CoreScheduleMode,
+    coords: Option<(f64, f64)>,
+    cache: Option<&crate::privacy::location_cache::CacheFix>,
+    now_s: u64,
+) -> StartupPlan {
+    // TIER 2 FIRST, and BEFORE the coordinates — see `StartupPlan::ManualSchedule` for why the
+    // manual mode outranks a coordinate pair.
+    if *mode != CoreScheduleMode::Auto {
+        return StartupPlan::ManualSchedule;
+    }
+    match coords {
+        // TIER 1: the file's own coordinates win outright, and the cache is not even read into the
+        // decision. `coords + cache → UseConfig` is the precedence assertion, and the fact that the
+        // cache argument is simply not consulted IS the precedence.
+        Some((lat, lon)) => StartupPlan::UseConfig { lat, lon },
+        // TIERS 3-4: acquire, seeded from the cache when it holds a usable fix.
+        None => StartupPlan::Acquire {
+            seed: cache.map(|fix| CacheSeed {
+                lat: fix.lat(),
+                lon: fix.lon(),
+                accuracy_m: fix.accuracy_m(),
+                timestamp_s: fix.timestamp_s,
+                age_s: now_s.saturating_sub(fix.updated_s),
+            }),
+        },
+    }
+}
+
+/// 🔴 **WHAT THE CONFIG FILE KNOWS THAT THE DAEMON CANNOT RE-DERIVE, RESOLVED ONCE BY THE CALLER.**
+///
+/// The engine's snapshot carries the schedule MODE (core was handed it inside `CoreConfig`), so why
+/// does the mode travel here too? Because the alternative is a SECOND mapping of one concept: reading
+/// the mode back out of `ScheduleKind` would spell the Auto/Manual translation a second time, beside
+/// the one `config.rs` already owns, and two spellings of one rule is the drift shape this codebase
+/// keeps catching. `src/main.rs` holds a `CoreScheduleMode` already, so it passes the same value
+/// rather than asking the daemon to re-derive it.
+///
+/// `coords` and `gate_config` have no other source at all: `AppState` holds no `[location]` section,
+/// because core is frozen and carries none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StartupInputs {
+    /// The schedule mode, which decides whether any location machinery is wanted at all.
+    pub mode: CoreScheduleMode,
+    /// LOCATION-6 tier 1: the config file's validated coordinate pair, or its absence.
+    pub coords: Option<(f64, f64)>,
+    /// LOCATION-4's two thresholds, already resolved against the requirement's defaults.
+    pub gate_config: (f64, f64),
+}
+
+impl StartupInputs {
+    /// From a validated config file: the section's pair, the section's thresholds.
+    pub fn from_loaded(config: &CoreConfig, location: &LocationSection) -> Self {
+        Self {
+            mode: config.schedule.mode,
+            coords: location.coordinates(),
+            gate_config: location.gate_config(),
+        }
+    }
+
+    /// From the built-in defaults: no coordinates, the requirement's own thresholds.
+    ///
+    /// This is the shape of a machine with no config file at all, and it is deliberately identical
+    /// to what an EMPTY `[location]` table produces — `an_absent_table_deserialises_exactly_like_an_
+    /// empty_one` in `config.rs` is the same property one layer down.
+    pub fn from_core_config(config: &CoreConfig) -> Self {
+        Self {
+            mode: config.schedule.mode,
+            coords: None,
+            gate_config: default_gate_config(),
+        }
+    }
+}
+
+/// 🔴 **WHETHER THE GEOCLUE THREAD STARTS, DERIVED FROM THE SAME DECISION.**
+///
+/// Two independent questions — "does this run want automatic location at all?" and "does the file
+/// already answer it?" — asked through ONE function, so the wiring and the tests cannot disagree
+/// about when the thread starts. It calls [`plan_startup`] rather than restating its logic: a second
+/// spelling of the rule is the shape that lets them drift.
+///
+/// The `None` cache and the `0` clock are inert here — neither can move an `Acquire` arm to a
+/// different arm — and that is why this wrapper is total rather than a three-way match of its own.
+pub fn should_acquire(mode: &CoreScheduleMode, coords: Option<(f64, f64)>) -> bool {
+    matches!(
+        plan_startup(mode, coords, None, 0),
+        StartupPlan::Acquire { .. }
+    )
+}
+
+/// 🔴 **THE SEED BLOCK OF `run_code`, EXTRACTED SO IT IS TESTABLE WITHOUT THE LOOP.**
+///
+/// `run_code` owns an event loop and a `calloop` channel, so a witness that had to drive it could
+/// not observe what was posted. Returning the messages instead of sending them makes the whole
+/// startup posting a value: the wiring is one `for` loop over this, and a test asserts on the
+/// messages directly.
+///
+/// The `offset` is the ENGINE's, passed in exactly as the geoclue thread receives it — ONE offset,
+/// sampled once by the caller, never re-derived here.
+///
+/// An empty `Vec` is a REAL ANSWER and not a failure: `ManualSchedule` posts nothing, and
+/// `Acquire` without a cache posts nothing and waits for the provider.
+pub fn startup_seeds(plan: &StartupPlan, offset: chrono::FixedOffset) -> Vec<CoreMsg> {
+    let (location, quality) = match plan {
+        // Nothing to post. The arm exists so the match is exhaustive over the enum rather than
+        // relying on the other two arms covering everything.
+        StartupPlan::ManualSchedule => return Vec::new(),
+        StartupPlan::UseConfig { lat, lon } => (
+            CoreLocation { lat: *lat, lon: *lon },
+            LocationQuality {
+                source: FixSource::Config,
+                // 🔴 NO MEASUREMENT EXISTS — absence, not a sentinel (see `LocationQuality::
+                // accuracy_m`). 05-05 renders this `None` as `n/a`.
+                accuracy_m: None,
+                // Inert: the out-of-order gate only ever sees the GeoClue path. See the field's doc.
+                timestamp: (0, 0),
+            },
+        ),
+        StartupPlan::Acquire {
+            seed: Some(seed),
+        } => (
+            CoreLocation {
+                lat: seed.lat,
+                lon: seed.lon,
+            },
+            LocationQuality {
+                source: FixSource::Cache,
+                // A cache record ALWAYS carries a real measurement, because only the Geoclue accept
+                // path ever writes one — so this is `Some`, where tier 1's is `None`.
+                accuracy_m: Some(seed.accuracy_m),
+                // The record's own `timestamp_s`, not the daemon's: an age computed from the
+                // measurement's clock is the one `status` can explain.
+                timestamp: (seed.timestamp_s, 0),
+            },
+        ),
+        StartupPlan::Acquire { seed: None } => return Vec::new(),
+    };
+    vec![CoreMsg::LocationAccepted {
+        location,
+        observed: crate::daemon::sample_now(offset),
+        quality,
+    }]
 }
 
 // ---------------------------------------------------------------------------
@@ -608,7 +841,7 @@ fn park(stop_rx: &Receiver<String>) {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "dbus")]
-mod geoclue {
+    mod geoclue {
     use super::{
         BackoffSchedule, Fix, FixSource, FIRST_FIX_TIMEOUT, Gate, GateVerdict, LocationQuality,
         PATH_QUEUE_CAPACITY, PUMP_POLL, PumpReport, geoclue_bus_address, offer_path, pump,
@@ -1346,7 +1579,7 @@ mod geoclue {
                                     observed: daemon::sample_now(offset),
                                     quality: LocationQuality {
                                         source: FixSource::Geoclue,
-                                        accuracy_m: fix.accuracy_m,
+                                        accuracy_m: Some(fix.accuracy_m),
                                         timestamp: fix.timestamp,
                                     },
                                 });

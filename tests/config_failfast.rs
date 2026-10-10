@@ -180,3 +180,104 @@ fn an_unknown_subcommand_is_a_usage_error() {
         .expect("exit code is always present");
     assert_eq!(code, 2, "an unrecognised subcommand is a usage error");
 }
+
+// ---------------------------------------------------------------------------
+// LOCATION-6 tier 1 — `[location] lat` / `lon`, exit 4 with a message that names the rule.
+//
+// CORE-14's contract is checked through the BINARY here, as the whole file is: the library-level
+// witnesses live in `src/config.rs`'s own test module, and this suite proves the exit code follows.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **PLANTED POSITIVE.** A complete, in-range pair loads, so every rejection below is measured
+/// against a validator that accepts — otherwise a validator that refused everything would pass them
+/// all. `empty.schedule.mode == Auto` still holds, which is the old emptiness test's own property.
+#[test]
+fn a_complete_coordinate_pair_is_valid() {
+    assert_eq!(
+        run_check_config("[location]\nlat = 51.5074\nlon = -0.1278\n"),
+        0,
+        "a complete, in-range pair is a valid configuration"
+    );
+}
+
+/// A HALF pair is exit 4: a half coordinate is how a silent wrong-place schedule starts.
+#[test]
+fn a_half_coordinate_pair_is_a_config_error() {
+    for doc in [
+        "[location]\nlat = 51.5074\n",
+        "[location]\nlon = -0.1278\n",
+    ] {
+        assert_eq!(
+            run_check_config(doc),
+            4,
+            "exactly one of lat/lon is a configuration error, not a default applied to the other: {doc:?}"
+        );
+    }
+}
+
+/// Out of range, in both directions, and non-finite. CORE-14: exit 4, never a silent clamp — core
+/// owns *bands*, config owns *shape*.
+#[test]
+fn an_out_of_range_or_non_finite_coordinate_is_a_config_error() {
+    for doc in [
+        "[location]\nlat = 91\nlon = 0\n",
+        "[location]\nlat = -90.1\nlon = 0\n",
+        "[location]\nlat = 0\nlon = 181\n",
+        "[location]\nlat = 0\nlon = -180.5\n",
+        "[location]\nlat = nan\nlon = 0\n",
+        "[location]\nlat = 0\nlon = inf\n",
+    ] {
+        assert_eq!(
+            run_check_config(doc),
+            4,
+            "an unusable coordinate is rejected at load, so it can never reach core: {doc:?}"
+        );
+    }
+}
+
+/// 🔴 **THE BOUNDARIES THEMSELVES ARE LEGAL** — `|lat| ≤ 90` and `|lon| ≤ 180` inclusive. A station at
+/// the pole is a place, and the polar policy exists precisely because such a place schedules.
+#[test]
+fn the_coordinate_boundaries_are_accepted() {
+    assert_eq!(
+        run_check_config("[location]\nlat = 90\nlon = -180\n"),
+        0,
+        "the poles and the antimeridian are coordinates, not errors"
+    );
+}
+
+/// The MESSAGE names the key, the value and the legal range — CORE-14's "specific message" half,
+/// which an exit code alone cannot witness.
+#[test]
+fn the_coordinate_error_message_names_the_key_value_and_range() {
+    let err = meredian::config::parse_str(
+        "[location]\nlat = 91\nlon = 0\n",
+        Path::new("<test>"),
+    )
+    .expect_err("91 is not a latitude");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("lat"),
+        "the message must name the offending key: {msg}"
+    );
+    assert!(
+        msg.contains("91"),
+        "…and the offending value: {msg}"
+    );
+    assert!(
+        msg.contains("[-90, 90]"),
+        "…and the legal range, so the fix is obvious: {msg}"
+    );
+}
+
+/// A coordinates table and the acquisition thresholds in the SAME `[location]` table must coexist:
+/// that is the ordinary real-world file, and the one-sided tests must not have made it illegal.
+#[test]
+fn coordinates_and_thresholds_coexist_in_one_table() {
+    assert_eq!(
+        run_check_config(
+            "[location]\nlat = 51.5074\nlon = -0.1278\nmax_accuracy_m = 1500.0\nmax_jump_m = 25000.0\n"
+        ),
+        0
+    );
+}

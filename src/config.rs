@@ -77,20 +77,25 @@ pub struct ConfigFile {
     pub location: LocationSection,
 }
 
-/// 🔴 **LOCATION-4's `[location]` TABLE — ACQUISITION THRESHOLDS, NOT SCHEDULE COORDINATES.**
+/// 🔴 **LOCATION-4's THRESHOLDS *AND* LOCATION-6's TIER-1 COORDINATES, IN ONE `[location]` TABLE.**
 ///
-/// Both fields are `Option`, and `None` means "absent", which resolves to
-/// [`crate::location::DEFAULT_MAX_ACCURACY_M`] / [`crate::location::DEFAULT_MAX_JUMP_M`] at the
-/// hand-off. That two-step is deliberate: an absent key must mean the requirement's DEFAULT rather
-/// than a value baked into the TOML layer, so changing the default is a change to one constant and not
-/// a silent redefinition of what an omitted key parses as.
+/// Every field is an `Option`, and `None` means "absent". Absence resolves at the HAND-OFF rather
+/// than in the TOML layer: the two THRESHOLDS fall back to
+/// [`crate::location::DEFAULT_MAX_ACCURACY_M`] / [`crate::location::DEFAULT_MAX_JUMP_M`], so
+/// changing a default is a change to one constant and not a silent redefinition of what an omitted
+/// key parses as.
 ///
-/// ⚠️ **NO `lat` / `lon` HERE, AND THE DEFERRED `BadCoordinates` VARIANT BELOW IS WHY.** Phase 1's
-/// schema has no `location` section at all — STATE.md [Order] settles that the manual schedule ships a
-/// full phase before GeoClue — and out-of-range coordinates are a location-*acquisition* concern that
-/// belongs with the gate, not with the schedule. 05-04 adds the coordinates and rewrites the
-/// `ConfigError::BadCoordinates` note; this plan adds only the thresholds, so that note's wording is
-/// left intact.
+/// 🔴 **`lat` / `lon` ARE TIER 1 OF THE COORDINATE CHAIN, AND "BOTH OR NEITHER" IS THE ONLY LEGAL
+/// PARTIAL STATE.** A half coordinate is how a silent wrong-place schedule starts: a user who writes
+/// only `lon` gets a schedule resolved from a latitude they never stated. So `lat` alone is
+/// [`ConfigError::BadCoordinates`], and so is a coordinate past the pole or a non-finite one.
+///
+/// ⚠️ **WHY THE CHECK LIVES HERE AND NOT IN `core::solar`** — that module's own doc says it verbatim:
+/// `sunrise::Coordinates::new` returns `Option`, so out-of-range is a CONFIG error, not a solar one.
+/// Validating here is what keeps an out-of-range coordinate from ever reaching core, which is the
+/// half of the old note that stays true. What is no longer true is the other half: the note used to
+/// record the ABSENCE of `[location]` as a Phase-5 deferral. The section exists, its coordinates are
+/// validated, and the chain that consumes them is [`crate::location::plan_startup`].
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocationSection {
@@ -100,6 +105,41 @@ pub struct LocationSection {
     /// METRES. `None` ⇒ [`crate::location::DEFAULT_MAX_JUMP_M`] (the requirement's 100 km).
     #[serde(default, deserialize_with = "de_max_jump_m")]
     pub max_jump_m: Option<f64>,
+    /// DEGREES. LOCATION-6 tier 1. `None` ⇒ absent, which is the whole of tier 1's absence.
+    #[serde(default)]
+    pub lat: Option<f64>,
+    /// DEGREES. LOCATION-6 tier 1. Must accompany `lat`: both present or both absent.
+    #[serde(default)]
+    pub lon: Option<f64>,
+}
+
+impl LocationSection {
+    /// The tier-1 pair, when both sides are present.
+    ///
+    /// 🔴 **A METHOD, NOT A FIELD, AND THAT IS THE POINT.** [`ConfigFile::validate`] has already
+    /// rejected every other state, so this is total over a validated file — but exposing the pair as
+    /// a derived value means no caller can read a half coordinate by forgetting to check the other
+    /// side. The two fields stay `pub` so `PartialEq` and the tests can see them; the PAIR is what
+    /// the daemon consumes.
+    pub fn coordinates(&self) -> Option<(f64, f64)> {
+        match (self.lat, self.lon) {
+            (Some(lat), Some(lon)) => Some((lat, lon)),
+            _ => None,
+        }
+    }
+
+    /// 🔴 **LOCATION-4's TWO THRESHOLDS, RESOLVED AGAINST THE REQUIREMENT'S OWN DEFAULTS, IN ONE
+    /// PLACE.** `location::default_gate_config()` is the single spelling of 50 km / 100 km and the
+    /// gate's `None` resolution calls it too, so the file's values and the built-in defaults cannot
+    /// drift apart. This is the hand-off 05-02 recorded here as its own: until 05-04, nothing read
+    /// the file's values and the defaults stood alone.
+    pub fn gate_config(&self) -> (f64, f64) {
+        let (max_accuracy_m, max_jump_m) = crate::location::default_gate_config();
+        (
+            self.max_accuracy_m.unwrap_or(max_accuracy_m),
+            self.max_jump_m.unwrap_or(max_jump_m),
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -365,22 +405,28 @@ fn de_max_jump_m<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, 
 // the offending value AND the rule it broke.
 // ---------------------------------------------------------------------------
 
-/// ⚠️ There is deliberately **no** `BadCoordinates { lat, lon }` variant, even
-/// though the Phase 5 auto schedule needs a location. Phase 1's schema has no
-/// `location` section at all: STATE.md [Order] settles that the manual schedule
-/// ships a full phase before GeoClue, and `01-CONTEXT.md` `<deferred>` rules out
-/// named time zones ("v0.1 needs only wall-clock `HH:MM` plus an offset sample, never
-/// an IANA zone lookup"). Out-of-range coordinates are a location-*acquisition*
-/// concern, and `sunrise::Coordinates::new` returns `Option`, so the check belongs in
-/// Phase 5 where the location is obtained. Its absence here is a decision, not an
-/// oversight.
+/// 🔴 **LOCATION-6's TIER-1 REJECTION: a half coordinate, or one that is out of range or not finite.**
 ///
-/// ⚠️ **05-02 HAS NOW ADDED THE `[location]` TABLE, AND THIS NOTE IS STILL CORRECT.** What landed is
-/// the two ACQUISITION-SIDE sanity THRESHOLDS (`max_accuracy_m`, `max_jump_m`), validated at
-/// deserialise time by `non_negative_metres`; `lat`/`lon` are still absent and still are 05-04's, so
-/// the "no `BadCoordinates` yet" half of this note stands unchanged. What is no longer true is the
-/// first sentence's premise — the schema does have a `location` section — so a reader is told here
-/// rather than left to infer it from the struct.
+/// ⚠️ **THE NOTE THAT USED TO SIT HERE WAS TRUE AND IS NOW FALSE, AND IT WAS REWRITTEN IN THE SAME
+/// COMMIT AS THE CODE THAT FALSIFIED IT.** It read "there is deliberately **no** `BadCoordinates`
+/// variant", recorded the absence of `[location]` as a Phase-5 deferral, and called out-of-range
+/// coordinates a location-*acquisition* concern belonging with the gate. All three halves aged
+/// differently:
+///
+/// - **The section now exists.** `[location]` carries LOCATION-4's thresholds from 05-02 on and
+///   LOCATION-6's `lat`/`lon` from this plan on.
+/// - **The check still belongs HERE, and still not in `core::solar`.** That module's doc is quoted
+///   above: `Coordinates::new` returns `Option`, so out-of-range is a CONFIG error. What this variant
+///   adds is the *pair* rule, which a `deserialize_with` cannot express — a field-level deserialiser
+///   cannot see its sibling — so the pair half of the rule necessarily lives in
+///   [`ConfigFile::validate`], beside the other cross-field rules.
+/// - **An out-of-range coordinate still never reaches core**, and now that is enforced rather than
+///   argued: `validate()` rejects it, so the `CoreConfig` handed to `Engine::new` cannot carry one.
+///
+/// What carries a coordinate into the daemon is not this error but [`LocationSection::coordinates`],
+/// read by `src/main.rs` on the way to [`crate::location::plan_startup`] — the four-tier chain
+/// (`config → manual times → geoclue → cached last fix`), whose one-line summary is that: tier 1
+/// short-circuits the other two.
 #[derive(Debug)]
 pub enum ConfigError {
     Read {
@@ -412,6 +458,11 @@ pub enum ConfigError {
     },
     KelvinNotFinite {
         got: f64,
+    },
+    /// A half coordinate pair, or a coordinate out of range or not finite. The message names the
+    /// key, the value and the legal range, CORE-14's "rejected with a specific message" contract.
+    BadCoordinates {
+        reason: String,
     },
 }
 
@@ -464,6 +515,11 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "tint.temperature = {got} is not a finite number of Kelvin"
             ),
+            // The reason is assembled at the throw site because it is the only variant whose
+            // message has to name ONE of two keys AND the value AND the legal range — and the
+            // "which key" half is only knowable there. It is rendered verbatim, so nothing here can
+            // reword a message without the test that asserts on the wording noticing.
+            Self::BadCoordinates { reason } => write!(f, "{reason}"),
         }
     }
 }
@@ -485,6 +541,53 @@ impl std::error::Error for ConfigError {
 // `deserialize_with` function cannot see sibling fields, so this is the only place
 // rules (b) `on == off`, (c) `fade < 10 s` and (d) `on < off` can live.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// LOCATION-6's coordinate rules — the cross-field half of `[location]`
+//
+// Why a free function and not a `deserialize_with`: `non_negative_metres` above is per FIELD and
+// cannot see its sibling, so the pair rule has exactly one possible home — beside the other
+// cross-field rules in `validate`. The range rule could have been a `deserialize_with`, and putting
+// it here instead keeps both halves of one rule in one body: a reader who learns where the pair rule
+// lives has also found where the range rule lives.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE TWO RULES, IN THE ORDER THEY ARE WORTH CHECKING.**
+///
+/// 1. **PAIR.** Both of `lat`/`lon` present, or neither. A half coordinate is how a silent
+///    wrong-place schedule starts — the schedule would resolve from a latitude the user never
+///    stated — so it is a load-time error rather than a default applied to the missing half.
+/// 2. **RANGE.** `|lat| ≤ 90`, `|lon| ≤ 180`, and both finite. `sunrise::Coordinates::new` returns
+///    `Option` (quoted on [`ConfigError`]), so this is the check that keeps an out-of-range
+///    coordinate from ever reaching core — and `NaN` is caught by the same `is_finite` test, because
+///    every comparison against `NaN` is false and a range test alone would accept it.
+fn validate_coordinates(location: &LocationSection) -> Result<(), ConfigError> {
+    let (lat, lon) = match (location.lat, location.lon) {
+        (None, None) => return Ok(()),
+        (Some(lat), Some(lon)) => (lat, lon),
+        (Some(_), None) => {
+            return Err(ConfigError::BadCoordinates {
+                reason: "coordinates must be given as a pair; only lat was set".to_owned(),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::BadCoordinates {
+                reason: "coordinates must be given as a pair; only lon was set".to_owned(),
+            });
+        }
+    };
+    for (key, got, limit) in [("lat", lat, 90.0), ("lon", lon, 180.0)] {
+        if !got.is_finite() || got.abs() > limit {
+            return Err(ConfigError::BadCoordinates {
+                reason: format!(
+                    "[location] {key} = {got} is not a coordinate on Earth: it must be a finite \
+                     number of degrees within [-{limit}, {limit}]"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 impl ConfigFile {
     /// Cross-field rules. Deserialisation already handled shape and unknown keys.
@@ -549,6 +652,11 @@ impl ConfigFile {
                 // SUMMARY, and reserved for Phase 3's CLI, which can warn.
             }
         }
+
+        // 6. LOCATION-6 tier 1: `[location] lat` / `lon`. The pair rule and the range rule, in the
+        //    only place that can see both fields — a `deserialize_with` runs per FIELD and can never
+        //    know whether its sibling arrived.
+        validate_coordinates(&self.location)?;
 
         // 7. The single seam between the parse shape and the core shape. `Multipliers`
         //    and `CurveKind` are plain data with no serde (`src/core/mod.rs` is frozen
@@ -630,24 +738,58 @@ impl ConfigFile {
 // without capturing stderr from a subprocess.
 // ---------------------------------------------------------------------------
 
-/// Parse a TOML document from memory and validate it.
-pub fn parse_str(text: &str, origin: &Path) -> Result<CoreConfig, ConfigError> {
+/// 🔴 **WHAT A LOAD ACTUALLY PRODUCES, AND WHY `load` DOES NOT RETURN IT.**
+///
+/// A validated [`CoreConfig`] cannot carry `[location]`'s coordinates: core is frozen, has no serde
+/// and no location section, and LOCATION-6's tier 1 is a SOURCE-layer concern rather than a
+/// schedule one. But `meredian run` needs the pair, so the parse keeps the section it validated
+/// instead of discarding it — which is also why [`validate_coordinates`] runs on the raw
+/// [`ConfigFile`] before the pair is handed out: the caller receives a section that has already been
+/// through both rules.
+#[derive(Debug)]
+pub struct Loaded {
+    /// The frozen core shape, exactly as `load` returns it.
+    pub config: CoreConfig,
+    /// The `[location]` section, validated. `coordinates()` is its tier-1 pair.
+    pub location: LocationSection,
+}
+
+/// Parse a TOML document from memory and validate it, keeping the `[location]` section.
+pub fn parse_str_full(text: &str, origin: &Path) -> Result<Loaded, ConfigError> {
     let raw: ConfigFile = toml::from_str(text)
         .map_err(|source| ConfigError::Parse {
             path: origin.into(),
             source,
         })?;
-    raw.validate()
+    // The coordinate rules run inside `validate`, so the section handed out has been through them.
+    let config = raw.validate()?;
+    // A partial move, legal because `ConfigFile` has no `Drop`: the borrow `validate` took has
+    // ended, and the remaining fields are not needed here.
+    let location = raw.location;
+    Ok(Loaded { config, location })
+}
+
+/// Parse a TOML document from memory and validate it.
+pub fn parse_str(text: &str, origin: &Path) -> Result<CoreConfig, ConfigError> {
+    parse_str_full(text, origin).map(|loaded| loaded.config)
 }
 
 /// Read a file and validate it. The only filesystem read in the crate.
 pub fn load(path: &Path) -> Result<CoreConfig, ConfigError> {
+    load_full(path).map(|loaded| loaded.config)
+}
+
+/// Read a file and validate it, keeping the `[location]` section for the caller that needs tier 1.
+///
+/// This is what `meredian run` uses: it needs the coordinate pair, and a second read of the same
+/// file would be a second chance for the two reads to disagree.
+pub fn load_full(path: &Path) -> Result<Loaded, ConfigError> {
     let text = std::fs::read_to_string(path)
         .map_err(|source| ConfigError::Read {
             path: path.into(),
             source,
         })?;
-    parse_str(&text, path)
+    parse_str_full(&text, path)
 }
 
 /// CORE-14: config errors are process exit code 4.
@@ -876,6 +1018,12 @@ mod tests {
                 "multipliers.g = -0.5",
             ),
             (ConfigError::KelvinNotFinite { got: f64::NAN }, "NaN"),
+            (
+                ConfigError::BadCoordinates {
+                    reason: "coordinates must be given as a pair; only lat was set".to_owned(),
+                },
+                "only lat was set",
+            ),
         ];
         for (err, must_contain) in cases {
             let msg = err.to_string();
@@ -1067,6 +1215,144 @@ mod tests {
         assert!(
             err.to_string().contains("definitely-not-here.toml"),
             "the message must name the path: {err}"
+        );
+    }
+
+    // ---- LOCATION-6 tier 1: the pair rule and the range rule.
+
+    /// Both sides absent is the ordinary case and must stay valid: a config with no `[location]` at
+    /// all is Phase 3's floor, and the four-tier chain's remaining tiers are unchanged.
+    #[test]
+    fn an_absent_coordinate_pair_is_valid_and_means_no_tier_one() {
+        let loaded = parse_str_full("", Path::new("<test>")).expect("no [location] is valid");
+        assert_eq!(loaded.location.coordinates(), None);
+        assert_eq!(loaded.location.gate_config(), (50_000.0, 100_000.0));
+    }
+
+    /// 🔴 **PLANTED POSITIVE, and it is what makes the rejections below meaningful.** London loads,
+    /// so the range rule is not satisfied by a validator that refuses everything.
+    #[test]
+    fn a_well_formed_coordinate_pair_loads() {
+        let loaded = parse_str_full(
+            "[location]\nlat = 51.5074\nlon = -0.1278\n",
+            Path::new("<test>"),
+        )
+        .expect("London is a coordinate pair");
+        assert_eq!(loaded.location.coordinates(), Some((51.5074, -0.1278)));
+        // …and the schedule's own default is untouched by it, which is the old emptiness test's
+        // property: an added [location] must not change what [schedule] defaults to.
+        assert_eq!(loaded.config.schedule.mode, CoreScheduleMode::Auto);
+    }
+
+    /// A half coordinate is rejected, and the message names WHICH half arrived — because "must be
+    /// given as a pair" alone would leave a user hunting for the half they omitted.
+    #[test]
+    fn a_half_coordinate_pair_is_rejected_and_names_the_side_that_arrived() {
+        for (doc, missing) in [
+            ("[location]\nlat = 51.5074\n", "only lat was set"),
+            ("[location]\nlon = -0.1278\n", "only lon was set"),
+        ] {
+            let err = parse_str(doc, Path::new("<test>"))
+                .expect_err("a half coordinate must be rejected");
+            assert!(
+                matches!(err, ConfigError::BadCoordinates { .. }),
+                "a half pair gave the wrong variant: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("must be given as a pair"),
+                "the message must state the rule: {msg}"
+            );
+            assert!(
+                msg.contains(missing),
+                "the message must name the side that arrived, so the user knows what to add: {msg}"
+            );
+        }
+    }
+
+    /// Out of range, in both directions, and non-finite. Each message names the key, the VALUE and
+    /// the legal range — CORE-14's "specific message" contract, which a generic "bad coordinates"
+    /// would not satisfy.
+    #[test]
+    fn an_out_of_range_or_non_finite_coordinate_is_rejected_with_the_range_named() {
+        for (doc, key, must_contain) in [
+            ("[location]\nlat = 91\nlon = 0\n", "lat", "91"),
+            ("[location]\nlat = -90.1\nlon = 0\n", "lat", "-90.1"),
+            ("[location]\nlat = 0\nlon = 181\n", "lon", "181"),
+            ("[location]\nlat = 0\nlon = -180.5\n", "lon", "-180.5"),
+            ("[location]\nlat = nan\nlon = 0\n", "lat", "NaN"),
+            ("[location]\nlat = 0\nlon = inf\n", "lon", "inf"),
+        ] {
+            let err =
+                parse_str(doc, Path::new("<test>")).expect_err("an unusable coordinate is rejected");
+            assert!(
+                matches!(err, ConfigError::BadCoordinates { .. }),
+                "{doc:?} gave the wrong variant: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(key), "the message must name the key: {msg}");
+            assert!(
+                msg.contains(must_contain),
+                "the message must name the offending value: {msg}"
+            );
+            assert!(
+                msg.contains("[-90, 90]") || msg.contains("[-180, 180]"),
+                "the message must state the legal range: {msg}"
+            );
+        }
+    }
+
+    /// 🔴 **THE BOUNDARIES THEMSELVES ARE LEGAL, and this is the planted positive for the range
+    /// rule rather than for the pair rule.** `|lat| ≤ 90` is inclusive: a station at the pole is a
+    /// place, and the polar policy (LOCATION-11) exists precisely because such a place schedules.
+    #[test]
+    fn the_coordinate_boundaries_are_inclusive() {
+        let loaded = parse_str_full(
+            "[location]\nlat = 90\nlon = -180\n",
+            Path::new("<test>"),
+        )
+        .expect("the poles and the antimeridian are coordinates");
+        assert_eq!(loaded.location.coordinates(), Some((90.0, -180.0)));
+    }
+
+    /// The `[location]` section keeps its THRESHOLD defaults and honours its own values, so the
+    /// coordinate rules and the gate hand-off cannot drift apart inside one table.
+    #[test]
+    fn the_gate_config_resolves_the_files_values_against_the_defaults() {
+        let (acc, jump) = parse_str_full(
+            "[location]\nmax_accuracy_m = 1500.0\nmax_jump_m = 25000.0\n",
+            Path::new("<test>"),
+        )
+        .expect("thresholds alone are valid")
+        .location
+        .gate_config();
+        assert_eq!((acc, jump), (1500.0, 25_000.0));
+
+        // A coordinate pair and thresholds in the SAME table is the ordinary real-world file, so
+        // the one-sided tests must not have made the combination illegal.
+        let both = parse_str_full(
+            "[location]\nlat = 1\nlon = 2\nmax_accuracy_m = 10\n",
+            Path::new("<test>"),
+        )
+        .expect("coordinates and thresholds coexist")
+        .location;
+        assert_eq!(both.coordinates(), Some((1.0, 2.0)));
+        assert_eq!(both.gate_config(), (10.0, 100_000.0), "the other default still applies");
+    }
+
+    /// An unknown key in the coordinate table is still rejected, so adding `lat`/`lon` did not
+    /// quietly turn off `deny_unknown_fields` for `[location]`.
+    #[test]
+    fn an_unknown_location_key_is_still_rejected() {
+        let err = parse_str("[location]\nlatitude = 51.5\n", Path::new("<test>"))
+            .expect_err("a misspelled key must be rejected");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "the message must classify the failure: {err}"
+        );
+        assert!(
+            err.to_string().contains("`latitude`"),
+            "the message must name the offending key: {err}"
         );
     }
 }
