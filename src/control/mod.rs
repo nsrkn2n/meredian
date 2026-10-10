@@ -292,9 +292,11 @@ pub use client::{exit_code, Probe, UsageKind};
 #[cfg(feature = "dbus")]
 pub mod dbus_iface {
     use super::{ControlDispatch, Verb};
+    use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use zbus::zvariant::OwnedValue;
+    use zbus::names::InterfaceName;
+    use zbus::zvariant::{OwnedValue, Value};
 
     /// The exported interface object. It holds ONLY a dispatcher — never an `AppState`, never a
     /// `Mutex` over one. Anything else would be the shared-interior-mutability defect
@@ -322,14 +324,124 @@ pub mod dbus_iface {
                 .map(|(next, _enabled, _t, _transitioning)| next)
                 .map_err(|e| zbus::fdo::Error::Failed(format!("the control loop went away: {e}")))
         }
+
+        /// 🔴 CONTROL-2's DYNAMIC CLAUSE: broadcast `PropertiesChanged` for the properties that
+        /// actually changed, and NOTHING for a no-op.
+        ///
+        /// ## WHY THIS EXISTS AT ALL
+        ///
+        /// `04-VERIFICATION` and `04-UAT` test 11 measured the gap this closes: a live
+        /// `busctl capture` wrapped around a toggle that flipped `Enabled` true→false recorded
+        /// **0 signal lines**. Both properties carried `emits-change` on the wire and neither had
+        /// a single emission site — so the doc comment below, "the property is the mechanism a
+        /// signal-only client depends on", was describing a capability that did not exist.
+        ///
+        /// ## WHY `zbus::fdo::Properties::properties_changed` AND NOT A HAND-ROLLED TUPLE
+        ///
+        /// This is the very call zbus's own macro emits for a property declared
+        /// `emits_changed_signal = "true"` (`zbus_macros-5.19.0/src/iface.rs:749-754`), and its
+        /// signature is `HashMap<&str, Value<'_>>` plus `Cow<'_, [&str]>` — BORROWED keys and
+        /// values, not `HashMap<String, OwnedValue>`. There is no `emit_property_changed` on
+        /// `SignalEmitter` in 5.19 (MEASURED: its `pub fn`s are `new`, `from_parts`, `emit`,
+        /// `set_destination`, `connection`, `path`, `destination`, `to_owned`, `into_owned`), so
+        /// the helper is the correct spelling rather than a convenience.
+        ///
+        /// ## WHY SILENCE IS THE NO-CHANGE WITNESS
+        ///
+        /// `changed` is built by COMPARING, not by restating: `Enabled` is inserted only when
+        /// `pre.enabled() != post.enabled()`, and `Override` only when `pre.as_u() != post.as_u()`.
+        /// Both properties are pure functions of `Override`, so the pair IS the whole change set and
+        /// a no-op leaves the map empty. An empty map means **return without emitting** — a
+        /// broadcast that reports no change is indistinguishable, to every subscriber, from a
+        /// daemon that is not paying attention, and it is exactly the noise the emission policy in
+        /// `04-CONTEXT.md` forbids.
+        ///
+        /// ## WHY A FAILED BROADCAST CANNOT FAIL THE CALL
+        ///
+        /// Every failure path PRINTS and returns `()`, so the method's own `Ok` still stands. A
+        /// client that successfully flipped state must never see a D-Bus error reply because a
+        /// broadcast had nobody listening — and a `panic!` here would be a crash of the whole
+        /// daemon, the same posture `ask()`'s own doc takes and the same one M101 records for
+        /// `serve_control_plane`.
+        async fn publish_property_change(
+            &self,
+            pre: super::Override,
+            post: super::Override,
+            signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        ) {
+            let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
+            if pre.enabled() != post.enabled() {
+                changed.insert("Enabled", Value::from(post.enabled()));
+            }
+            if pre.as_u() != post.as_u() {
+                changed.insert("Override", Value::from(post.as_u()));
+            }
+            if changed.is_empty() {
+                return;
+            }
+
+            let interface_name = match InterfaceName::try_from(super::IFACE_NAME) {
+                Ok(name) => name,
+                Err(e) => {
+                    eprintln!(
+                        "meredian: the interface name `{}` is invalid, so no property change was \
+                         broadcast ({e}); the transition itself succeeded",
+                        super::IFACE_NAME
+                    );
+                    return;
+                }
+            };
+
+            if let Err(e) = zbus::fdo::Properties::properties_changed(
+                signal_emitter,
+                interface_name,
+                changed,
+                Cow::Borrowed(&[]),
+            )
+            .await
+            {
+                eprintln!(
+                    "meredian: could not broadcast the property change ({e}); the transition itself \
+                     succeeded and `Status()` still reports it"
+                );
+            }
+        }
     }
 
     /// CONTROL-1 + CONTROL-2, AS AMENDED: four methods, two properties, one signal. No `Set*` except
     /// `SetEnabled`, and no `SetStrength`/`SetSchedule` ever.
     #[zbus::interface(name = "org.meredian.Meredian1", spawn = false)]
     impl<D: ControlDispatch> Meredian<D> {
-        async fn toggle(&mut self) -> zbus::fdo::Result<bool> {
-            Ok(self.ask(Verb::Toggle, None)?.enabled())
+        /// 🔴 THE `#[zbus(signal_emitter)]` ARGUMENT IS **ANNOTATED AND BY VALUE**, and both halves
+        /// are load-bearing. Measured by compiling all three spellings against the locked zbus
+        /// 5.19.0:
+        ///
+        /// | spelling | verdict |
+        /// |---|---|
+        /// | `signal_emitter: &SignalEmitter<'_>` (bare) | **E0277** — an ordinary METHOD's arguments are keyed on the ATTRIBUTE, not on position, so the macro treats this as a WIRE argument and demands `&SignalEmitter<'_>: Type` |
+        /// | `#[zbus(signal_emitter)] signal_emitter: &SignalEmitter<'_>` | **E0308** — the macro binds `SignalEmitter::new(conn, path)` BY VALUE |
+        /// | ✅ `#[zbus(signal_emitter)] signal_emitter: SignalEmitter<'_>` | compiles, and the twelve `control_interface` XML pins stay green |
+        ///
+        /// zbus injects the binding; it is NOT part of the wire signature (the filter at
+        /// `zbus_macros-5.19.0/src/iface.rs:1508-1518` excludes annotated arguments from
+        /// introspection), which is the invariant this plan depends on — the interface still
+        /// advertises `Toggle() -> b` and nothing else.
+        ///
+        /// ⚠️ The handlers are ALREADY `async fn` on zbus's executor thread, so `.await` here is
+        /// correct and `blocking::Connection::emit_signal` here would DEADLOCK (zbus's
+        /// async-sandwich rule, `Cargo.toml:67-69`).
+        async fn toggle(
+            &mut self,
+            #[zbus(signal_emitter)] signal_emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> zbus::fdo::Result<bool> {
+            // The PRE-value read, BEFORE `ask`. Safe to call twice per handler because
+            // `spawn = false` serialises interface methods (measured rationale in this module's
+            // `spawn = false` doc) and both reads are bounded `recv_timeout` queries the loop
+            // answers between ticks — a READ, so it cannot itself change state.
+            let pre = self.dispatch.current();
+            let post = self.ask(Verb::Toggle, None)?;
+            self.publish_property_change(pre, post, &signal_emitter).await;
+            Ok(post.enabled())
         }
 
         /// 🔴 THE FOURTH METHOD, and the one that makes `off-for-now` reachable.
@@ -345,12 +457,32 @@ pub mod dbus_iface {
         /// `true` for BOTH `None` and `OffForNow`, so the return value CANNOT distinguish them — the
         /// `Override` property and `Status()` are where the state is read. It is not a defect: a
         /// temporary exception does not change the persistent policy.
-        async fn off(&mut self) -> zbus::fdo::Result<bool> {
-            Ok(self.ask(Verb::Off, None)?.enabled())
+        ///
+        /// 🔴 `Off()` is ALSO the method that makes the recorded `Override` amendment load-bearing
+        /// in the other direction: `Enabled` stays `true` across `none → off-for-now`, so a client
+        /// watching only `Enabled` would see nothing at all. `publish_property_change` therefore
+        /// compares BOTH properties, not just `Enabled`.
+        async fn off(
+            &mut self,
+            #[zbus(signal_emitter)] signal_emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> zbus::fdo::Result<bool> {
+            let pre = self.dispatch.current();
+            let post = self.ask(Verb::Off, None)?;
+            self.publish_property_change(pre, post, &signal_emitter).await;
+            Ok(post.enabled())
         }
 
-        async fn set_enabled(&mut self, enabled: bool) -> zbus::fdo::Result<()> {
-            self.ask(Verb::SetEnabled, Some(enabled)).map(|_| ())
+        /// 🔴 The annotated emitter is spelled EXACTLY as on `toggle` and `off` — see that method's
+        /// table for the three spellings and why two of them do not compile.
+        async fn set_enabled(
+            &mut self,
+            enabled: bool,
+            #[zbus(signal_emitter)] signal_emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> zbus::fdo::Result<()> {
+            let pre = self.dispatch.current();
+            let post = self.ask(Verb::SetEnabled, Some(enabled))?;
+            self.publish_property_change(pre, post, &signal_emitter).await;
+            Ok(())
         }
 
         /// ⚠️ `Status` is a READ. It posts nothing to the loop, so it cannot be observed as a state
@@ -377,6 +509,13 @@ pub mod dbus_iface {
 
         /// CONTROL-2's property. `emits_changed_signal = "true"` is zbus's default, stated
         /// explicitly here because the property is the mechanism a signal-only client depends on.
+        ///
+        /// 🔴 **AND IT NOW ACTUALLY EMITS**, which is what this sentence used to claim and not do.
+        /// Until `04-06` this property carried the flag and had ZERO emission sites: a live
+        /// `busctl capture` around a toggle that flipped it true→false recorded 0 signal lines
+        /// (04-VERIFICATION gap 3 / 04-UAT test 11). The emission lives in
+        /// [`Meredian::publish_property_change`], called by `toggle`, `off` and `set_enabled`, and
+        /// it fires only on a REAL change — silence is the no-change witness.
         #[zbus(property(emits_changed_signal = "true"))]
         fn enabled(&self) -> bool {
             self.dispatch.current().enabled()
@@ -384,6 +523,12 @@ pub mod dbus_iface {
 
         /// 🔴 THE AMENDED PROPERTY. Not in CONTROL-2's original text; added because `off-for-now ->
         /// none` leaves `Enabled` true, so a signal-only client would see nothing at all.
+        ///
+        /// 🔴 **AND IT IS EMITTED**, by the same [`Meredian::publish_property_change`] helper and on
+        /// the same rule: only when `as_u()` actually differs. That is the whole forcing function
+        /// behind this property's existence — `Enabled` alone cannot express
+        /// `none → off-for-now → none`, which is the exact silent failure the amendment was added
+        /// to prevent, and which no property that never emits would have prevented either.
         ///
         /// ❄ 🔴 MEASURED: WITHOUT `name = "Override"` THIS SHIPS AS `OverrideState`. zbus derives a
         /// property's wire name from the Rust method in PascalCase, so `fn override_state` becomes
@@ -400,13 +545,34 @@ pub mod dbus_iface {
         /// second per client, and signals are unreliable state sync: a late subscriber misses them
         /// all and never learns the current value.
         ///
-        /// ❄ MEASURED, AND THE REASON IS NOT OBVIOUS: `signal_emitter` MUST be the first explicit
-        /// parameter. zbus 5.19 auto-injects the emitter when it is absent, but it then treats
-        /// whatever sits in the FIRST position as the emitter and calls `.emit()` on it — so a
-        /// declaration of `state_changed(enabled: bool, t: f64)` fails to compile with
-        /// `no method named 'emit' found for type 'bool'`. zbus's own doc example passes
-        /// `signal_emitter: &SignalEmitter<'_>` first for exactly this reason. The emitter is not
-        /// part of the D-Bus signature, so the wire form stays `StateChanged(bool, double)`.
+        /// 🔴 **WHERE THIS IS EMITTED: NOT HERE.** A grep for `state_changed` in `src/` finds this
+        /// DECLARATION and nothing else, which is exactly the trap that produced 04-VERIFICATION
+        /// gap 3 — the declaration is the wire contract, and a contract nobody calls is a lie. The
+        /// emitter is the LOOP's blocking `zbus::blocking::Connection`, handed in from thread 2 as
+        /// `CoreMsg::ControlReady`, and it fires from `daemon::publish_fade_boundary` on a fade
+        /// START (`t = 0.0`) and a fade END (`t = 1.0`) — see `src/daemon.rs` and
+        /// `daemon::fade_edges`. A handler cannot emit this: a fade STARTS synchronously inside
+        /// `handle_core_msg` and only COMPLETES across a `tick()`, so the boundary sits on two
+        /// different loop-thread sites and neither is a D-Bus method.
+        ///
+        /// ❄ MEASURED, AND **THIS IS ABOUT SIGNALS ONLY — IT IS FALSE FOR METHODS**, which cost
+        /// this project a compile before it was corrected: `signal_emitter` MUST be the first
+        /// explicit parameter **of a `#[zbus(signal)]` declaration**. zbus's macro removes the
+        /// first typed input unconditionally when `is_signal` is true
+        /// (`zbus_macros-5.19.0/src/iface.rs:222-232`), so this declaration needs no attribute —
+        /// which is why it carries none. zbus 5.19 auto-injects the emitter when it is absent but
+        /// then treats whatever sits in the FIRST position as the emitter and calls `.emit()` on
+        /// it, so `state_changed(enabled: bool, t: f64)` fails to compile with `no method named
+        /// 'emit' found for type 'bool'`. The emitter is not part of the D-Bus signature, so the
+        /// wire form stays `StateChanged(bool, double)`.
+        ///
+        /// 🔴 **AN ORDINARY METHOD TAKES A DIFFERENT PATH ENTIRELY**, and this is the correction
+        /// that matters for the three changing methods above. They go through `ArgAttributes`
+        /// (`iface.rs:69`, consumed at `iface.rs:1031-1108`), which keys on the
+        /// `#[zbus(signal_emitter)]` **ATTRIBUTE**, not on position. So the spelling there is
+        /// `#[zbus(signal_emitter)] signal_emitter: SignalEmitter<'_>` — annotated, and BY VALUE,
+        /// because the macro binds `SignalEmitter::new(conn, path)` by value. A bare parameter, or
+        /// a by-reference one, does not compile; see `toggle`'s table.
         #[zbus(signal)]
         async fn state_changed(
             signal_emitter: &zbus::object_server::SignalEmitter<'_>,
