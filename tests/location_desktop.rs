@@ -256,3 +256,95 @@ fn run_stays_silent_when_the_desktop_file_is_installed() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// 5. The authorisation document, witnessed — because a doc nobody asserts is a doc nobody updates.
+//
+//    These three tests treat `docs/geoclue-authorization.md` as a repo file with a contract, the
+//    same way `tests/packaging.rs` treats `packaging/control`. The F3 correction lives or dies
+//    here: if a later edit sends a user to `~/.config/geoclue.conf`, or presents the agent
+//    whitelist as the application's requirement, something goes RED instead of the doc quietly
+//    becoming wrong advice.
+// ---------------------------------------------------------------------------------------------
+
+/// 🔴 **F3's correction, in three assertions.** Each of the three routes must be named WITH the
+/// scope that makes it the route it is — an unqualified "agent" or "whitelist" mention would be
+/// satisfied by a paragraph about agents that forgot to say the whitelist does nothing for apps.
+#[test]
+fn the_authorization_doc_names_all_three_routes() {
+    let doc = read("docs/geoclue-authorization.md");
+
+    // PLANTED POSITIVE FIRST — a missing file would satisfy none of the assertions below, and a
+    // test suite that cannot tell a missing file from a correct one is not a witness.
+    assert!(!doc.is_empty(), "the authorisation document must exist and have content");
+
+    // Route 1 — agent-mediated, the normal desktop route.
+    assert!(
+        doc.contains("Agent-mediated"),
+        "the NORMAL route (a location agent answers the prompt) must be named as such: it is what \
+         an ordinary desktop session uses, and its absence is what produces the \
+         'no agent for UID' denial"
+    );
+    // Route 2 — the per-application bypass, which is the one an unattended daemon can rely on.
+    assert!(
+        doc.contains("allowed=true") && doc.contains("bypass"),
+        "the per-application bypass must be named by its key (`allowed=true`) and as a BYPASS, \
+         because that is the only route an unattended daemon can rely on"
+    );
+    // Route 3 — the agent whitelist, WITH the F3 scope correction.
+    //
+    // 🔴 TWO NEEDLES, AND NEITHER IS SATISFIED BY PROSE. The first pins the scope in the SENTENCE
+    // that states it (a heading carrying the phrase was measured to let the sentence be corrupted
+    // without the test noticing — mutation M1 below), and the second pins the consequence. A doc
+    // that rewords either has to reword both, which is the point: the scope claim is what F3 is.
+    assert!(
+        doc.contains("authorises **agents only**"),
+        "the `[agent] whitelist=` route must be named AND its scope stated in the sentence that \
+         makes the claim: it authorises AGENTS ONLY, and F3 exists because the roadmap's shorthand \
+         would have sent users to the one stanza that cannot help an application"
+    );
+    assert!(
+        doc.contains("**It does nothing for meredian**"),
+        "the correction must state the consequence for THIS application — a doc that says the \
+         whitelist authorises agents but never says what that means for meredian leaves the reader \
+         to guess, and the guess is the original bug"
+    );
+}
+
+/// 🚫 **The user-config dead end, asserted as a negation.** GeoClue's configuration is system-wide
+/// only; `~/.config/geoclue.conf` is not read. Forum advice to the contrary is common enough that
+/// this is the single most expensive mistake a reader could make, so the doc must say so in words a
+/// test can find.
+#[test]
+fn the_doc_sends_nobody_to_user_config_geoclue() {
+    let doc = read("docs/geoclue-authorization.md");
+    assert!(!doc.is_empty(), "the authorisation document must exist and have content");
+
+    // The real, system-wide locations are named.
+    assert!(
+        doc.contains("/etc/geoclue/"),
+        "the document must name the system-wide configuration path it is describing"
+    );
+    // 🔴 And the dead end is named WITH its negation, so the check cannot pass on a doc that merely
+    // mentions the path in passing — a `contains("~/.config/geoclue.conf")` assertion would be
+    // satisfied by advice telling the reader to create the very file that is never read.
+    assert!(
+        doc.contains("`~/.config/geoclue.conf` is not read by GeoClue2"),
+        "the document must state plainly that `~/.config/geoclue.conf` is NOT read by GeoClue2. \
+         GeoClue's configuration is system-wide only, and pointing a user at a per-user config file \
+         is the most expensive wrong advice available on this subject"
+    );
+}
+
+/// The README is where a user looks first, so the document has to be reachable from it.
+#[test]
+fn the_doc_is_linked_from_the_readme() {
+    let readme = read("README.md");
+    assert!(!readme.is_empty(), "the README must exist and have content");
+    assert!(
+        readme.contains("](docs/geoclue-authorization.md)"),
+        "the README must link the authorisation document — a doc nothing points at is a doc nobody \
+         reads, and this one carries the correction that stops users editing the wrong stanza"
+    );
+}
+
+

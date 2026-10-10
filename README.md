@@ -8,7 +8,12 @@ environment that supports the feature.
 ## Planned Features
 
 - **Automatic sunrise/sunset scheduling** — get your location from geoclue and compute
-  sunset/sunrise times automatically. No fixed times needed.
+  sunset/sunrise times automatically. No fixed times needed. Automatic location is
+  **advisory, never fatal**: geoclue being absent, denied, or returning nothing leaves the daemon
+  running on your manual times. Authorisation needs the shipped
+  `org.meredian.Meredian.desktop` file plus one of geoclue's three routes — see
+  [docs/geoclue-authorization.md](docs/geoclue-authorization.md), which also names the `whitelist=`
+  stanza that authorises *agents* and does nothing for applications.
 - **Manual schedule override** — prefer explicit on/off times? Specify them yourself.
 - **Fade-in / fade-out** — configurable transition duration when the tint engages or
   releases (interpolates the 3x3 matrix coefficients over time).
