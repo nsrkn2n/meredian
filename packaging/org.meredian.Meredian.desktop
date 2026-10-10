@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Meredian
+GenericName=Night light
+Comment=Warm the screen on a schedule, with smooth fades
+# ⚠️ `status`, NOT `run`. A desktop entry that launched the daemon would start a screen-tinting process
+# from a menu click, with no window, no indication, and no clean way to stop it. `status` is a
+# reporting surface: it answers, it prints, it exits. Launching the daemon is `systemctl --user start`,
+# which is a deliberate act with a visible log.
+Exec=meredian status
+Terminal=false
+Categories=Utility;
+# 🔴 THE FILENAME IS THE `DesktopId` GEOClue KEYS ON, AND THE EQUALITY IS STRUCTURAL, NOT RECORDED.
+# GeoClue2 resolves a client's `DesktopId` property to the installed application file whose BASENAME
+# is that id — so this file's basename IS the id `src/location.rs` sends (`DESKTOP_ID`). The rule
+# therefore holds by construction rather than by prose: `tests/location_desktop.rs` asserts
+# `basename(packaging/*.desktop) == DESKTOP_ID`, so a rename that breaks the equality is a TEST
+# FAILURE instead of a geoclue denial that stays invisible until the daemon silently never gets a fix.
+# The client's own advisory at startup is the second half of that witness (`src/main.rs`).
+X-Meridian-DesktopId=org.meredian.Meredian.desktop

@@ -153,7 +153,7 @@ fn control_declares_exactly_the_three_install_paths() {
     let expected: BTreeSet<String> = [
         "/usr/bin/meredian".to_string(),
         "/usr/lib/systemd/user/meredian.service".to_string(),
-        "/usr/share/applications/meredian.desktop".to_string(),
+        "/usr/share/applications/org.meredian.Meredian.desktop".to_string(),
     ]
     .into_iter()
     .collect();
@@ -392,11 +392,13 @@ fn which(bin: &str) -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
-/// The `.desktop` basename is Phase 3's CHOICE and Phase 5's VERIFICATION, so it is recorded in a
-/// test rather than left in a comment nobody reads.
+/// The `.desktop` basename **IS** the `DesktopId` GeoClue keys on, and 05-03 made that equality
+/// structural rather than recorded. The proof lives in `tests/location_desktop.rs`, which compares the
+/// basename against the constant the client actually sends; this test keeps the packaging side honest —
+/// the installed path, the non-daemon `Exec`, and the id written inside the file.
 #[test]
 fn the_desktop_basename_is_recorded_as_the_desktopid_phase_5_must_check() {
-    let text = read("packaging/meredian.desktop");
+    let text = read("packaging/org.meredian.Meredian.desktop");
     assert_eq!(
         text.lines().filter(|l| l.starts_with("Exec=")).count(),
         1,
@@ -408,9 +410,9 @@ fn the_desktop_basename_is_recorded_as_the_desktopid_phase_5_must_check() {
          screen-tinting process with no window and no clean way to stop it"
     );
     assert!(
-        text.lines().any(|l| l == "X-Meridian-DesktopId=meredian.desktop"),
-        "the chosen DesktopId is recorded IN the file, because GeoClue's whitelist keys on the \
-         FILENAME and Phase 5 must check this name rather than assume one"
+        text.lines().any(|l| l == "X-Meridian-DesktopId=org.meredian.Meredian.desktop"),
+        "the DesktopId is recorded IN the file, because GeoClue resolves the client's `DesktopId` to \
+         the installed file whose BASENAME is that id — and the filename now MATCHES the id sent"
     );
     assert_eq!(
         text.lines().filter(|l| l.starts_with("Exec=")).count(),

@@ -19,4 +19,4 @@ Description: Night-light daemon with smooth fades and manual schedules
 # control file listing four paths of which three are right.
 /usr/bin/meredian
 /usr/lib/systemd/user/meredian.service
-/usr/share/applications/meredian.desktop
+/usr/share/applications/org.meredian.Meredian.desktop
