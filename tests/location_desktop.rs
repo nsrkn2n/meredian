@@ -169,3 +169,90 @@ fn the_file_still_ships_a_non_daemon_exec() {
          the same equality the test above asserts"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// 4. The startup advisory — P-18's "validated at startup", witnessed through the BINARY.
+//
+//    The advisory's job is to turn geoclue's authorisation denial into something a user can read
+//    BEFORE the symptom appears, because a denial with no explanation is the failure mode that stays
+//    broken forever: nothing on the screen changes, and there is no log line to search for.
+//
+//    ⚠️ THE EXIT CODE IS DELIBERATELY NOT ASSERTED. On this host `meredian run` exits 2 at the CTM
+//    backend gate (niri implements no CTM protocol), which is an UNRELATED truth about the
+//    compositor. Asserting a code would make this witness pass or fail on the compositor the test
+//    happened to run under, so it asserts the STDERR line — the thing the advisory exists to
+//    produce — and lets the code be whatever the host decides.
+// ---------------------------------------------------------------------------------------------
+
+use std::process::{Command, Output};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_meredian")
+}
+
+/// `XDG_DATA_DIRS` + `XDG_CONFIG_HOME`, both pointed at a scratch dir, so neither the host's data
+/// dirs nor an ambient config file can answer the question the test is asking.
+///
+/// 🔴 ENV PER PROCESS, NEVER `set_var`: the repo's recorded 04-05 rule. A process-global write would
+/// let one test's directory become another's — an unreproducible flake whose failing assertion is
+/// about a stranger's file.
+fn run_with_data_dirs(data_dirs: &std::path::Path) -> Output {
+    Command::new(bin())
+        .arg("run")
+        .env("XDG_DATA_DIRS", data_dirs)
+        .env("XDG_CONFIG_HOME", data_dirs.join("config"))
+        .output()
+        .expect("spawn meredian run")
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn run_advises_when_the_desktop_file_is_not_discoverable() {
+    // An EMPTY scratch dir: no `applications/`, so nothing named `{DESKTOP_ID}.desktop` is findable.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = run_with_data_dirs(dir.path());
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "{}.desktop was not found",
+            meredian::location::DESKTOP_ID
+        )),
+        "a missing desktop file must be SAID, not suffered silently — P-18. The advisory is the only \
+         thing that turns geoclue's later authorisation denial into a diagnosable event.\nstderr:\n{err}"
+    );
+    // And it must point at the document that explains the three real authorisation routes, because a
+    // filename with nowhere to go is only half a diagnosis.
+    assert!(
+        err.contains("docs/geoclue-authorization.md"),
+        "the advisory must name the document a user needs next.\nstderr:\n{err}"
+    );
+}
+
+#[test]
+fn run_stays_silent_when_the_desktop_file_is_installed() {
+    // 🔴 THE PLANTED-POSITIVE TWIN. The same scratch dir WITH
+    // `applications/{DESKTOP_ID}.desktop` present, so the two tests together prove the check reads
+    // the directories and the message is CONDITIONAL — not a banner printed on every start, which
+    // would train every user to ignore it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("applications")).expect("create applications/");
+    std::fs::write(
+        dir.path()
+            .join("applications")
+            .join(format!("{}.desktop", meredian::location::DESKTOP_ID)),
+        "[Desktop Entry]\nType=Application\nName=Meredian\n",
+    )
+    .expect("plant the desktop file");
+
+    let out = run_with_data_dirs(dir.path());
+    let err = stderr(&out);
+    assert!(
+        !err.contains("was not found"),
+        "with the file present there must be NO advisory — unconditional noise is the same defect as \
+         silence, because it is ignored.\nstderr:\n{err}"
+    );
+}
+

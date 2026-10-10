@@ -417,6 +417,94 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
     None
 }
 
+/// The XDG data directory the basedir spec defaults to.
+///
+/// The spec's default for `$XDG_DATA_DIRS` is `/usr/local/share/:/usr/share/`; the *applications*
+/// subdirectory of the second entry is where a packaged `.desktop` lands on essentially every distro,
+/// and it is the one `packaging/control` installs to (`/usr/share/applications/…`). Naming the default
+/// in ONE place is what lets a test derive the expected path from `DESKTOP_ID` instead of restating a
+/// filename it could get wrong.
+const XDG_DATA_DEFAULT: &str = "/usr/share";
+
+/// The applications directories to search for the desktop file, read from THIS process's environment.
+///
+/// 🔴 **PER-PROCESS ENV, NEVER A `set_var`.** The read happens in the spawned process; the two CLI
+/// witnesses in `tests/location_desktop.rs` each set `XDG_DATA_DIRS` on their own `Command`, so no
+/// process-global state is mutated and parallel tests cannot observe each other's directory. That is
+/// the repo's recorded 04-05 rule, the same shape `MEREDIAN_GEOCLUE_BUS_ADDRESS` already follows.
+///
+/// The rule, from the XDG basedir spec:
+///
+/// | `$XDG_DATA_DIRS` | directories searched |
+/// |---|---|
+/// | unset | `<XDG_DATA_DEFAULT>/applications` |
+/// | empty | `<XDG_DATA_DEFAULT>/applications` |
+/// | `/a:/b` | `/a/applications`, `/b/applications` |
+///
+/// ⚠️ The spec's forwarding text — absolute paths only, "if an implementation encounters a relative
+/// path … it should consider the path invalid and ignore it", and the reading under which an EMPTY
+/// entry anywhere in the list also means the default — is recorded here rather than implemented in
+/// full. The table above is the requirement this function must satisfy, and chasing every corner of
+/// the spec text would add branches no host and no test has ever exercised. The empty-list arm IS the
+/// default, because that is the case that decides whether the shipped file is found at all.
+///
+/// 🔴 UNGATED, so it has the same shape in every feature configuration. In a no-`dbus` build nothing
+/// calls it — there is no geoclue client, so there is no authorisation to advise about — and the
+/// `dead_code` allowance below is the honest record of exactly that, rather than a gate that would
+/// hide the shape from the builds that do not use it.
+#[cfg_attr(not(feature = "dbus"), allow(dead_code))]
+fn desktop_file_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var("XDG_DATA_DIRS")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| PathBuf::from(entry).join("applications"))
+        .collect();
+    if dirs.is_empty() {
+        dirs.push(PathBuf::from(XDG_DATA_DEFAULT).join("applications"));
+    }
+    dirs
+}
+
+/// P-18's discoverability check, and it is a **PURE** function of the id and the directories.
+///
+/// `id` is the `DesktopId` the client sends; each `xdg_data_dirs` entry is an *applications* directory.
+/// The caller supplies both, so this function knows nothing about the environment, about feature
+/// flags, or about which id a given build happens to send. That is what keeps it identical in every
+/// configuration — reading `DESKTOP_ID` inside would put the whole check behind the
+/// `#[cfg(feature = "dbus")]` export and make it unreachable in the no-bus build.
+///
+/// 🔴 UNGATED for the same reason as [`desktop_file_search_dirs`]; the `dead_code` allowance is the
+/// record that the no-bus build has no caller, not a way to silence a genuinely unused helper.
+#[cfg_attr(not(feature = "dbus"), allow(dead_code))]
+fn desktop_file_discoverable(id: &str, mut xdg_data_dirs: impl Iterator<Item = PathBuf>) -> bool {
+    let name = format!("{id}.desktop");
+    xdg_data_dirs.any(|dir| dir.join(&name).is_file())
+}
+
+/// P-18's advisory, and it is **never** fatal: no exit code, no panic, no config rejection.
+///
+/// The failure mode it exists to prevent is P-18's own — geoclue refuses the application and the
+/// daemon silently never gets a fix. One line on stderr at startup is the cheapest possible remedy:
+/// it names the file, points at the document that explains the three real authorisation routes, and
+/// says the manual schedule is untouched, so a user who never wants geoclue can safely ignore it.
+///
+/// 🔴 The id is a PARAMETER, supplied by the caller from `meredian::location::DESKTOP_ID` — the same
+/// constant the client sends over the bus and the same one `tests/location_desktop.rs` compares the
+/// filename against. Interpolating it rather than spelling it keeps the wire, the filename and this
+/// message on ONE source of truth.
+#[cfg(feature = "dbus")]
+fn desktop_file_advisory(id: &str, search_dirs: Vec<PathBuf>) {
+    if desktop_file_discoverable(id, search_dirs.into_iter()) {
+        return;
+    }
+    eprintln!(
+        "meredian: GeoClue2 authorises applications by their .desktop file — {id}.desktop was not \
+         found in $XDG_DATA_DIRS/applications; automatic location will be denied until it is \
+         installed (see docs/geoclue-authorization.md); manual scheduling is unaffected"
+    );
+}
+
 /// Build the daemon's `AppState` and run the event loop until a signal or a shutdown message.
 ///
 /// ⚠️ On THIS host this returns 2 before the loop starts: niri implements no CTM protocol, so
@@ -428,6 +516,21 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
 /// ⚠️ **The readiness signal is sent by `daemon::start_after_hydration`, not here.** LIFECYCLE-5 requires
 /// it AFTER hydration completes, so it must not be sent on this path — this function IS the hydration.
 fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
+    // ---- P-18: the GeoClue2 `.desktop` discoverability advisory, FIRST on this path.
+    //
+    // 🔴 THE POSITION IS THE REQUIREMENT, not a style choice. On this host the CTM backend gate below
+    // returns 2 BEFORE the loop starts — so an advisory printed after it would be invisible exactly
+    // where a confused user is most likely to look. Placed here, it is observable on every host,
+    // including the ones that then exit 2 for an unrelated reason (no CTM protocol).
+    //
+    // 🔴 ADVISORY-ONLY: it prints and returns nothing. No exit code, no panic, no config rejection —
+    // a missing desktop file must never become a fatal condition, because the daemon's manual
+    // schedule is unaffected by geoclue's authorisation and P-3 stays true either way.
+    //
+    // 05-04: skip when tier-1 coordinates exist
+    #[cfg(feature = "dbus")]
+    desktop_file_advisory(meredian::location::DESKTOP_ID, desktop_file_search_dirs());
+
     // ⚠️ THE OFFSET IS RESOLVED FIRST, BEFORE THE BACKEND IS BUILT, and the position is the point.
     // Building the backend is the FIRST compositor contact on this path, so a zone failure must be
     // able to exit before any Wayland connection is opened — that is LIFECYCLE-2's fail-fast-before-
