@@ -77,7 +77,7 @@ fn pump_returns_when_its_stop_sender_drops() {
 
     let (done_tx, done_rx) = channel::<PumpReport>();
     let worker = std::thread::spawn(move || {
-        let report = pump(path_rx, stop_rx, poll, |_| Ok(None), |_| {});
+        let report = pump(path_rx, &stop_rx, poll, |_| Ok(None), |_| {});
         let _ = done_tx.send(report);
     });
 
@@ -132,7 +132,7 @@ fn pump_returns_when_every_path_sender_is_dropped() {
     // ⚠️ The stop sender is bound to a NAME and held ALIVE for the whole call, so the ONLY exit is
     // `Disconnected`. An immediately-dropped one would test the wrong path.
     let (_stop_tx, stop_rx) = channel::<String>();
-    let report = pump(path_rx, stop_rx, poll, |_| Ok(None), |_| {});
+    let report = pump(path_rx, &stop_rx, poll, |_| Ok(None), |_| {});
 
     assert_eq!(report.fixes, 0, "no path existed, so no fix can have been read");
     assert_eq!(report.no_fix, 0, "no path existed, so 'no fix yet' cannot have been counted");
@@ -193,7 +193,7 @@ fn a_full_path_queue_drops_and_counts_instead_of_blocking() {
 
     // The stop sender is held ALIVE and never used, so the ONLY way out is `Disconnected`.
     let (_stop_tx, stop_rx) = channel::<String>();
-    let report = pump(path_rx, stop_rx, StdDuration::from_millis(20), |_| Ok(None), |_| {});
+    let report = pump(path_rx, &stop_rx, StdDuration::from_millis(20), |_| Ok(None), |_| {});
 
     assert_eq!(
         report.no_fix, capacity,
@@ -236,7 +236,7 @@ fn the_pumps_dropped_count_is_the_queues_not_the_pumps_own() {
     // rather than a stop that would have to race the drain.
     drop(path_tx);
     let (_stop_tx, stop_rx) = channel::<String>();
-    let mut report = pump(path_rx, stop_rx, StdDuration::from_millis(20), |_| Ok(None), |_| {});
+    let mut report = pump(path_rx, &stop_rx, StdDuration::from_millis(20), |_| Ok(None), |_| {});
     report.dropped = receiver_dropped;
 
     assert_eq!(
@@ -267,7 +267,7 @@ fn pump_survives_a_reader_that_returns_no_fix() {
     }
     drop(path_tx); // so the pump ends on `Disconnected` rather than needing a stop sender
 
-    let report = pump(path_rx, channel::<String>().1, StdDuration::from_millis(20), |_| Ok(None), |_| {});
+    let report = pump(path_rx, &channel::<String>().1, StdDuration::from_millis(20), |_| Ok(None), |_| {});
 
     assert_eq!(report.no_fix, 3, "all three paths were read and each yielded no fix");
     assert_eq!(
@@ -288,7 +288,7 @@ fn pump_keeps_going_after_a_reader_failure() {
     drop(path_tx);
 
     let mut calls = 0usize;
-    let report = pump(path_rx, channel::<String>().1, StdDuration::from_millis(20), |path| {
+    let report = pump(path_rx, &channel::<String>().1, StdDuration::from_millis(20), |path| {
         calls += 1;
         // The reader judges by the path's own ordinal, so the assertion does not depend on delivery
         // order beyond what the queue guarantees (FIFO for a `sync_channel`).
@@ -318,7 +318,7 @@ fn pump_hands_a_read_fix_to_the_loop() {
     drop(path_tx);
 
     let seen: std::cell::RefCell<Vec<Fix>> = std::cell::RefCell::new(Vec::new());
-    let report = pump(path_rx, channel::<String>().1, StdDuration::from_millis(20), |path| {
+    let report = pump(path_rx, &channel::<String>().1, StdDuration::from_millis(20), |path| {
         if path.ends_with('1') {
             Ok(None) // the "/" case
         } else {

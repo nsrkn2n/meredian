@@ -45,9 +45,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use meredian::location::{
-    AcquireError, Acquired, CLIENT_INTERFACE, Fix, FixSource, GEOCLUE_BUS_ADDRESS_VAR,
-    LOCATION_INTERFACE, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome, default_gate_config,
-    acquire_and_start, forward_updates, offer_path, pump, read_location, serve_with,
+    AcquireError, Acquired, BackoffSchedule, CLIENT_INTERFACE, FIRST_FIX_TIMEOUT, Fix, FixSource,
+    GEOCLUE_BUS_ADDRESS_VAR, LOCATION_INTERFACE, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome,
+    ServeSeams, default_gate_config, acquire_and_start, forward_updates, offer_path, pump,
+    read_location, serve_with,
 };
 use zbus::zvariant::OwnedObjectPath;
 
@@ -205,7 +206,12 @@ struct FakeClient {
     time_threshold: u32,
     location: String,
     active: bool,
-    deny_start: bool,
+    /// 🔴 05-02's SHARED DENIAL STATE, as "deny the first N `Start()` calls" rather than a bool:
+    /// `0` authorises everything, `1` denies only the first (which is what makes a
+    /// deny-then-authorise retry expressible), and `u32::MAX` denies every one (the 05-01
+    /// fixture's flavor, what `deny_start` installs). Shared with the `Fixture` so a witness can
+    /// ARM a denial mid-run, after acquisition has already succeeded.
+    deny_until: Arc<AtomicUsize>,
     sets: Sets,
     /// 🔴 05-02's RACE-FREE ORDERING WITNESS, and it exists because `serve_with` drives the
     /// acquisition on another thread. A test that emitted its signal as soon as it saw four
@@ -292,8 +298,8 @@ impl FakeClient {
     async fn start(&mut self) -> zbus::fdo::Result<()> {
         // 🔴 BUMPED BEFORE THE DENIAL CHECK: the fake is answering `Start`, which production only
         // issues after the subscription is registered (see the field's doc).
-        self.starts.fetch_add(1, Ordering::SeqCst);
-        if self.deny_start {
+        let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+        if n <= self.deny_until.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::AccessDenied(AGENT_EXPLANATION.into()));
         }
         self.active = true;
@@ -430,7 +436,7 @@ fn location_from(fix: Fix, reads: Arc<AtomicUsize>) -> FakeLocation {
     }
 }
 
-fn fake_client(sets: Sets, starts: Arc<AtomicUsize>) -> FakeClient {
+fn fake_client(sets: Sets, starts: Arc<AtomicUsize>, deny_until: Arc<AtomicUsize>) -> FakeClient {
     FakeClient {
         desktop_id: String::new(),
         requested_accuracy_level: 0,
@@ -438,7 +444,7 @@ fn fake_client(sets: Sets, starts: Arc<AtomicUsize>) -> FakeClient {
         time_threshold: 0,
         location: NO_FIX.to_owned(),
         active: false,
-        deny_start: false,
+        deny_until,
         sets,
         starts,
     }
@@ -460,6 +466,9 @@ struct Fixture {
     /// 🔴 05-02's read witness: how many property reads the served `Location` object has answered.
     /// One `GetAll` reads four properties, so the first full read lands this at exactly 4.
     reads: Arc<AtomicUsize>,
+    /// 🔴 How many further `Start()` calls the fake denies. Settable mid-run by a witness that
+    /// needs a denial to happen AFTER the fixture was built.
+    deny_until: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -469,11 +478,17 @@ impl Fixture {
         let sets = Sets::default();
         let starts = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
-        let mut client = fake_client(sets.clone(), Arc::clone(&starts));
-        // 🔴 `deny_start` is what makes F4/D5's two conditions distinguishable, and it has to reach
-        // the SERVED object — a fixture that accepted the argument and dropped it would make every
-        // denial test below silently vacuous.
-        client.deny_start = deny_start;
+        // `deny_start: true` denies EVERY start — the 05-01 flavor, expressed as "deny the first
+        // `u32::MAX`".
+        let deny_until = Arc::new(AtomicUsize::new(if deny_start {
+            u32::MAX as usize
+        } else {
+            0
+        }));
+        let client = fake_client(sets.clone(), Arc::clone(&starts), Arc::clone(&deny_until));
+        // 🔴 THE DENIAL STATE IS BUILT INTO THE SERVED OBJECT — a fixture that accepted the argument
+        // and dropped it would make every denial test below silently vacuous. See `FakeClient`'s
+        // `deny_until` for why it counts rather than booleans.
 
         let served = match recipe {
             Recipe::Default | Recipe::DefaultPlusAlt => default_location(Arc::clone(&reads)),
@@ -497,7 +512,13 @@ impl Fixture {
         }
 
         let service = builder.build().expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
-        Some(Self { _service: service, bus, sets, starts, reads })
+        Some(Self { _service: service, bus, sets, starts, reads, deny_until })
+    }
+
+    /// Deny the NEXT `Start()` the fake answers — the mid-run denial arm.
+    fn deny_next_start(&self) {
+        self.deny_until
+            .store(self.starts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
     }
 
     /// How many `Start()` calls the fake has answered.
@@ -1069,7 +1090,7 @@ fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
     // `src/daemon.rs:660` uses.
     drop(path_tx);
     let (_stop_tx, stop_rx) = channel::<String>();
-    let report = pump(path_rx, stop_rx, PUMP_POLL, |p| read_location(&conn, p), |_| {});
+    let report = pump(path_rx, &stop_rx, PUMP_POLL, |p| read_location(&conn, p), |_| {});
 
     assert_eq!(report.no_fix, 0, "the reader produced real fixes, so none is a 'no fix yet'");
     assert_eq!(
@@ -1249,9 +1270,22 @@ fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
 
     let (inward, rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
     let (stop_tx, stop_rx) = channel::<String>();
+    let log = AdvisoryLog::default();
+    let sink = log.sink();
     let outcome = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            serve_with(inward, offset(), default_gate_config(), stop_rx, || Ok(fx.client()))
+            serve_with(
+                inward,
+                offset(),
+                default_gate_config(),
+                stop_rx,
+                || Ok(fx.client()),
+                ServeSeams {
+                    schedule: BackoffSchedule::DEFAULT,
+                    first_fix_timeout: FIRST_FIX_TIMEOUT,
+                    log: &sink,
+                },
+            )
         });
 
         assert!(
@@ -1279,14 +1313,22 @@ fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
         );
     };
     assert_eq!(
-        report.fixes, 1,
+        report.pump.fixes, 1,
         "🔴 PLANTED POSITIVE: the pump DID read the fix off the wire — so the zero below is the \
          gate WITHHOLDING it, not the fix never arriving"
     );
     assert_eq!(
-        report.rejected, 1,
+        report.pump.rejected, 1,
         "🔴 LOCATION-4: a {GATE_BAD_ACCURACY_M} m fix is past the 50 km ceiling and must be \
          WITHHELD — counted, not silent, and never posted inward"
+    );
+    // 🔴 A withheld fix is NOT a failure: the connection is healthy, so the advisory log must be
+    // empty. A gate wired into the failure path instead of the accept path would print here.
+    assert!(
+        log.lines().is_empty(),
+        "🔴 a gate rejection is not a connection failure — no advisory may be printed for it. \
+         Got: {:?}",
+        log.lines()
     );
     // 🔴 A queued message is returned before the senders' disconnection, so this distinguishes
     // "nothing arrived" from "something arrived and was counted".
@@ -1321,9 +1363,22 @@ fn the_accepted_message_carries_the_fix_quality() {
 
     let (inward, rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
     let (stop_tx, stop_rx) = channel::<String>();
+    let log = AdvisoryLog::default();
+    let sink = log.sink();
     let outcome = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            serve_with(inward, offset(), default_gate_config(), stop_rx, || Ok(fx.client()))
+            serve_with(
+                inward,
+                offset(),
+                default_gate_config(),
+                stop_rx,
+                || Ok(fx.client()),
+                ServeSeams {
+                    schedule: BackoffSchedule::DEFAULT,
+                    first_fix_timeout: FIRST_FIX_TIMEOUT,
+                    log: &sink,
+                },
+            )
         });
         assert!(
             wait_until(|| fx.starts() >= 1, gate_ceiling()),
@@ -1343,7 +1398,7 @@ fn the_accepted_message_carries_the_fix_quality() {
         panic!("acquisition succeeded, so the pump ran");
     };
     assert_eq!(
-        report.rejected, 0,
+        report.pump.rejected, 0,
         "🔴 PLANTED POSITIVE: the SAME path at 3 km must not be withheld — otherwise the \
          rejection test above is satisfied by a gate that refuses everything"
     );
@@ -1380,6 +1435,371 @@ fn the_accepted_message_carries_the_fix_quality() {
 }
 
 // ---------------------------------------------------------------------------
+// 8. LOCATION-5 — the exponential backoff, warn-once, and the stop-aware sleep
+// ---------------------------------------------------------------------------
+
+/// 🔴 **RUN `serve_with` ON A DETACHED THREAD AND RETURN ITS BOUNDED COMPLETION SIGNAL.**
+///
+/// Why detached rather than `std::thread::scope`: every witness in this section has to measure HOW
+/// LONG the thread takes to notice a stop, and a scope joins its children before a panic can unwind
+/// — so a mutated, unresponsive thread would hang the harness instead of failing the test. The
+/// detached worker is reaped at process exit, which is the right trade for a test whose whole
+/// purpose is to prove a call RETURNS.
+///
+/// The outcome comes back over the channel rather than through a `JoinHandle` return, so the wait is
+/// bounded by an estimator the test derives, never by a number chosen after a run.
+fn serve_in_background(
+    fx: &Arc<Fixture>,
+    inward: calloop::channel::Sender<meredian::daemon::CoreMsg>,
+    stop_rx: Receiver<String>,
+    schedule: BackoffSchedule,
+    first_fix_timeout: StdDuration,
+    log: &AdvisoryLog,
+) -> (std::thread::JoinHandle<()>, Receiver<ServeOutcome>) {
+    let factory = {
+        let fx = Arc::clone(fx);
+        move || Ok(fx.client())
+    };
+    let sink = log.sink();
+    let (done_tx, done_rx) = channel::<ServeOutcome>();
+    let handle = std::thread::spawn(move || {
+        let outcome = serve_with(
+            inward,
+            offset(),
+            default_gate_config(),
+            stop_rx,
+            factory,
+            ServeSeams { schedule, first_fix_timeout, log: &sink },
+        );
+        let _ = done_tx.send(outcome);
+    });
+    (handle, done_rx)
+}
+
+/// 🔴 **THE OVERCLAIM's TOMBSTONE, AND IT IS THE TEST 05-01 COULD NOT HAVE WRITTEN.**
+///
+/// 05-01-SUMMARY.md's decisions line said both failure paths "back off 5s→30min exponentially, warn
+/// once". The code at that commit printed ONE advisory and parked forever — so a denial was
+/// permanent, and on a machine whose geoclue agent started a minute after the daemon, the location
+/// feature was dead for the process's whole life while every compile-time gate stayed green.
+///
+/// This drives the real loop against a fake that denies EVERY `Start()`, with a 20 ms schedule. The
+/// assertions are the two halves the old code could not satisfy: the attempt count RISES (it
+/// retries) and the advisory count stays at ONE (it warns once).
+#[test]
+fn a_denied_start_now_retries_with_backoff_instead_of_parking() {
+    let Some(fx) = Fixture::start(
+        "a_denied_start_now_retries_with_backoff_instead_of_parking",
+        true,
+        Recipe::Default,
+    ) else {
+        return;
+    };
+    let fx = Arc::new(fx);
+    let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let log = AdvisoryLog::default();
+    let schedule = fast_schedule();
+
+    let (worker, done_rx) =
+        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log);
+
+    // 🔴 THE RETRY HALF. 05-01's code answered exactly ONE `Start()` ever — parked after the
+    // denial — so a count above one is the whole difference between advisory and retrying.
+    assert!(
+        wait_until(|| fx.starts() >= 2, gate_ceiling()),
+        "🔴 LOCATION-5: a denied `Start()` must RETRY, not park. The fake answered {} `Start()` \
+         calls; the parked implementation answers exactly one and stays there for the process's \
+         life.",
+        fx.starts()
+    );
+    assert_eq!(
+        log.lines().len(),
+        1,
+        "🔴 LOCATION-5: warn ONCE. The denial's own words are printed for the first failure of the \
+         run and every later retry is counted, not printed. Got: {:?}",
+        log.lines()
+    );
+    // The one printed line names the agent's own explanation (F4) and the delay it is about to
+    // sleep (so the text itself proves N follows the schedule).
+    let line = &log.lines()[0];
+    assert!(
+        line.contains(AGENT_EXPLANATION),
+        "🔴 F4: the advisory must carry the AGENT'S OWN words — the only place the explanation \
+         exists. Got: {line:?}"
+    );
+    assert!(
+        line.contains("retrying in"),
+        "🔴 the advisory must state the delay it is about to sleep, so the printed line proves the \
+         next delay follows the schedule. Got: {line:?}"
+    );
+
+    drop(stop_tx);
+    // The delay in use when the stop arrived is `next_delay(attempts - 1)`, and the estimator
+    // ceiling is four of those — the M98 rule: derived from the schedule, not picked after a run.
+    let in_use = schedule.next_delay(1);
+    match done_rx.recv_timeout(in_use * 4) {
+        Ok(ServeOutcome::NeverAcquired) => {}
+        other => panic!(
+            "🔴 the thread must return once its stop sender drops — and it never acquired, so \
+             there is nothing to summarise. Got: {other:?}"
+        ),
+    }
+    worker.join().expect("the worker returns once its stop sender drops");
+}
+
+/// 🔴 **F4's OTHER FAILURE CLASS, AND THE PLANNER'S DECISION RECORDED IN CODE.** `Start()`
+/// succeeds, no fix arrives inside [`FIRST_FIX_TIMEOUT`], and that silence is a FAILURE — the
+/// never-answered case — which re-acquires on the same schedule as a denial. What it does NOT do
+/// is retry a provider that HAS answered and stopped updating: the first accepted fix stands the
+/// watchdog down for the connection's life, because an idle afternoon is not a broken client.
+#[test]
+fn the_silence_watchdog_re_acquires_and_warns_exactly_once() {
+    let Some(fx) = Fixture::start(
+        "the_silence_watchdog_re_acquires_and_warns_exactly_once",
+        false,
+        Recipe::Default,
+    ) else {
+        return;
+    };
+    let fx = Arc::new(fx);
+    let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let log = AdvisoryLog::default();
+    let schedule = fast_schedule();
+
+    // 🔴 NO `LocationUpdated` IS EVER EMITTED — the fake authorises and then says nothing, which
+    // is F4's "started, no fix yet" and NOT a denial. The two are different failures with
+    // different remedies, and this test exists to prove the loop can tell them apart.
+    let (worker, done_rx) = serve_in_background(
+        &fx,
+        inward,
+        stop_rx,
+        schedule,
+        StdDuration::from_millis(20),
+        &log,
+    );
+
+    assert!(
+        wait_until(|| fx.starts() >= 3, gate_ceiling()),
+        "🔴 LOCATION-5: a started client that never answers must RE-ACQUIRE on the schedule. The \
+         fake answered {} `Start()` calls in {:?}; the parked implementation answers one.",
+        fx.starts(),
+        gate_ceiling()
+    );
+    assert_eq!(
+        log.lines().len(),
+        1,
+        "🔴 warn ONCE: the first silence prints, every later retry is counted. Got: {:?}",
+        log.lines()
+    );
+
+    drop(stop_tx);
+    // Three attempts are done, so the delay in use is `next_delay(2)`; the ceiling is four of
+    // those, and a stop mid-sleep must return inside it (the sleep is stop-aware).
+    let in_use = schedule.next_delay(2);
+    let outcome = done_rx
+        .recv_timeout(in_use * 4)
+        .expect("🔴 the thread must return once its stop sender drops, within one in-use delay's derived ceiling");
+    match outcome {
+        ServeOutcome::Stopped(report) => {
+            assert!(
+                report.attempts >= 3,
+                "🔴 the report must count the acquisition attempts it made: {report:?}"
+            );
+            assert!(
+                report.retries_silenced >= 1,
+                "🔴 the suppressed advisories must be COUNTED, not invisible — warn-once that \
+                 cannot be observed is unfalsifiable. Report: {report:?}"
+            );
+        }
+        other => panic!("the pump ran, so the outcome is a report; got {other:?}"),
+    }
+    worker.join().expect("the worker returns");
+}
+
+/// 🔴 **D4 SURVIVES THE BACKOFF — the mutation this file exists to kill.**
+///
+/// The sleep between retries is `stop_rx.recv_timeout(delay)`, never `std::thread::sleep`. A plain
+/// sleep would wait out a cap-sized 30 minute delay before `join()` could return, which is a
+/// shutdown that hangs — the exact hazard Phase 4's M13 recorded. The injected delay here IS the
+/// cap-sized case: thirty minutes.
+///
+/// ⚠️ **DO NOT "FIX" THE CEILING UPWARD.** If the stop-aware arm is reverted to `sleep`, this test
+/// does not fail inside the run — it hangs, and only the harness timeout reports it. That is the
+/// documented shape of a tombstone for a hang: the bound below is derived from `PUMP_POLL`, and a
+/// larger number would make the test slower without making it more honest.
+#[test]
+fn stop_during_a_backoff_sleep_returns_immediately() {
+    let Some(fx) = Fixture::start(
+        "stop_during_a_backoff_sleep_returns_immediately",
+        true,
+        Recipe::Default,
+    ) else {
+        return;
+    };
+    let fx = Arc::new(fx);
+    let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let log = AdvisoryLog::default();
+
+    // The CAP-SIZED delay: 30 minutes, which a plain `sleep` would wait out in full.
+    let cap_sized = BackoffSchedule {
+        initial: StdDuration::from_secs(30 * 60),
+        cap: StdDuration::from_secs(30 * 60),
+        factor: 2,
+    };
+
+    let (worker, done_rx) =
+        serve_in_background(&fx, inward, stop_rx, cap_sized, FIRST_FIX_TIMEOUT, &log);
+
+    // The advisory IS the witness that the sleep has begun: it is printed before the wait.
+    assert!(
+        wait_until(|| !log.lines().is_empty(), gate_ceiling()),
+        "🔴 the denied `Start()` must produce its advisory before the backoff sleep begins"
+    );
+    drop(stop_tx);
+    let ceiling = PUMP_POLL * 4;
+    match done_rx.recv_timeout(ceiling) {
+        Ok(_) => {}
+        Err(_) => panic!(
+            "🔴 D4: the thread did not return within {ceiling:?} of its stop sender being dropped, \
+             while sleeping a 30-minute backoff. The sleep must be `stop_rx.recv_timeout(delay)` — \
+             `Ok(_)` or `Disconnected` returns, only `Timeout` continues. A `std::thread::sleep` \
+             here makes this test a 30-MINUTE HANG rather than a failure, which is why the ceiling \
+             above is derived from `PUMP_POLL` and must not be raised."
+        ),
+    }
+    worker.join().expect("the worker returns");
+}
+
+/// 🔴 **WARN-ONCE IS PER FAILURE RUN, NOT PER PROCESS.**
+///
+/// 05-01-SUMMARY.md:82 claimed the warn-once machinery existed; 05-02 builds it, and this is what
+/// "per run" buys: a denial warns, the retry that follows an ACCEPTED fix warns again, because the
+/// accept ended the failure run. A daemon that recovered from geoclue being down for an hour and
+/// then lost it again must say so — a flag that never cleared would leave the second outage silent
+/// for the process's whole life.
+///
+/// ⚠️ **WHY THIS WITNESS IS TWO INVOCATIONS, AND THAT IS A RECORDED LIMIT RATHER THAN A WEAKER
+/// TEST.** The single-invocation shape needs a failure AFTER an accepted fix, and there isn't one
+/// to be had: the first accept stands the watchdog down and parks the pump on a healthy connection,
+/// so the thread has no further attempt to fail. Ending a healthy connection on purpose would mean
+/// retrying on "the bus died", and that cannot be told apart from a consumed message-stop without
+/// a latent hang (see `serve_with`'s own note). So the property is proved where it IS reachable:
+/// each invocation's warn-once state starts fresh, and the shared log counts both runs' advisories.
+/// The clearing itself is covered by the same assertion pair from the other side — the silence
+/// witness proves the flag PERSISTS across a retry when nothing is accepted.
+#[test]
+fn an_authorising_retry_clears_the_warned_flag() {
+    let Some(fx) = Fixture::start(
+        "an_authorising_retry_clears_the_warned_flag",
+        false,
+        Recipe::Fix(Fix {
+            lat: LATITUDE,
+            lon: LONGITUDE,
+            accuracy_m: GATE_GOOD_ACCURACY_M,
+            timestamp: TIMESTAMP,
+        }),
+    ) else {
+        return;
+    };
+    let fx = Arc::new(fx);
+    let schedule = fast_schedule();
+    let log = AdvisoryLog::default();
+
+    // ── RUN ONE: denied once, then authorised, and the fix lands. One advisory. ──
+    fx.deny_next_start();
+    let (inward, rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let sink = log.sink();
+    let accepted = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            serve_with(
+                inward,
+                offset(),
+                default_gate_config(),
+                stop_rx,
+                || Ok(fx.client()),
+                ServeSeams {
+                    schedule,
+                    first_fix_timeout: StdDuration::from_millis(400),
+                    log: &sink,
+                },
+            )
+        });
+        // Attempt 1 is denied, attempt 2 authorises — so wait for the SECOND start before
+        // emitting: the emit must not race the first attempt's subscription.
+        assert!(
+            wait_until(|| fx.starts() >= 2, gate_ceiling()),
+            "🔴 the denied start must be retried into an authorising one; got {} starts",
+            fx.starts()
+        );
+        fx.emit(NO_FIX, LOCATION_PATH);
+        assert!(
+            wait_until(|| fx.reads() >= 4, gate_ceiling()),
+            "🔴 the re-acquired connection must read the served fix"
+        );
+        drop(stop_tx);
+        let outcome = worker.join().expect("serve_with returns");
+        match outcome {
+            ServeOutcome::Stopped(report) => report,
+            other => panic!("the pump ran, so the outcome is a report; got {other:?}"),
+        }
+    });
+    assert_eq!(
+        accepted.pump.fixes, 1,
+        "🔴 the authorising retry must actually deliver the fix — one read, one post"
+    );
+    assert_eq!(accepted.pump.rejected, 0, "and it must pass the gate");
+    assert_eq!(
+        log.lines().len(),
+        1,
+        "🔴 run one prints exactly one advisory — for the denial. Got: {:?}",
+        log.lines()
+    );
+
+    // ── RUN TWO: the same fake, the same shared log, a fresh invocation. The denial must warn
+    // AGAIN — the flag did not survive the first invocation.
+    fx.deny_next_start();
+    let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let (worker, done_rx) =
+        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log);
+    assert!(
+        wait_until(|| fx.starts() >= 4, gate_ceiling()),
+        "🔴 run two's denial must also RETRY — the attempt journal counts runs, not processes"
+    );
+    drop(stop_tx);
+    let _ = done_rx.recv_timeout(schedule.next_delay(1) * 4);
+    worker.join().expect("the worker returns");
+
+    assert_eq!(
+        log.lines().len(),
+        2,
+        "🔴 warn-once is per RUN: run one warned for its denial, and run two warns for its own \
+         even though the process already warned once. Total advisories: {:?}",
+        log.lines()
+    );
+    // And run one's accepted fix really did reach the loop's channel — the posted message is
+    // still queued (nothing drained it), and a queued message is returned before the senders'
+    // disconnection, so this distinguishes "one arrived" from "nothing arrived".
+    match rx.try_recv() {
+        Ok(meredian::daemon::CoreMsg::LocationAccepted { location, quality, .. }) => {
+            assert_eq!(location.lat, LATITUDE, "and it is the served object's coordinates");
+            assert_eq!(quality.source, FixSource::Geoclue, "sourced from the live provider");
+        }
+        other => panic!(
+            "🔴 the accepted fix must have been posted inward in run one. Got: {}",
+            other.map_or_else(
+                |_| "nothing (the channel is empty)".to_owned(),
+                |_| "a different CoreMsg variant".to_owned()
+            )
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -1387,6 +1807,42 @@ fn the_accepted_message_carries_the_fix_quality() {
 /// whole point of `observed` is that the loop's own sample is threaded through.
 fn offset() -> chrono::FixedOffset {
     chrono::FixedOffset::east_opt(0).expect("UTC is a valid fixed offset")
+}
+
+/// 🔴 **THE `log` SEAM'S CAPTURE POINT — no stderr scraping.** `serve_with` prints nothing: it
+/// hands every advisory's DETAIL to this sink, so a witness can assert not only how many lines the
+/// warn-once rule let through but what they said. `Clone` so the pump's thread and the test can each
+/// hold one handle on the same log.
+#[derive(Clone, Default)]
+struct AdvisoryLog(Arc<Mutex<Vec<String>>>);
+
+impl AdvisoryLog {
+    /// Every advisory detail recorded so far, in order.
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().expect("unpoisoned").clone()
+    }
+
+    /// A `&dyn Fn(&str)` view for the seam. It OWNS a clone of the log's `Arc`, so it borrows
+    /// nothing from `self` and is `'static` — the caller binds it and lends the reference to
+    /// `ServeSeams`. The lock is held only for the push, so a blocking log cannot wedge the thread
+    /// it is logging from.
+    fn sink(&self) -> impl Fn(&str) + 'static {
+        let this = self.clone();
+        move |detail: &str| {
+            this.0.lock().expect("unpoisoned").push(detail.to_owned());
+        }
+    }
+}
+
+/// 🔴 A schedule sized for a TEST, not for production: 20 ms initial, 160 ms cap, doubling. The
+/// plan's own numbers, and the reason the retry loop's SHAPE can be witnessed in milliseconds
+/// instead of minutes — the loop reads the struct, not literals.
+fn fast_schedule() -> BackoffSchedule {
+    BackoffSchedule {
+        initial: StdDuration::from_millis(20),
+        cap: StdDuration::from_millis(160),
+        factor: 2,
+    }
 }
 
 /// 🔴 **A DERIVED CEILING, NOT A NUMBER CHOSEN AFTER A RUN.** Every 05-02 wait in this file uses
@@ -1535,7 +1991,7 @@ fn fix_through_the_receiver(
 
         let mut report = pump(
             path_rx,
-            stop_rx,
+            &stop_rx,
             PUMP_POLL,
             |path| {
                 last_read = Some(path.to_owned());

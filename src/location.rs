@@ -374,6 +374,79 @@ pub const PATH_QUEUE_CAPACITY: usize = 8;
 /// green.
 pub const PUMP_POLL: StdDuration = StdDuration::from_millis(50);
 
+/// 🔴 **LOCATION-5's FIRST-FIX WINDOW — A DESIGN PARAMETER, LIKE `PUMP_POLL`, NOT A TUNING KNOB.**
+///
+/// After a successful `Start()`, the thread waits at most this long for the FIRST accepted fix.
+/// None arriving is F4's second failure class — "started, no fix yet" — and it goes through the
+/// same backoff as a denial, because a client that starts and never answers is exactly as unusable
+/// as one that was refused.
+///
+/// 🔴 **WHY LATER SILENCE IS *NOT* A FAILURE, and that is a decision, not an omission.** Once one
+/// fix has been accepted the watchdog stands down for the connection's life: a provider that stops
+/// updating is not a broken client, and tearing down a healthy subscription because GeoClue has
+/// nothing new to say would turn an idle afternoon into an acquisition loop. The requirement's
+/// "silence" word is read as the NEVER-answered case; the stopped-answering case leaves the last
+/// accepted fix in place (05-04's cache is what makes that durable, and 05-05's age display is what
+/// makes it honest). 60 s is a production choice sized by the same reasoning as `PUMP_POLL`:
+/// `the_first_fix_window_is_a_bounded_design_parameter` pins it ≤ 300 s so it cannot quietly become
+/// "wait forever".
+pub const FIRST_FIX_TIMEOUT: StdDuration = StdDuration::from_secs(60);
+
+/// 🔴 **LOCATION-5's BACKOFF SCHEDULE, AS DATA RATHER THAN AS CONTROL FLOW.**
+///
+/// The requirement names it — "5 s → 30 min, exponentially" — and the two numbers live here once
+/// so a test can inject 20 ms/160 ms and still exercise the REAL loop rather than a copy of it.
+/// The attempt loop in [`geoclue::serve_with`] reads only this struct and the stop sender; nothing
+/// in it knows what the production delays are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackoffSchedule {
+    /// The delay after the FIRST failure — `next_delay(0)`.
+    pub initial: StdDuration,
+    /// The ceiling every attempt's delay saturates at.
+    pub cap: StdDuration,
+    /// The per-attempt multiplier.
+    pub factor: u32,
+}
+
+impl BackoffSchedule {
+    /// 🔴 **LOCATION-5's VERBATIM NUMBERS: 5 s initial, 30 min cap, doubling.**
+    pub const DEFAULT: BackoffSchedule = BackoffSchedule {
+        initial: StdDuration::from_secs(5),
+        cap: StdDuration::from_secs(30 * 60),
+        factor: 2,
+    };
+
+    /// The delay after attempt number `attempt` (0 = the first failure).
+    ///
+    /// 🔴 **`min(cap)` IS APPLIED UNCONDITIONALLY, INCLUDING WHEN `cap < initial`.** A schedule
+    /// configured smaller than its own first delay returns exactly `cap` for every attempt — never
+    /// `initial`, which would silently exceed the cap the caller asked for.
+    ///
+    /// 🔴 **BINARY EXPONENTIATION, NOT `attempt` MULTIPLICATIONS — and that was measured, not
+    /// assumed.** The obvious loop (`for _ in 0..attempt`) makes `next_delay(u32::MAX)` four
+    /// billion iterations: a pure test that probes the saturation arm took **111.91 seconds**, which
+    /// is a test that would be "optimised" by deleting the probe. Squaring through the BITS of
+    /// `attempt` is at most 32 multiplications for any input, and the squaring saturates just as
+    /// the multiplication does, so the result is identical and the absurd input is answerable in
+    /// microseconds.
+    #[must_use]
+    pub fn next_delay(&self, attempt: u32) -> StdDuration {
+        let mut delay = self.initial;
+        let mut factor = self.factor;
+        let mut remaining = attempt;
+        while remaining > 0 {
+            if remaining & 1 == 1 {
+                delay = delay.saturating_mul(factor);
+            }
+            remaining >>= 1;
+            // Squaring the factor rather than doubling it: once either saturates, the clamp below
+            // reduces the product to `cap`, so precision beyond saturation is irrelevant.
+            factor = factor.saturating_mul(factor);
+        }
+        delay.min(self.cap)
+    }
+}
+
 /// 🔴 D3's WHOLE HAND-OFF IN ONE EXPRESSION. Returns whether the path was ACCEPTED.
 ///
 /// 🔴 **`try_send`, AND THAT IS LOAD-BEARING.** A full queue returns `false` here and the caller
@@ -393,6 +466,13 @@ pub fn offer_path(tx: &SyncSender<String>, path: &str) -> bool {
 /// rather than a constant picked after seeing a run — the difference between a real bound and a
 /// number that happens to be large.
 ///
+/// 🔴 **`stop_rx` IS BORROWED, AND 05-02's RETRY LOOP IS WHY.** The loop re-runs the pump once per
+/// acquisition attempt, and a `Receiver` is not `Clone` — taking it by value would hand the channel
+/// away on the first attempt and leave every later one with no stop signal at all. `try_recv` and
+/// `recv_timeout` both take `&self`, so the borrow costs nothing and lets the caller keep examining
+/// the channel after the pump returns (which is how the loop tells a real stop from its own
+/// watchdog's teardown). `path_rx` is still taken by value: it is consumed, exactly as before.
+///
 /// 🔴 **A STOP IS THE STOP SENDER BEING DROPPED — WHICH IS WHY BOTH DISCONNECTED ARMS MATTER.**
 /// `src/daemon.rs`'s own secondary thread stops on `while rx.recv().is_ok() {}` (`daemon.rs:660`),
 /// and the caller drops the sender before joining — a stop is not a message anyone has to remember to
@@ -402,7 +482,7 @@ pub fn offer_path(tx: &SyncSender<String>, path: &str) -> bool {
 /// a delivered stop message, **and** a disconnected channel.
 pub fn pump(
     path_rx: Receiver<String>,
-    stop_rx: Receiver<String>,
+    stop_rx: &Receiver<String>,
     poll: StdDuration,
     mut read_fix: impl FnMut(&str) -> Result<Option<Fix>, String>,
     mut on_fix: impl FnMut(Fix),
@@ -505,11 +585,20 @@ pub fn spawn_location_thread(
     (stop_tx, handle)
 }
 
-/// 🔴 **PARK UNTIL THE STOP SENDER DROPS.** Used on every advisory failure path — no bus, no
-/// GeoClue2, a denied `Start()` — so that the thread's lifetime is uniformly bounded by the stop
-/// sender in every branch. A failure that returned immediately would make `join()` timing depend on
+/// 🔴 **PARK UNTIL THE STOP SENDER DROPS.** Used by the no-D-Bus half of
+/// [`spawn_location_thread`], so the thread's lifetime is uniformly bounded by the stop sender in
+/// every configuration. A failure that returned immediately would make `join()` timing depend on
 /// whether the bus happened to be up, which is the kind of conditional hang this whole design is
 /// arranged to avoid.
+///
+/// ⚠️ **GATED, AND THE GATE IS THE POINT.** The `dbus` half does NOT park on failure: since 05-02 a
+/// denied or absent provider RETRIES on LOCATION-5's backoff schedule, because parking would leave
+/// the daemon without a location for the process's whole life on a machine whose geoclue agent came
+/// up a minute late. The no-bus BUILD keeps parking because there is no bus to retry against — and
+/// retrying there would be a busy loop. Gating the fn to that build keeps it from being dead code in
+/// the build that does not call it, which is the `-D warnings` failure the spawn's own note warns
+/// about.
+#[cfg(not(feature = "dbus"))]
 fn park(stop_rx: &Receiver<String>) {
     while stop_rx.recv().is_ok() {}
 }
@@ -521,13 +610,18 @@ fn park(stop_rx: &Receiver<String>) {
 #[cfg(feature = "dbus")]
 mod geoclue {
     use super::{
-        Fix, FixSource, Gate, GateVerdict, LocationQuality, PATH_QUEUE_CAPACITY, PUMP_POLL,
-        PumpReport, geoclue_bus_address, offer_path, park, pump,
+        BackoffSchedule, Fix, FixSource, FIRST_FIX_TIMEOUT, Gate, GateVerdict, LocationQuality,
+        PATH_QUEUE_CAPACITY, PUMP_POLL, PumpReport, geoclue_bus_address, offer_path, pump,
     };
     use crate::core::solar::Location as CoreLocation;
     use crate::daemon::{self, CoreMsg};
     use calloop::channel::Sender as ChannelSender;
-    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{
+        Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
+    };
+    use std::sync::Arc;
+    use std::time::Duration as StdDuration;
     use zbus::blocking::Connection;
     use zbus::names::InterfaceName;
     use zbus::proxy;
@@ -898,37 +992,59 @@ mod geoclue {
     /// a private bus without mutating the process environment.
     ///
     /// Step order is `start_secondary_thread`'s, for its reasons: **stop check, then connect, then
-    /// acquire.** Every failure past the stop check is ADVISORY — it prints, then parks until the
-    /// stop sender drops, because GeoClue is advisory (LOCATION-5) and a machine with no geoclue,
-    /// no agent and no bus must still dim on time.
+    /// acquire.** Every failure past the stop check is ADVISORY — it prints, then retries on
+    /// LOCATION-5's schedule, because GeoClue is advisory and a machine with no geoclue, no agent
+    /// and no bus must still dim on time.
     ///
-    /// ⚠️ This is the PRODUCTION entry point and it owns the stderr report. The reasoning — the gate,
-    /// the counters, the attempt loop — lives in [`serve_with`], which takes the seams a test needs
-    /// (an injectable connection factory and, from 05-02's Task 3, the backoff schedule and the log
-    /// line) and RETURNS what it counted instead of printing it.
+    /// ⚠️ This is the PRODUCTION entry point and it owns the stderr report. The reasoning — the
+    /// gate, the counters, the attempt loop — lives in [`serve_with`], which takes the seams a test
+    /// needs (an injectable connection factory, backoff schedule, first-fix window and log line)
+    /// and RETURNS what it counted instead of printing it.
     pub fn serve(
         inward: ChannelSender<CoreMsg>,
         offset: chrono::FixedOffset,
         gate_config: (f64, f64),
         stop_rx: Receiver<String>,
     ) {
-        match serve_with(inward, offset, gate_config, stop_rx, connect) {
+        match serve_with(
+            inward,
+            offset,
+            gate_config,
+            stop_rx,
+            connect,
+            ServeSeams {
+                schedule: BackoffSchedule::DEFAULT,
+                first_fix_timeout: FIRST_FIX_TIMEOUT,
+                log: &advisory_line,
+            },
+        ) {
             // 05-01's behaviour on the advisory paths: the advisory itself already said why, and a
             // second line about a thread that never ran would be noise.
             ServeOutcome::NeverAcquired => {}
             ServeOutcome::Stopped(report) => {
-                if report.read_failures > 0 || report.no_fix > 0 {
+                if report.pump.read_failures > 0 || report.pump.no_fix > 0 {
                     eprintln!(
-                        "meredian: the location thread stopped after {} fixes, {} withheld by the \
-                         sanity gates, {} 'no fix yet', {} dropped and {} unreadable paths",
-                        report.fixes, report.rejected, report.no_fix, report.dropped,
-                        report.read_failures
+                        "meredian: the location thread stopped after {} acquisition attempts, {} \
+                         fixes ({} withheld by the sanity gates, {} retries silenced), {} 'no fix \
+                         yet', {} dropped and {} unreadable paths",
+                        report.attempts,
+                        report.pump.fixes,
+                        report.pump.rejected,
+                        report.retries_silenced,
+                        report.pump.no_fix,
+                        report.pump.dropped,
+                        report.pump.read_failures
                     );
                 } else {
                     eprintln!(
-                        "meredian: the location thread stopped after {} fixes ({} withheld by the \
-                         sanity gates, {} paths dropped)",
-                        report.fixes, report.rejected, report.dropped
+                        "meredian: the location thread stopped after {} acquisition attempts, {} \
+                         fixes ({} withheld by the sanity gates, {} retries silenced, {} paths \
+                         dropped)",
+                        report.attempts,
+                        report.pump.fixes,
+                        report.pump.rejected,
+                        report.retries_silenced,
+                        report.pump.dropped
                     );
                 }
             }
@@ -942,12 +1058,64 @@ mod geoclue {
     /// it would describe a run that never happened.
     #[derive(Debug, PartialEq)]
     pub enum ServeOutcome {
-        /// Acquisition never succeeded — no bus, or a denied or absent client. The advisory was
-        /// printed and the thread parked until the stop sender dropped. Nothing was ever read.
+        /// Acquisition never succeeded — no bus, a denied or absent client — and the stop arrived
+        /// before any pump ran. Nothing was ever read.
         NeverAcquired,
-        /// The bounded queue and the pump ran until a stop arrived. Carries every count, INCLUDING
-        /// the sanity gates' withheld fixes on [`PumpReport::rejected`].
-        Stopped(PumpReport),
+        /// The bounded queue and the pump ran at least once. Carries every count, INCLUDING the
+        /// sanity gates' withheld fixes on [`PumpReport::rejected`].
+        Stopped(ServeReport),
+    }
+
+    /// 🔴 **WHAT ENDED AN ATTEMPT, AS THE WATCHDOG SAW IT.**
+    ///
+    /// Three outcomes rather than two, and the third is the point: the pump can return because the
+    /// caller stopped it, because the silence window expired, or because the BUS died under a
+    /// healthy subscription. Collapsing the last two into "the connection ended" would retry a
+    /// provider that was simply idle; collapsing the first into either would hang a shutdown or end
+    /// the thread on a vanished provider. The watchdog is the only consumer of the real stop
+    /// channel, so its reading is authoritative rather than inferred.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum WatchdogVerdict {
+        /// A stop arrived — the caller's drop or message.
+        Stopped,
+        /// The first accepted fix landed, or the pump returned on its own: the window stood down.
+        /// The pump returning in this state means the bus went away.
+        StandDown,
+        /// The first-fix window expired with nothing accepted.
+        TimedOut,
+    }
+
+    /// 🔴 **THE THREE KNOBS A WITNESS INJECTS, GROUPED SO `serve_with` STAYS READABLE.**
+    ///
+    /// Grouped rather than positional because a live witness needs all three and mixing them into
+    /// eight positional parameters makes a call site a test of the reader's memory: three of them
+    /// are durations or closures, and two adjacent `StdDuration`s are exactly the pair a tired
+    /// hand transposes. Production builds one with [`BackoffSchedule::DEFAULT`],
+    /// [`FIRST_FIX_TIMEOUT`] and the stderr sink.
+    ///
+    /// ⚠️ `log` is a SHARED reference, not a `Box`: the sink is the caller's object, and a witness
+    /// reads it back after the thread returns, which a boxed-and-forgotten closure could not do.
+    #[derive(Clone, Copy)]
+    pub struct ServeSeams<'a> {
+        /// The backoff schedule every failure class sleeps on.
+        pub schedule: BackoffSchedule,
+        /// How long a started-but-silent client is given before its connection is torn down.
+        pub first_fix_timeout: StdDuration,
+        /// The advisory DETAIL sink — the capture point, so no witness scrapes stderr.
+        pub log: &'a dyn Fn(&str),
+    }
+
+    /// 🔴 **ONE THREAD'S LIFE, ADDED UP.** The pump's counts, plus the attempt loop's own
+    /// accounting — so the suppressed advisories LOCATION-5's warn-once rule elides are still
+    /// observable in the end-of-thread line rather than being invisible.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ServeReport {
+        /// What the pump counted, the gate's withheld fixes included.
+        pub pump: PumpReport,
+        /// Acquisition attempts made — **one connection each** (RESEARCH OQ-1).
+        pub attempts: u32,
+        /// Retries whose advisory the warn-once rule suppressed.
+        pub retries_silenced: u32,
     }
 
     /// 🔴 **THE THREAD, WITH ITS SEAMS EXPOSED — and this is what the live-bus witnesses drive.**
@@ -961,123 +1129,354 @@ mod geoclue {
     ///   bus address's connection, which is also why this module never reads
     ///   [`GEOCLUE_BUS_ADDRESS_VAR`](super::GEOCLUE_BUS_ADDRESS_VAR) on a test's behalf — the env
     ///   var is a PRODUCTION override, and `set_var` on a thread-spawning test is unsound.
-    /// - `gate_config` is LOCATION-4's `(max_accuracy_m, max_jump_m)`, sampled once by the caller.
+    /// - `seams` carries the three knobs: the backoff schedule, the first-fix window and the log
+    ///   sink. Injected so a witness can prove the loop's SHAPE with 20 ms delays instead of waiting
+    ///   five seconds for the first retry, and can COUNT advisories instead of scraping stderr.
     ///
-    /// The body is `serve`'s body, statement for statement — there is no second implementation to
-    /// drift from the first.
+    /// The attempt loop it runs is LOCATION-5 in full: both failure classes D5 names — an
+    /// [`AcquireError`] (including a denied `Start()` and a `connect()` that could not reach a bus)
+    /// and SILENCE (started, no accepted fix within the window) — go through the same schedule,
+    /// warn once per failure run, and never take the daemon down.
+    ///
+    /// ⚠️ **THE TWO ATOMICS ARE ATTEMPT-SCOPED AND NEVER CROSS INTO THE LOOP.** `arrived` and
+    /// `pump_done` are created per attempt, seen by that attempt's watchdog and its pump closure,
+    /// and dropped with it — they are not shared state in the sense this module's doc rules out,
+    /// which is about `src/daemon.rs` gaining interior mutability. The GATE, the withheld count and
+    /// the warn-once flag all live on this thread's stack for the thread's whole life.
     pub fn serve_with(
         inward: ChannelSender<CoreMsg>,
         offset: chrono::FixedOffset,
         gate_config: (f64, f64),
         stop_rx: Receiver<String>,
         connect_once: impl Fn() -> zbus::Result<Connection>,
+        seams: ServeSeams<'_>,
     ) -> ServeOutcome {
-        // STEP 1 — the stop check, FIRST and non-blocking.
-        if stop_rx.try_recv().is_ok() {
-            return ServeOutcome::NeverAcquired;
-        }
-
-        let conn = match connect_once() {
-            Ok(conn) => conn,
-            Err(e) => {
-                advisory(format!("no usable GeoClue bus ({e})"));
-                park(&stop_rx);
-                return ServeOutcome::NeverAcquired;
-            }
-        };
-
-        let acquired = match acquire_and_start(&conn) {
-            Ok(acquired) => acquired,
-            Err(e) => {
-                advisory(format!("could not acquire a GeoClue2 client: {e:?}"));
-                park(&stop_rx);
-                return ServeOutcome::NeverAcquired;
-            }
-        };
-
-        // STEP 3 — the bounded queue (D3) and the receiver, then the pump (D4).
-        let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
-            sync_channel(PATH_QUEUE_CAPACITY);
-        // ⚠️ NOT `mut`: the `for` loop takes the iterator BY VALUE, so nothing here needs a mutable
-        // binding. It was `mut` only while the body spelled out `updates.next()`.
-        let updates = acquired.updates;
-        // A SECOND HANDLE ON THE SAME CONNECTION, and it is load-bearing. `Connection: Clone`
-        // shares one socket, so closing this handle closes the socket the receiver is parked on —
-        // which is what makes the receiver's blocked `next()` return and bounds the scope's join.
-        // The main handle cannot be used for that: it is immutably borrowed by `updates`.
-        let closer = conn.clone();
-
-        // 🔴 LOCATION-4's GATE, OWNED FOR THE THREAD'S LIFE. Two numbers and the last accepted fix,
-        // and it holds no bus, no thread and no clock — which is why the rules it enforces are
-        // testable in `tests/location_gates.rs` with no `dbus-daemon` anywhere.
+        // Shadowed once, so the body below reads as the field names the plan's sketch used.
+        let ServeSeams { schedule, first_fix_timeout, log } = seams;
+        // 🔴 LOCATION-4's gate, owned for the THREAD'S LIFE — not per attempt. Its `last` reference
+        // and ordering watermark survive a reconnect, which is the whole point: a re-acquired
+        // provider must not be allowed to re-post a fix this thread has already judged, and a fresh
+        // gate per attempt would let a restarting GeoClue replay its last fix forever.
         let mut gate = Gate::new(gate_config.0, gate_config.1);
-        // 🔴 THE WITHHELD COUNT, KEPT BESIDE THE GATE RATHER THAN INSIDE `pump`. `pump`'s `on_fix`
-        // contract is `FnMut(Fix)` and returns nothing, so the closure is the only place a verdict
-        // can be observed; the count is folded onto the report below, where
-        // [`PumpReport::rejected`]'s own doc says it lives.
         let mut withheld = 0usize;
+        // 🔴 The warn-once state: set by a failure, CLEARED by the first accepted fix. Per failure
+        // RUN, not per process — see `an_authorising_retry_clears_the_warned_flag`.
+        let mut warned = false;
+        let mut attempts = 0u32;
+        let mut retries_silenced = 0u32;
+        let mut pump_total = PumpReport::default();
+        let mut ever_ran = false;
 
-        let mut report = std::thread::scope(|scope| {
-            // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY** — [`forward_updates`], called
-            // rather than inlined. For each signal it takes the `new` argument and `offer_path`s it.
-            // No method call, no read, no loop body of its own. A blocking read here would stall the
-            // D-Bus dispatch loop for every client on the bus.
-            let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
+        // 🔴 `mut` because each attempt's watchdog takes the channel BY VALUE and hands it back
+        // through its join — see the watchdog's own note.
+        #[allow(unused_mut)]
+        let mut stop_rx = stop_rx;
 
-            // 🔴 `pump` IS THE PARK LOOP — the only one. `read_location` is the ONLY place a
-            // blocking `GetAll` is issued, and it is reached only from this closure.
-            let mut report = pump(
-                path_rx,
-                stop_rx,
-                PUMP_POLL,
-                |path| read_location(&conn, path),
-                |fix| {
-                    // 🔴 THE LOOP'S OWN SENDER, and `send` rather than `try_send` is CORRECT here:
-                    // this is a DIFFERENT channel from D3's bounded path queue — the loop's
-                    // `calloop` channel, which blocks only until the loop drains it. Dropping a fix
-                    // because the loop was busy for a microsecond would be losing data to avoid a
-                    // wait that is bounded by construction.
-                    //
-                    // 🔴 LOCATION-4: the gate runs BEFORE the send, so a rejected fix never reaches
-                    // the loop's channel and never moves the gate's reference.
-                    //
-                    // 🔴 D6: an ACCEPTED fix posts its provenance with it — `source`, `accuracy_m`
-                    // and the fix's OWN `Timestamp` — because a loop that could not attribute a fix
-                    // could not tell `status` anything honest about its own inputs. 05-05's movement
-                    // gate and LOCATION-7's status block are the first consumers.
-                    //
-                    // 🔴 AND `on_fix` IS THE ONLY CLOCK READ on this thread: `sample_now(offset)`
-                    // with the offset the loop already sampled, never a second derivation of it.
-                    match gate.check(&fix) {
-                        GateVerdict::Accept => {
-                            let _ = inward.send(CoreMsg::LocationAccepted {
-                                location: CoreLocation { lat: fix.lat, lon: fix.lon },
-                                observed: daemon::sample_now(offset),
-                                quality: LocationQuality {
-                                    source: FixSource::Geoclue,
-                                    accuracy_m: fix.accuracy_m,
-                                    timestamp: fix.timestamp,
-                                },
-                            });
-                        }
-                        // Counted, and never posted. The per-verdict NUMBERS stay on the
-                        // `GateVerdict` — this counter's claim is only "N were read, N were
-                        // withheld", which is exactly the claim it can make.
-                        _ => withheld += 1,
+        loop {
+            // THE STOP CHECK, first and every iteration — including before the first attempt.
+            match stop_rx.try_recv() {
+                Ok(_) | Err(TryRecvError::Disconnected) => {
+                    return finish(ever_ran, pump_total, attempts, retries_silenced);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+
+            attempts += 1;
+            // The delay THIS attempt's failure will sleep, by attempt number: the first failure
+            // sleeps `initial` (`next_delay(0)`), the second `initial × factor`, and so on.
+            let delay = schedule.next_delay(attempts - 1);
+
+            // ── ONE ATTEMPT: a fresh connection (OQ-1), the settled sequence, the bounded queue,
+            // the receiver, the first-fix watchdog, and the pump with the gate on its accept path.
+            let conn = match connect_once() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    report_failure(
+                        log,
+                        &mut warned,
+                        &mut retries_silenced,
+                        &format!("no usable GeoClue bus ({e})"),
+                        delay,
+                        schedule.cap,
+                    );
+                    if !stop_aware_sleep(&stop_rx, delay) {
+                        return finish(ever_ran, pump_total, attempts, retries_silenced);
                     }
-                },
-            );
+                    continue;
+                }
+            };
 
-            // The pump returned, so a stop arrived. Break the receiver out of its blocked `next()`.
-            // ⚠️ The ORDER is the whole point: without the close below, the join would wait for a
-            // signal that may never arrive — a shutdown that hangs because no GeoClue2 exists.
-            let _ = closer.close();
-            report.dropped = receiver.join().unwrap_or(0);
-            report
-        });
+            let acquired = match acquire_and_start(&conn) {
+                Ok(acquired) => acquired,
+                Err(e) => {
+                    report_failure(
+                        log,
+                        &mut warned,
+                        &mut retries_silenced,
+                        &format!("could not acquire a GeoClue2 client: {e:?}"),
+                        delay,
+                        schedule.cap,
+                    );
+                    if !stop_aware_sleep(&stop_rx, delay) {
+                        return finish(ever_ran, pump_total, attempts, retries_silenced);
+                    }
+                    continue;
+                }
+            };
 
-        report.rejected = withheld;
-        ServeOutcome::Stopped(report)
+            let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+                sync_channel(PATH_QUEUE_CAPACITY);
+            let updates = acquired.updates;
+            // A SECOND HANDLE ON THE SAME CONNECTION, and it is load-bearing. `Connection: Clone`
+            // shares one socket, so closing this handle closes the socket the receiver is parked on —
+            // which is what makes the receiver's blocked `next()` return and bounds the scope's join.
+            // The main handle cannot be used for that: it is immutably borrowed by `updates`.
+            let closer = conn.clone();
+            // The watchdog's own handle, closed when it fires.
+            let watchdog_closer = conn.clone();
+
+            let arrived = Arc::new(AtomicBool::new(false));
+            let watchdog_arrived = Arc::clone(&arrived);
+            let pump_done = Arc::new(AtomicBool::new(false));
+            let watchdog_done = Arc::clone(&pump_done);
+            // A fresh inward handle per attempt: the closure that posts is consumed by the pump,
+            // and the next attempt needs one too.
+            let attempt_inward = inward.clone();
+            // 🔴 THE ATTEMPT'S OWN STOP CHANNEL, and why the pump no longer watches the caller's
+            // directly. The real channel is a `Receiver` — not `Clone` — and it has exactly one
+            // consumer. Handing it to the pump would let the pump swallow a stop message nothing
+            // else could then observe, making "the pump returned" ambiguous between a stop and a
+            // dead bus; handing it to a forwarder makes the forwarder the ONLY consumer, so every
+            // stop is seen exactly once and translated. One channel per attempt costs a single
+            // allocation on a path that already opens a D-Bus connection.
+            let (attempt_stop_tx, attempt_stop_rx): (Sender<String>, Receiver<String>) = channel();
+
+            // 🔴 THE CHANNEL CROSSES INTO THE SCOPE AND IS ASSIGNED BACK. The scope's closure is
+            // `FnOnce`, so it takes the real stop channel by value, the watchdog owns it for the
+            // attempt, and the scope hands it back — the only legal route for a `Send`-but-not-
+            // `Sync` value that both this loop and a scoped thread must use. The assignment back
+            // (rather than a shadowing `let`) is what keeps the channel available to the NEXT
+            // iteration: a `let` inside the body would die with it.
+            let (mut report, verdict) = {
+            let (report, verdict, returned) = std::thread::scope(|scope| {
+                // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY** — [`forward_updates`], called
+                // rather than inlined. For each signal it takes the `new` argument and `offer_path`s
+                // it. No method call, no read, no loop body of its own. A blocking read here would
+                // stall the D-Bus dispatch loop for every client on the bus.
+                let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
+
+                // 🔴 THE WATCHDOG: the attempt's first-fix window AND its stop translator.
+                //
+                // On a STOP it forwards into the attempt's own channel and lets the pump's existing
+                // stop arm end it — through the mechanism that already exists, not a second one —
+                // and being the ONLY consumer of the real channel is what makes a message stop
+                // observable instead of consumed and lost. On SILENCE it closes the connection:
+                // the receiver's blocked `next()` returns, the path queue's senders drop, and the
+                // pump's `Disconnected` arm ends it.
+                // 🔴 THE WATCHDOG OWNS THE REAL STOP CHANNEL FOR THIS ATTEMPT AND HANDS IT BACK.
+                // `Receiver` is `Send` but NOT `Sync` — it can be moved to another thread, never
+                // shared with one — so the ownership transfer is the only shape available, and the
+                // join below returns the channel for the next attempt to use. The watchdog's body
+                // contains nothing that can panic, which is what makes that join total.
+                let watchdog = scope.spawn(move || {
+                    let deadline = std::time::Instant::now() + first_fix_timeout;
+                    loop {
+                        // THE STOP CHECK, first: the caller's drop OR message, consumed here.
+                        match stop_rx.try_recv() {
+                            Ok(_) | Err(TryRecvError::Disconnected) => {
+                                let _ = attempt_stop_tx.send(String::new());
+                                return (WatchdogVerdict::Stopped, stop_rx);
+                            }
+                            Err(TryRecvError::Empty) => {}
+                        }
+                        // 🔴 THE PUMP RETURNED ON ITS OWN — the watchdog's reason to exist is over.
+                        //
+                        // ⚠️ **`arrived` IS DELIBERATELY *NOT* AN EXIT CONDITION, AND IT WAS A LIVE
+                        // BUG WHEN IT WAS ONE.** Standing down on the first accepted fix dropped the
+                        // watchdog's `attempt_stop_tx`, which disconnected the pump's stop channel
+                        // and ended the pump IMMEDIATELY — so every healthy accepted fix was followed
+                        // by a spurious "the bus went away" retry. The first fix suppresses only the
+                        // TIMEOUT arm below: the watchdog keeps translating stops for the rest of the
+                        // connection's life, which is exactly what "later silence is not a failure"
+                        // requires — the connection is watched, not re-timed.
+                        if watchdog_done.load(Ordering::SeqCst) {
+                            return (WatchdogVerdict::StandDown, stop_rx);
+                        }
+                        let now = std::time::Instant::now();
+                        if !watchdog_arrived.load(Ordering::SeqCst) && now >= deadline {
+                            let _ = watchdog_closer.close();
+                            return (WatchdogVerdict::TimedOut, stop_rx);
+                        }
+                        std::thread::sleep((deadline - now).min(StdDuration::from_millis(5)));
+                    }
+                });
+
+                // 🔴 `pump` IS THE PARK LOOP — the only one. `read_location` is the ONLY place a
+                // blocking `GetAll` is issued, and it is reached only from this closure.
+                let mut report = pump(
+                    path_rx,
+                    &attempt_stop_rx,
+                    PUMP_POLL,
+                    |path| read_location(&conn, path),
+                    |fix| {
+                        // 🔴 THE LOOP'S OWN SENDER, and `send` rather than `try_send` is CORRECT
+                        // here: this is a DIFFERENT channel from D3's bounded path queue — the
+                        // loop's `calloop` channel, which blocks only until the loop drains it.
+                        // Dropping a fix because the loop was busy for a microsecond would be
+                        // losing data to avoid a wait that is bounded by construction.
+                        //
+                        // 🔴 LOCATION-4: the gate runs BEFORE the send, so a rejected fix never
+                        // reaches the loop's channel and never moves the gate's reference.
+                        //
+                        // 🔴 D6: an ACCEPTED fix posts its provenance with it — `source`,
+                        // `accuracy_m` and the fix's OWN `Timestamp` — because a loop that could
+                        // not attribute a fix could not tell `status` anything honest about its
+                        // own inputs.
+                        //
+                        // 🔴 AND `on_fix` IS THE ONLY CLOCK READ on this thread: `sample_now(offset)`
+                        // with the offset the loop already sampled, never a second derivation.
+                        match gate.check(&fix) {
+                            GateVerdict::Accept => {
+                                // The FIRST accepted fix stands the watchdog down for the
+                                // connection's life and ends the failure run.
+                                arrived.store(true, Ordering::SeqCst);
+                                warned = false;
+                                let _ = attempt_inward.send(CoreMsg::LocationAccepted {
+                                    location: CoreLocation { lat: fix.lat, lon: fix.lon },
+                                    observed: daemon::sample_now(offset),
+                                    quality: LocationQuality {
+                                        source: FixSource::Geoclue,
+                                        accuracy_m: fix.accuracy_m,
+                                        timestamp: fix.timestamp,
+                                    },
+                                });
+                            }
+                            // Counted, and never posted. The per-verdict NUMBERS stay on the
+                            // `GateVerdict` — this counter's claim is only "N were read, N were
+                            // withheld", which is exactly the claim it can make.
+                            _ => withheld += 1,
+                        }
+                    },
+                );
+
+                // The pump has returned — a stop, or the watchdog's close. Either way the watchdog
+                // has nothing left to wait for, and releasing it here bounds the scope's join.
+                pump_done.store(true, Ordering::SeqCst);
+                // The watchdog's body has no panic path, so this join is total — and it is also
+                // where the real stop channel comes back for the next attempt.
+                let (verdict, stop_rx) = watchdog
+                    .join()
+                    .expect("the watchdog's body cannot panic: every call it makes is fallible, not panicking");
+                let _ = closer.close();
+                report.dropped = receiver.join().unwrap_or(0);
+                (report, verdict, stop_rx)
+            });
+            stop_rx = returned;
+            (report, verdict)
+            };
+
+            report.rejected = withheld;
+            ever_ran = true;
+            pump_total.fixes += report.fixes;
+            pump_total.no_fix += report.no_fix;
+            pump_total.dropped += report.dropped;
+            pump_total.read_failures += report.read_failures;
+            pump_total.rejected += report.rejected;
+
+            match verdict {
+                // A REAL stop arrived, and the thread's life is over.
+                WatchdogVerdict::Stopped => {
+                    return ServeOutcome::Stopped(ServeReport {
+                        pump: pump_total,
+                        attempts,
+                        retries_silenced,
+                    });
+                }
+                // The bus died under a healthy subscription — not a stop, not a silence, and not
+                // something to sit still about: re-acquire on the schedule, because a location
+                // provider that vanished must not silently end the thread's usefulness.
+                WatchdogVerdict::StandDown => {
+                    report_failure(
+                        log,
+                        &mut warned,
+                        &mut retries_silenced,
+                        "the GeoClue bus went away mid-run",
+                        delay,
+                        schedule.cap,
+                    );
+                }
+                // 🔴 F4's SECOND FAILURE CLASS: started, but no accepted fix within the window. It
+                // goes through the SAME schedule as a denial — LOCATION-5's "silence backs off" —
+                // and the advisory says which of the two it was, because they have different
+                // remedies.
+                WatchdogVerdict::TimedOut => {
+                    report_failure(
+                        log,
+                        &mut warned,
+                        &mut retries_silenced,
+                        "started, but no fix arrived within the window",
+                        delay,
+                        schedule.cap,
+                    );
+                }
+            }
+            if !stop_aware_sleep(&stop_rx, delay) {
+                return ServeOutcome::Stopped(ServeReport {
+                    pump: pump_total,
+                    attempts,
+                    retries_silenced,
+                });
+            }
+        }
+    }
+
+    /// The thread's return value, chosen by whether a pump ever RAN. A thread whose acquisition
+    /// never succeeded has nothing to summarise — and a zero-filled summary would describe a run
+    /// that never happened.
+    fn finish(ran: bool, pump: PumpReport, attempts: u32, retries_silenced: u32) -> ServeOutcome {
+        if ran {
+            ServeOutcome::Stopped(ServeReport { pump, attempts, retries_silenced })
+        } else {
+            ServeOutcome::NeverAcquired
+        }
+    }
+
+    /// 🔴 **LOCATION-5's WARN-ONCE, IN ONE FUNCTION.** The first advisory of a failure RUN is
+    /// printed; every later retry while that advisory still stands is COUNTED, not printed — and
+    /// the count rides the end-of-thread report, so what the rule suppressed is observable rather
+    /// than invisible.
+    ///
+    /// The line itself carries the delay it is about to sleep AND the cap, so the printed text
+    /// proves the next delay follows the schedule instead of asking the reader to trust it.
+    fn report_failure(
+        log: &dyn Fn(&str),
+        warned: &mut bool,
+        retries_silenced: &mut u32,
+        detail: &str,
+        retry_in: StdDuration,
+        cap: StdDuration,
+    ) {
+        if *warned {
+            *retries_silenced += 1;
+        } else {
+            log(&format!("{detail}; retrying in {retry_in:?} (capped at {cap:?})"));
+            *warned = true;
+        }
+    }
+
+    /// 🔴 **THE BACKOFF SLEEP IS STOP-AWARE, AND THAT IS LOAD-BEARING.** A plain
+    /// `std::thread::sleep` here would break D4 mid-retry: a shutdown arriving during a cap-sized
+    /// 30-minute backoff would wait the whole sleep out before `join()` could return.
+    /// `recv_timeout` returns the moment the stop sender is dropped (`Disconnected`) or a stop
+    /// message arrives — and `stop_during_a_backoff_sleep_returns_immediately` is the mutation's
+    /// tombstone, because reverting this to `sleep` turns that test into a 30-minute hang.
+    ///
+    /// Returns `true` when the delay elapsed (retry) and `false` when a stop arrived (return).
+    fn stop_aware_sleep(stop_rx: &Receiver<String>, delay: StdDuration) -> bool {
+        match stop_rx.recv_timeout(delay) {
+            Ok(_) | Err(RecvTimeoutError::Disconnected) => false,
+            Err(RecvTimeoutError::Timeout) => true,
+        }
     }
 
     /// 🔴 **THE RECEIVER, EXTRACTED INTO A NAMED FUNCTION AND `pub` SO A TEST DRIVES *THIS*, NOT A
@@ -1113,19 +1512,20 @@ mod geoclue {
     }
 
     /// 🔴 **ADVISORY, NEVER FATAL (LOCATION-5).** A daemon with no geoclue, no agent and no bus must
-    /// still dim on time, so every bus-side failure prints and parks. It is deliberately NOT a
-    /// `panic!` and deliberately NOT `std::process::exit`.
-    fn advisory(detail: impl std::fmt::Display) {
+    /// still dim on time, so every bus-side failure is REPORTED and RETRIED — never a `panic!`, and
+    /// never `std::process::exit`. Production's sink is [`advisory_line`]; the retry text is
+    /// assembled by [`report_failure`], which is also where warn-once lives.
+    fn advisory_line(detail: &str) {
         eprintln!("meredian: {detail}; the schedule and the fade are unaffected");
     }
 }
-
 #[cfg(feature = "dbus")]
 pub use geoclue::{
     AcquireError, Acquired, GeoClueClientProxyBlocking, GeoClueManagerProxyBlocking,
-    LocationUpdated, LocationUpdatedArgs, LocationUpdatedIterator, ServeOutcome, acquire_and_start,
-    connect, forward_updates, read_location, serve, serve_with, CLIENT_INTERFACE, SERVICE,
-    DESKTOP_ID, DESKTOP_ID_PROPERTY, DISTANCE_THRESHOLD_M, DISTANCE_THRESHOLD_PROPERTY,
-    LOCATION_INTERFACE, REQUESTED_ACCURACY_LEVEL, REQUESTED_ACCURACY_LEVEL_PROPERTY,
-    TIME_THRESHOLD_PROPERTY, TIME_THRESHOLD_S,
+    LocationUpdated, LocationUpdatedArgs, LocationUpdatedIterator, ServeOutcome, ServeReport,
+    ServeSeams,
+    acquire_and_start, connect, forward_updates, read_location, serve, serve_with,
+    CLIENT_INTERFACE, SERVICE, DESKTOP_ID, DESKTOP_ID_PROPERTY, DISTANCE_THRESHOLD_M,
+    DISTANCE_THRESHOLD_PROPERTY, LOCATION_INTERFACE, REQUESTED_ACCURACY_LEVEL,
+    REQUESTED_ACCURACY_LEVEL_PROPERTY, TIME_THRESHOLD_PROPERTY, TIME_THRESHOLD_S,
 };

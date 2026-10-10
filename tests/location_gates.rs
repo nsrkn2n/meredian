@@ -30,9 +30,10 @@
 //! checking a boolean.
 
 use meredian::location::{
-    DEFAULT_MAX_ACCURACY_M, DEFAULT_MAX_JUMP_M, EARTH_RADIUS_M, Fix, Gate, GateVerdict,
-    great_circle_m,
+    BackoffSchedule, DEFAULT_MAX_ACCURACY_M, DEFAULT_MAX_JUMP_M, EARTH_RADIUS_M, FIRST_FIX_TIMEOUT,
+    Fix, Gate, GateVerdict, great_circle_m,
 };
+use std::time::Duration as StdDuration;
 
 // ---------------------------------------------------------------------------
 // RESEARCH Q-E's coordinates. `const`, so a mutation cannot silently re-seed the fixture.
@@ -482,5 +483,100 @@ fn defaults_are_the_requirements_numbers() {
     assert!(
         err.to_string().contains("max_accuracy_m"),
         "a NaN threshold must be rejected and named: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. LOCATION-5 — the backoff schedule, as pure data
+// ---------------------------------------------------------------------------
+
+/// 🔴 **LOCATION-5's SCHEDULE, PINNED TO THE REQUIREMENT'S OWN NUMBERS.** "5 s → 30 min,
+/// exponentially" is a requirement sentence, not a tuning choice, so the schedule is asserted as
+/// data — and asserted against a schedule whose FIRST delay is not `initial` (cap < initial), which
+/// is the mutation that silently changes the requirement while every exponential-looking assertion
+/// still passes.
+#[test]
+fn backoff_schedule_is_exponential_capped_and_inclusive() {
+    // The requirement's numbers, literally.
+    assert_eq!(
+        BackoffSchedule::DEFAULT,
+        BackoffSchedule {
+            initial: StdDuration::from_secs(5),
+            cap: StdDuration::from_secs(30 * 60),
+            factor: 2,
+        },
+        "🔴 LOCATION-5: 5 s initial, 30 min cap, doubling — the requirement's own words"
+    );
+
+    // The curve: 5, 10, 20, …, 1280, then capped at 1800 forever.
+    let expected_secs = [5u64, 10, 20, 40, 80, 160, 320, 640, 1280, 1800, 1800, 1800, 1800];
+    for (attempt, expected) in expected_secs.iter().enumerate() {
+        assert_eq!(
+            BackoffSchedule::DEFAULT.next_delay(attempt as u32),
+            StdDuration::from_secs(*expected),
+            "🔴 attempt {attempt} must sleep {expected}s — exponential until the cap, then flat"
+        );
+    }
+
+    // 🔴 THE PLANTED POSITIVE, and it is the mutation that matters: a schedule whose cap is
+    // SMALLER than its initial must return exactly `cap` for EVERY attempt — never `initial`,
+    // which would exceed the ceiling the caller asked for. An implementation that clamped only
+    // the multiplied results would return 5 s here and quietly over-wait forever.
+    let small = BackoffSchedule {
+        initial: StdDuration::from_secs(5),
+        cap: StdDuration::from_secs(2),
+        factor: 2,
+    };
+    let mut previous = StdDuration::ZERO;
+    for attempt in 0..=6u32 {
+        let delay = small.next_delay(attempt);
+        assert_eq!(delay, small.cap, "🔴 cap < initial must yield exactly cap at attempt {attempt}");
+        // Equality here IS the two-sided bound the plan states: "≥ cap and ≤ cap" collapses to
+        // exactly cap, and that is what a saturating schedule promises — never below the ceiling,
+        // never above it.
+        assert_eq!(
+            delay, small.cap,
+            "🔴 the delay must be both at and under the cap — i.e. exactly it — at attempt {attempt}"
+        );
+        // Monotone: a later attempt never waits LESS than an earlier one.
+        assert!(
+            delay >= previous,
+            "🔴 the schedule must be monotone — attempt {attempt} waited less than its predecessor"
+        );
+        previous = delay;
+    }
+
+    // And attempt 0 is `initial` exactly, for a schedule whose cap is not binding.
+    assert_eq!(
+        BackoffSchedule::DEFAULT.next_delay(0),
+        BackoffSchedule::DEFAULT.initial,
+        "🔴 attempt 0 is the INITIAL delay — the first failure waits 5 s, not 10"
+    );
+
+    // An absurd attempt number saturates rather than panicking or exceeding the cap.
+    assert_eq!(
+        BackoffSchedule::DEFAULT.next_delay(u32::MAX),
+        BackoffSchedule::DEFAULT.cap,
+        "🔴 the multiplication saturates, so an absurd attempt number lands on the cap"
+    );
+}
+
+/// 🔴 **THE FIRST-FIX WINDOW IS A DESIGN PARAMETER, AND THIS IS THE LEGITIMATE WALL-CLOCK
+/// ASSERTION** — the opposite of Phase 4's M98, which widened a threshold until a run went green.
+/// Here the number is a design choice (`FIRST_FIX_TIMEOUT`), so constraining it is constraining the
+/// parameter: raising it past the point where a never-answering provider is indistinguishable from a
+/// broken one fails here, which is exactly what should happen.
+#[test]
+fn the_first_fix_window_is_a_bounded_design_parameter() {
+    assert!(
+        FIRST_FIX_TIMEOUT > StdDuration::ZERO,
+        "a zero window would tear down every connection before any provider could answer"
+    );
+    assert!(
+        FIRST_FIX_TIMEOUT <= StdDuration::from_secs(300),
+        "🔴 the window bounds how long a started-but-silent provider holds the thread before the \
+         watchdog re-acquires. It is {FIRST_FIX_TIMEOUT:?} and must stay at or under 300 s — a \
+         larger value makes 'started, no fix yet' indistinguishable from 'broken client' for \
+         minutes at a time."
     );
 }
