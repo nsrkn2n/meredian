@@ -1309,6 +1309,11 @@ fn park(stop_rx: &Receiver<String>) {
         gate_config: (f64, f64),
         stop_rx: Receiver<String>,
     ) {
+        // 🔴 RESOLVED HERE, ONCE, ON THE PRODUCTION PATH — and nowhere else. `serve_with` takes
+        // the path as a seam (see `ServeSeams::cache_path`), so the production resolution sits
+        // in this one function beside the other production defaults, and a witness injects a
+        // tempdir instead of reaching for the environment.
+        let cache_path = crate::privacy::location_cache::cache_path();
         match serve_with(
             inward,
             offset,
@@ -1319,6 +1324,7 @@ fn park(stop_rx: &Receiver<String>) {
                 schedule: BackoffSchedule::DEFAULT,
                 first_fix_timeout: FIRST_FIX_TIMEOUT,
                 log: &advisory_line,
+                cache_path: &cache_path,
             },
         ) {
             // 05-01's behaviour on the advisory paths: the advisory itself already said why, and a
@@ -1406,6 +1412,20 @@ fn park(stop_rx: &Receiver<String>) {
         pub first_fix_timeout: StdDuration,
         /// The advisory DETAIL sink — the capture point, so no witness scrapes stderr.
         pub log: &'a dyn Fn(&str),
+        /// 🔴 **05-05's SEAM, AND IT CLOSES A HOLE 05-04 LEFT OPEN RATHER THAN OPENING A NEW ONE.**
+        ///
+        /// Where the tier-4 cache and the advisory record are written. [`serve`] resolves it once
+        /// from the environment and nothing downstream re-reads it.
+        ///
+        /// ⚠️ **BEFORE THIS FIELD EXISTED, `serve_with` RESOLVED THE PATH ITSELF — SO EVERY WITNESS
+        /// THAT DROVE IT WROTE TO THE REAL `$XDG_STATE_HOME/meredian/location.toml`.** On this host
+        /// the directory does not exist, so the writes failed harmlessly and nothing noticed. On a
+        /// machine where it DOES exist, a test that accepted a fix would have overwritten the
+        /// operator's last-known location with a fixture's — and with 05-05's advisory record the
+        /// DENIAL witnesses would have done the same, leaving `unavailable` on a machine whose
+        /// geoclue is fine. A seam that only the new tests need is not the reason to add it; the
+        /// reason is that the old ones should never have been able to reach the file.
+        pub cache_path: &'a std::path::Path,
     }
 
     /// 🔴 **ONE THREAD'S LIFE, ADDED UP.** The pump's counts, plus the attempt loop's own
@@ -1455,7 +1475,7 @@ fn park(stop_rx: &Receiver<String>) {
         seams: ServeSeams<'_>,
     ) -> ServeOutcome {
         // Shadowed once, so the body below reads as the field names the plan's sketch used.
-        let ServeSeams { schedule, first_fix_timeout, log } = seams;
+        let ServeSeams { schedule, first_fix_timeout, log, cache_path } = seams;
         // 🔴 LOCATION-4's gate, owned for the THREAD'S LIFE — not per attempt. Its `last` reference
         // and ordering watermark survive a reconnect, which is the whole point: a re-acquired
         // provider must not be allowed to re-post a fix this thread has already judged, and a fresh
@@ -1472,11 +1492,18 @@ fn park(stop_rx: &Receiver<String>) {
         // records the same shape on the 05-02 flag — here the flag is load-bearing from the first
         // fix onward, so there is no reachability gap to record.
         let mut cache_warned = false;
-        // 🔴 RESOLVED ONCE, HERE, AND NEVER RE-READ. The path is configuration-shaped
+        // 🔴 RESOLVED ONCE, AT THREAD START, AND NEVER RE-READ. The path is configuration-shaped
         // (`$XDG_STATE_HOME` / `$HOME`), and thread 3 reads no configuration after hand-off for the
         // same reason the gate thresholds do not: a value that moved mid-run would write some fixes
         // to one place and the rest to another, and the reader at startup would have no way to tell.
-        let cache_path = crate::privacy::location_cache::cache_path();
+        // 05-05 hands it in through `ServeSeams::cache_path` — see that field's own note for why the
+        // witness seam is a hygiene fix and not a convenience.
+        //
+        // 🔴 05-05's advisory writer, built beside the path it shares. One value for the thread's
+        // whole life, exactly like the gate and the two warn-once flags: a writer whose path was
+        // re-resolved per failure would write some reasons to one place and the rest to another,
+        // and the reader at `status` time would have no way to tell.
+        let mut advisory = AdvisoryRecord::new(cache_path, offset);
         let mut attempts = 0u32;
         let mut retries_silenced = 0u32;
         let mut pump_total = PumpReport::default();
@@ -1513,6 +1540,7 @@ fn park(stop_rx: &Receiver<String>) {
                         &format!("no usable GeoClue bus ({e})"),
                         delay,
                         schedule.cap,
+                        &mut advisory,
                     );
                     if !stop_aware_sleep(&stop_rx, delay) {
                         return finish(ever_ran, pump_total, attempts, retries_silenced);
@@ -1531,6 +1559,7 @@ fn park(stop_rx: &Receiver<String>) {
                         &format!("could not acquire a GeoClue2 client: {e:?}"),
                         delay,
                         schedule.cap,
+                        &mut advisory,
                     );
                     if !stop_aware_sleep(&stop_rx, delay) {
                         return finish(ever_ran, pump_total, attempts, retries_silenced);
@@ -1670,7 +1699,7 @@ fn park(stop_rx: &Receiver<String>) {
                                     &attempt_inward,
                                     fix,
                                     offset,
-                                    &cache_path,
+                                    cache_path,
                                     &mut cache_warned,
                                 );
                             }
@@ -1726,6 +1755,7 @@ fn park(stop_rx: &Receiver<String>) {
                         "the GeoClue bus went away mid-run",
                         delay,
                         schedule.cap,
+                        &mut advisory,
                     );
                 }
                 // 🔴 F4's SECOND FAILURE CLASS: started, but no accepted fix within the window. It
@@ -1740,6 +1770,7 @@ fn park(stop_rx: &Receiver<String>) {
                         "started, but no fix arrived within the window",
                         delay,
                         schedule.cap,
+                        &mut advisory,
                     );
                 }
             }
@@ -1771,6 +1802,13 @@ fn park(stop_rx: &Receiver<String>) {
     ///
     /// The line itself carries the delay it is about to sleep AND the cap, so the printed text
     /// proves the next delay follows the schedule instead of asking the reader to trust it.
+    ///
+    /// 🔴 **AND 05-05 MAKES THIS THE ONE PLACE AN ADVISORY RECORD IS WRITTEN, WHICH IS WHY THE
+    /// RECORD IS A PARAMETER RATHER THAN FOUR CALL SITES.** Every failure class D5 names — a
+    /// `connect()` that reached no bus, a denied or failed acquisition, a bus that died mid-run and
+    /// a started-but-silent client — reaches the daemon's operator through THIS function. Handing the
+    /// write to each of the four callers would be four chances to forget one, and the forgotten one
+    /// would be the class whose reason nobody could read.
     fn report_failure(
         log: &dyn Fn(&str),
         warned: &mut bool,
@@ -1778,12 +1816,77 @@ fn park(stop_rx: &Receiver<String>) {
         detail: &str,
         retry_in: StdDuration,
         cap: StdDuration,
+        record: &mut AdvisoryRecord<'_>,
     ) {
         if *warned {
             *retries_silenced += 1;
         } else {
             log(&format!("{detail}; retrying in {retry_in:?} (capped at {cap:?})"));
             *warned = true;
+        }
+        // 🔴 **THE RECORD IS WRITTEN ON EVERY FAILURE, NOT ONCE PER RUN — AND THAT IS DELIBERATE.**
+        //
+        // The warn-once rule above is about the STDOUT/STDERR channel: a daemon on a 30-minute
+        // backoff must not print a line per retry. The advisory RECORD answers a different question
+        // — "why is the location unavailable RIGHT NOW" — and a reason that is one failure-run old
+        // is a reason that has gone stale. The three classes that can follow each other inside one
+        // run (a denial, then a successful start with no fix, then a bus that died) have DIFFERENT
+        // remedies, so the newest one is the one worth reading.
+        //
+        // The cost is one remove-and-rewrite per backoff delay, on a path that already opens a
+        // file — and `AdvisoryRecord::write` is where its own warn-once lives, so a read-only
+        // `$XDG_STATE_HOME` still produces exactly one line.
+        record.write(detail);
+    }
+
+    /// 🔴 **05-05's DAEMON → `status` CHANNEL, AS ONE VALUE ON THE THREAD'S STACK.**
+    ///
+    /// `meredian status` is a LOCAL ASSEMBLER with no channel to the running loop, so the only way
+    /// it can learn WHY GeoClue is silent is a file the location thread leaves behind. This is that
+    /// writer: the path resolved once at thread start (the same one the fix write uses, so the two
+    /// cannot disagree about where the state lives), the offset the loop already sampled (so the
+    /// record's `updated_s` comes from the ONE clock this thread is allowed to read), and its OWN
+    /// warn-once flag.
+    ///
+    /// ⚠️ **WHY THE FLAG IS NOT THE FIX WRITE'S `cache_warned`.** Sharing it would mean that on a
+    /// read-only `$XDG_STATE_HOME` the FIRST failing write — an advisory — silences the advisory
+    /// line for the FIX write as well, which is 05-04's only way to tell a user their last fix is
+    /// not surviving a restart. Two records, two obligations, two flags: the cost is a second line
+    /// on a machine that is already broken, and the gain is that neither obligation can swallow the
+    /// other.
+    struct AdvisoryRecord<'a> {
+        path: &'a std::path::Path,
+        offset: chrono::FixedOffset,
+        warned: bool,
+    }
+
+    impl AdvisoryRecord<'_> {
+        fn new(path: &std::path::Path, offset: chrono::FixedOffset) -> AdvisoryRecord<'_> {
+            AdvisoryRecord { path, offset, warned: false }
+        }
+
+        /// Write `reason` as the newest advisory record. Warns once on failure, for the reason
+        /// [`AdvisoryRecord`]'s own doc gives.
+        fn write(&mut self, reason: &str) {
+            // 🔴 THE ONE CLOCK READ, and it is `daemon::sample_now` with the offset the loop
+            // already sampled — never a second derivation of "now" on this thread. Read only when a
+            // write is actually attempted, which is also the only branch that can fail.
+            let now_s = crate::daemon::sample_now(self.offset)
+                .utc_now
+                .timestamp()
+                .max(0) as u64;
+            if let Err(e) = crate::privacy::location_cache::write_advisory_to(self.path, reason, now_s)
+            {
+                if self.warned {
+                    return;
+                }
+                eprintln!(
+                    "meredian: could not record why GeoClue is unavailable in {}: {e}; `meredian \
+                     status` will not be able to name the reason",
+                    self.path.display()
+                );
+                self.warned = true;
+            }
         }
     }
 

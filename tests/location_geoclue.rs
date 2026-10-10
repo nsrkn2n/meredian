@@ -1,7 +1,25 @@
 //! The settled acquisition sequence, the blocking reader and the path hand-off — driven against a
 //! REAL private `dbus-daemon` over a REAL unix socket, through the REAL production `#[proxy]` code.
 //!
-//! # 🔴 WHY THE FAKE LIVES HERE
+//! # 🔴 THE HARNESS LIVES IN `tests/location_bus/mod.rs`, INCLUDED BY PATH
+//!
+//! An integration-test target is its own crate, so a second target that needs the same fake
+//! GeoClue2 cannot reach the one this file declares. The private bus, the fake, the journal and
+//! `Fixture` therefore live in the shared module and are pulled in with
+//!
+//! ```ignore
+//! #[path = "location_bus/mod.rs"] mod bus;
+//! ```
+//!
+//! 🔴 **NO `../` PREFIX: a `#[path]` on a `mod` declared inside `tests/<name>.rs` resolves RELATIVE
+//! TO `tests/`**, so `"../location_bus/mod.rs"` would point at `<repo>/location_bus/mod.rs` and
+//! fail to compile. MEASURED. `use bus::*;` is what keeps every test body below byte-identical to
+//! what it was before the extraction — the names resolve unchanged, which is the point: an
+//! extraction that also rewrote 20 test bodies could not be reviewed for "nothing moved".
+//!
+//! The tests themselves are UNCHANGED. 20 of them, exactly as many as before.
+//!
+//! # 🔴 WHY THE FAKE LIVES IN THE SAME BINARY AS THE CLIENT
 //!
 //! `tests/location_geoclue.rs` names `zbus` directly, with **no `Cargo.toml` change**, and that is
 //! deliberate rather than lucky. `src/control/mod.rs:377-392` used to claim that `zbus` being an
@@ -37,540 +55,22 @@
 //! passed to `zbus::blocking::connection::Builder::address(..)` directly by the fixture's own client
 //! connection, so `MEREDIAN_GEOCLUE_BUS_ADDRESS` is never set from a test here.
 
-use std::io::BufRead;
-use std::process::{Child, Command, Stdio};
+#[path = "location_bus/mod.rs"]
+mod bus;
+
+use bus::*;
+
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use meredian::location::{
-    AcquireError, Acquired, BackoffSchedule, CLIENT_INTERFACE, FIRST_FIX_TIMEOUT, Fix, FixSource,
+    AcquireError, BackoffSchedule, FIRST_FIX_TIMEOUT, Fix, FixSource,
     GEOCLUE_BUS_ADDRESS_VAR, LOCATION_INTERFACE, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome,
-    ServeSeams, default_gate_config, acquire_and_start, forward_updates, offer_path, pump,
-    read_location, serve_with,
+    CLIENT_INTERFACE, offer_path,
+    ServeSeams, default_gate_config, acquire_and_start, pump, read_location, serve_with,
 };
-use zbus::zvariant::OwnedObjectPath;
 
-/// The client object path `GetClient` hands out.
-const CLIENT_PATH: &str = "/org/freedesktop/GeoClue2/Client";
-
-/// The Manager object path — a **DIFFERENT** object from [`CLIENT_PATH`], declaring a different
-/// interface, which is the two-object shape of LOCATION-1's sequence.
-const MANAGER_PATH: &str = "/org/freedesktop/GeoClue2/Manager";
-
-/// The `Location` object path the signal's `new` argument carries.
-///
-/// 🔴 The ROADMAP gate names this literal, so it is a constant rather than an inline literal.
-const LOCATION_PATH: &str = "/org/freedesktop/GeoClue2/Location";
-
-/// A **second** location object at a path that is deliberately NOT the well-known one.
-///
-/// 🔴 THIS IS LOCATION-3's LOAD-BEARING CASE. If the production code used a hardcoded path, or the
-/// signal's `old`, it would read the well-known object's values and return `ALT_LATITUDE` here.
-const ALT_LOCATION_PATH: &str = "/org/freedesktop/GeoClue2/Location/alt";
-
-/// `Location` is `/` until a fix exists — LOCATION-3's "no fix".
-const NO_FIX: &str = "/";
-
-/// The well-known object's latitude. Every "the alt value arrived" assertion also asserts the value
-/// is **not** this one, so a default that merely happens to equal the alt value cannot pass.
-const LATITUDE: f64 = 12.5;
-const LONGITUDE: f64 = 34.25;
-const ACCURACY_M: f64 = 12.0;
-/// 🔴 `(u64, u64)` — GeoClue2's `Timestamp` is `tt`, two UNSIGNED 64-bit values. `05-01`'s plan wrote
-/// `(i64, i64)`, which cannot deserialize from a `tt`; see `src/location.rs`'s `Fix::timestamp`.
-const TIMESTAMP: (u64, u64) = (1_700_000_000, 500_000);
-
-/// The alt object's latitude — **different** from [`LATITUDE`], by construction.
-const ALT_LATITUDE: f64 = -45.75;
-const ALT_LONGITUDE: f64 = -120.5;
-const ALT_ACCURACY_M: f64 = 7.5;
-const ALT_TIMESTAMP: (u64, u64) = (1_700_000_900, 250_000);
-
-/// 05-02's LOCATION-4 gate case: an accuracy 60 km past the requirement's 50 km ceiling. The
-/// requirement names the reject example in metres, so this is the number its own text uses.
-const GATE_BAD_ACCURACY_M: f64 = 60_000.0;
-/// The matching accept case — LOCATION-7's own example figure, 3 km.
-const GATE_GOOD_ACCURACY_M: f64 = 3_000.0;
-
-// ---------------------------------------------------------------------------
-// The private bus
-// ---------------------------------------------------------------------------
-
-/// A private `dbus-daemon`, killed and reaped on `Drop`.
-struct PrivateBus {
-    child: Child,
-    address: String,
-}
-
-impl PrivateBus {
-    fn start() -> std::io::Result<Self> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--print-address=1", "--nofork", "--nopidfile"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        // EXACTLY ONE LINE, on fd 1. The read is bounded because the daemon writes its address before
-        // it begins serving.
-        let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
-
-        Ok(Self { child, address: line.trim().to_string() })
-    }
-}
-
-impl Drop for PrivateBus {
-    fn drop(&mut self) {
-        // kill AND wait — the `wait` is what reaps it, and `Drop` runs on unwind, so this also fires
-        // when an assertion above panicked. Skipping the `wait` leaves a zombie for the run.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// 🔴 THE MISSING-DAEMON GUARD. Returns `None` (and says so) when there is no `dbus-daemon`, so the
-/// suite **SKIPS** rather than fails on a host without one.
-fn private_bus(test: &str) -> Option<PrivateBus> {
-    let probe = Command::new("sh").args(["-c", "command -v dbus-daemon"]).output().ok()?;
-    if !probe.status.success() {
-        eprintln!(
-            "SKIP {test}: no `dbus-daemon` on PATH, so there is no private bus to serve the fake on. \
-             This is a missing tool, not a failure of the code."
-        );
-        return None;
-    }
-    match PrivateBus::start() {
-        Ok(bus) => Some(bus),
-        Err(e) => {
-            eprintln!("SKIP {test}: could not start `dbus-daemon` ({e}). Missing tool, not a failure.");
-            None
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The fake — three inherent impls on plain structs
-// ---------------------------------------------------------------------------
-
-/// 🔴 `#[zbus::interface]` **cannot** annotate a trait: `zbus_macros-5.19.0/src/lib.rs` parses an
-/// `ItemImpl` and never reads `input.trait_`. `src/control/mod.rs:241-252` already records it. So all
-/// three fakes are inherent impls, each with `proxy(visibility = "pub")` so one declaration is both
-/// servable and callable — mirroring `zbus-5.19.0/src/fdo/properties.rs:18-23`.
-struct FakeManager;
-
-#[zbus::interface(
-    name = "org.freedesktop.GeoClue2.Manager",
-    // ⚠️ IN-ORDER. The production sequence calls GetClient → Set ×4 → Start and LOCATION-1's ordering
-    // assertion depends on the four Sets being observed in that order, which a `spawn = true`
-    // object server would interleave.
-    spawn = false,
-    proxy(visibility = "pub", default_service = "org.freedesktop.GeoClue2")
-)]
-impl FakeManager {
-    /// A CONSTANT path: production calls `GetClient()` once per acquisition attempt, and a constant
-    /// keeps the fixture's assertions stable.
-    async fn get_client(&mut self) -> zbus::fdo::Result<OwnedObjectPath> {
-        Ok(OwnedObjectPath::try_from(CLIENT_PATH).expect("CLIENT_PATH is a valid object path"))
-    }
-}
-
-/// The shared record every `FakeClient` writes into.
-///
-/// 🔴 `Properties.Set` must be **OBSERVED**, not merely accepted: the acquisition sequence's whole
-/// point is that `DesktopId` is set *before* `Start()`. A fake that silently swallows `Set` makes
-/// every ordering assertion vacuous — and the plan's planted positive (journal length asserted
-/// *before* contents) exists precisely to catch a recorder that records nothing.
-#[derive(Clone, Default)]
-struct Sets(Arc<Mutex<Vec<(String, String)>>>);
-
-impl Sets {
-    fn push(&self, property: &str, value: impl std::fmt::Display) {
-        self.0.lock().expect("unpoisoned").push((property.to_owned(), value.to_string()));
-    }
-
-    fn snapshot(&self) -> Vec<(String, String)> {
-        self.0.lock().expect("unpoisoned").clone()
-    }
-}
-
-/// 🔴 `deny_start` is what makes F4/D5's two conditions **distinguishable**: the SAME fake answers
-/// `Ok` for one test and `AccessDenied` carrying the agent's own words for another, so a classifier
-/// that always returned `StartDenied` fails the success case and vice versa.
-#[derive(Clone)]
-struct FakeClient {
-    desktop_id: String,
-    requested_accuracy_level: u32,
-    distance_threshold: u32,
-    time_threshold: u32,
-    location: String,
-    active: bool,
-    /// 🔴 05-02's SHARED DENIAL STATE, as "deny the first N `Start()` calls" rather than a bool:
-    /// `0` authorises everything, `1` denies only the first (which is what makes a
-    /// deny-then-authorise retry expressible), and `u32::MAX` denies every one (the 05-01
-    /// fixture's flavor, what `deny_start` installs). Shared with the `Fixture` so a witness can
-    /// ARM a denial mid-run, after acquisition has already succeeded.
-    deny_until: Arc<AtomicUsize>,
-    sets: Sets,
-    /// 🔴 05-02's RACE-FREE ORDERING WITNESS, and it exists because `serve_with` drives the
-    /// acquisition on another thread. A test that emitted its signal as soon as it saw four
-    /// `Properties.Set` calls could still lose it: the fake records the fourth Set BEFORE it
-    /// replies, and production subscribes only AFTER that reply. `Start()`, however, is issued
-    /// strictly after the subscription — so a bump here is the first moment an emit cannot be
-    /// missed.
-    starts: Arc<AtomicUsize>,
-}
-
-/// The agent's explanation — GeoClue2's `AccessDenied` carries it and it is the only place it exists.
-const AGENT_EXPLANATION: &str = "'meredian' disallowed, no agent for UID 1001";
-
-#[zbus::interface(
-    name = "org.freedesktop.GeoClue2.Client",
-    spawn = false,
-    proxy(visibility = "pub", default_service = "org.freedesktop.GeoClue2")
-)]
-impl FakeClient {
-    /// ⚠️ MEASURED NAMING RULE, and a live trap in this repo: zbus derives a property's WIRE name from
-    /// the Rust method in PascalCase. `fn desktop_id` → `DesktopId` ✓, `fn time_threshold` →
-    /// `TimeThreshold` ✓. All five GeoClue2 names happen to be the plain PascalCase of the
-    /// snake_case spelling, so no `name = "…"` override is needed —
-    /// `the_introspection_xml_carries_the_five_geoclue_property_names` is what keeps that true.
-    /// `src/control/mod.rs:347-356` records the counterexample (`override_state` shipped as
-    /// `OverrideState`).
-
-    #[zbus(property)]
-    fn desktop_id(&self) -> String {
-        self.desktop_id.clone()
-    }
-
-    #[zbus(property)]
-    fn set_desktop_id(&mut self, value: String) {
-        self.sets.push("DesktopId", &value);
-        self.desktop_id = value;
-    }
-
-    #[zbus(property)]
-    fn requested_accuracy_level(&self) -> u32 {
-        self.requested_accuracy_level
-    }
-
-    #[zbus(property)]
-    fn set_requested_accuracy_level(&mut self, value: u32) {
-        self.sets.push("RequestedAccuracyLevel", value);
-        self.requested_accuracy_level = value;
-    }
-
-    #[zbus(property)]
-    fn distance_threshold(&self) -> u32 {
-        self.distance_threshold
-    }
-
-    #[zbus(property)]
-    fn set_distance_threshold(&mut self, value: u32) {
-        self.sets.push("DistanceThreshold", value);
-        self.distance_threshold = value;
-    }
-
-    #[zbus(property)]
-    fn time_threshold(&self) -> u32 {
-        self.time_threshold
-    }
-
-    #[zbus(property)]
-    fn set_time_threshold(&mut self, value: u32) {
-        self.sets.push("TimeThreshold", value);
-        self.time_threshold = value;
-    }
-
-    /// `o`, initially `/`. This is the property the daemon reads to decide "started, no usable fix
-    /// yet" — LOCATION-3's distinction from every other state.
-    #[zbus(property)]
-    fn location(&self) -> zbus::fdo::Result<OwnedObjectPath> {
-        Ok(OwnedObjectPath::try_from(self.location.as_str()).expect("location holds a literal path"))
-    }
-
-    #[zbus(property)]
-    fn active(&self) -> bool {
-        self.active
-    }
-
-    async fn start(&mut self) -> zbus::fdo::Result<()> {
-        // 🔴 BUMPED BEFORE THE DENIAL CHECK: the fake is answering `Start`, which production only
-        // issues after the subscription is registered (see the field's doc).
-        let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
-        if n <= self.deny_until.load(Ordering::SeqCst) {
-            return Err(zbus::fdo::Error::AccessDenied(AGENT_EXPLANATION.into()));
-        }
-        self.active = true;
-        Ok(())
-    }
-
-    async fn stop(&mut self) -> zbus::fdo::Result<()> {
-        self.active = false;
-        Ok(())
-    }
-
-    /// 🔴 `signal_emitter` MUST BE THE FIRST EXPLICIT PARAMETER, and `src/control/mod.rs:362-368`
-    /// records why: zbus auto-injects the emitter when absent and then treats whatever sits in the
-    /// FIRST position as the emitter, calling `.emit()` on it — so `location_updated(old, new)` fails
-    /// to compile with `no method named 'emit' found for type 'ObjectPath'`. The emitter is NOT part
-    /// of the D-Bus signature, so the wire form stays `LocationUpdated(o, o)`.
-    #[zbus(signal)]
-    async fn location_updated(
-        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
-        old: OwnedObjectPath,
-        new: OwnedObjectPath,
-    ) -> zbus::Result<()>;
-}
-
-/// The object the signal's `new` argument points at — the only place a fix's numbers live.
-///
-/// 🔴 GeoClue2 does NOT put coordinates in the signal: `Latitude`, `Longitude`, `Accuracy` and
-/// `Timestamp` are properties of the object the paths NAME. That is why the receiver posts a path and
-/// the reader reads properties.
-struct FakeLocation {
-    latitude: f64,
-    longitude: f64,
-    accuracy: f64,
-    timestamp: (u64, u64),
-    /// 🔴 05-02's READ WITNESS. One `Properties.GetAll` reads every property, so one full read is
-    /// exactly four increments — the deterministic, race-free signal that production's pump has
-    /// READ the served object, which is the moment the gate has run. A test that slept instead
-    /// would be guessing when to look; a test that looked at nothing would assert a count that was
-    /// still zero for the wrong reason.
-    reads: Arc<AtomicUsize>,
-}
-
-impl FakeLocation {
-    fn one_read(&self) {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-#[zbus::interface(
-    name = "org.freedesktop.GeoClue2.Location",
-    spawn = false,
-    proxy(visibility = "pub", default_service = "org.freedesktop.GeoClue2")
-)]
-impl FakeLocation {
-    #[zbus(property)]
-    fn latitude(&self) -> f64 {
-        self.one_read();
-        self.latitude
-    }
-
-    #[zbus(property)]
-    fn longitude(&self) -> f64 {
-        self.one_read();
-        self.longitude
-    }
-
-    /// METRES. `RequestedAccuracyLevel` is a CATEGORY, not a radius, which is why the metre gate
-    /// reads THIS property.
-    #[zbus(property)]
-    fn accuracy(&self) -> f64 {
-        self.one_read();
-        self.accuracy
-    }
-
-    /// `tt` — seconds since the epoch, then microseconds.
-    #[zbus(property)]
-    fn timestamp(&self) -> (u64, u64) {
-        self.one_read();
-        self.timestamp
-    }
-}
-
-/// 🔴 **WHAT THE FAKE SERVES AT THE WELL-KNOWN `Location` PATH.**
-///
-/// 05-01 needed exactly one served object, so `Fixture::start` took a `serve_alt: bool`. 05-02's
-/// gate cases need the served VALUES to be test-chosen — a 60 km accuracy is not expressible as a
-/// bool — and the bool's own meaning has to survive for the LOCATION-3 witnesses that already use
-/// it. So the third parameter becomes this enum rather than growing a second one.
-#[derive(Clone, Copy)]
-enum Recipe {
-    /// The 05-01 default object: [`LATITUDE`], [`LONGITUDE`], [`ACCURACY_M`], [`TIMESTAMP`].
-    Default,
-    /// 🔴 05-02's gate cases: a test-chosen fix at the well-known path, so each LOCATION-4
-    /// rejection can be emitted as a REAL signal and read through a REAL `GetAll` — not
-    /// constructed at the pump boundary and called a wire test.
-    Fix(Fix),
-    /// The well-known object PLUS the alt object at [`ALT_LOCATION_PATH`] — LOCATION-3's "the path
-    /// comes from the signal's `new`" shape.
-    DefaultPlusAlt,
-}
-
-/// The default, well-known location.
-fn default_location(reads: Arc<AtomicUsize>) -> FakeLocation {
-    FakeLocation {
-        latitude: LATITUDE,
-        longitude: LONGITUDE,
-        accuracy: ACCURACY_M,
-        timestamp: TIMESTAMP,
-        reads,
-    }
-}
-
-/// A **different** location, served at [`ALT_LOCATION_PATH`].
-fn alt_location(reads: Arc<AtomicUsize>) -> FakeLocation {
-    FakeLocation {
-        latitude: ALT_LATITUDE,
-        longitude: ALT_LONGITUDE,
-        accuracy: ALT_ACCURACY_M,
-        timestamp: ALT_TIMESTAMP,
-        reads,
-    }
-}
-
-/// 🔴 **THE TEST-CHOSEN FIX, LAID OVER THE WELL-KNOWN PATH.** The gate case's numbers arrive
-/// through the same four properties a real GeoClue fix would, so what the gate judges is what
-/// `read_location` actually parsed off the wire.
-fn location_from(fix: Fix, reads: Arc<AtomicUsize>) -> FakeLocation {
-    FakeLocation {
-        latitude: fix.lat,
-        longitude: fix.lon,
-        accuracy: fix.accuracy_m,
-        timestamp: fix.timestamp,
-        reads,
-    }
-}
-
-fn fake_client(sets: Sets, starts: Arc<AtomicUsize>, deny_until: Arc<AtomicUsize>) -> FakeClient {
-    FakeClient {
-        desktop_id: String::new(),
-        requested_accuracy_level: 0,
-        distance_threshold: 0,
-        time_threshold: 0,
-        location: NO_FIX.to_owned(),
-        active: false,
-        deny_until,
-        sets,
-        starts,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The fixture — one connection owning the real well-known name
-// ---------------------------------------------------------------------------
-
-/// A running fake GeoClue2 on a private bus, plus the journal its `Set` calls landed in.
-struct Fixture {
-    // 🔴 HELD so the name stays owned for the whole test. Dropping it early would release
-    // `org.freedesktop.GeoClue2` and every later assertion would fail for the wrong reason.
-    _service: zbus::blocking::Connection,
-    bus: PrivateBus,
-    sets: Sets,
-    /// 🔴 05-02's ordering witness: how many `Start()` calls the fake has answered.
-    starts: Arc<AtomicUsize>,
-    /// 🔴 05-02's read witness: how many property reads the served `Location` object has answered.
-    /// One `GetAll` reads four properties, so the first full read lands this at exactly 4.
-    reads: Arc<AtomicUsize>,
-    /// 🔴 How many further `Start()` calls the fake denies. Settable mid-run by a witness that
-    /// needs a denial to happen AFTER the fixture was built.
-    deny_until: Arc<AtomicUsize>,
-}
-
-impl Fixture {
-    /// Serves the fake with `deny_start` set as given, and the `Location` object the recipe names.
-    fn start(test: &str, deny_start: bool, recipe: Recipe) -> Option<Self> {
-        let bus = private_bus(test)?;
-        let sets = Sets::default();
-        let starts = Arc::new(AtomicUsize::new(0));
-        let reads = Arc::new(AtomicUsize::new(0));
-        // `deny_start: true` denies EVERY start — the 05-01 flavor, expressed as "deny the first
-        // `u32::MAX`".
-        let deny_until = Arc::new(AtomicUsize::new(if deny_start {
-            u32::MAX as usize
-        } else {
-            0
-        }));
-        let client = fake_client(sets.clone(), Arc::clone(&starts), Arc::clone(&deny_until));
-        // 🔴 THE DENIAL STATE IS BUILT INTO THE SERVED OBJECT — a fixture that accepted the argument
-        // and dropped it would make every denial test below silently vacuous. See `FakeClient`'s
-        // `deny_until` for why it counts rather than booleans.
-
-        let served = match recipe {
-            Recipe::Default | Recipe::DefaultPlusAlt => default_location(Arc::clone(&reads)),
-            Recipe::Fix(fix) => location_from(fix, Arc::clone(&reads)),
-        };
-
-        let mut builder = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .expect("private bus address is well-formed")
-            .name("org.freedesktop.GeoClue2")
-            .expect("org.freedesktop.GeoClue2 is a valid well-known name")
-            .serve_at(MANAGER_PATH, FakeManager)
-            .expect("Manager registers")
-            .serve_at(CLIENT_PATH, client)
-            .expect("Client registers")
-            .serve_at(LOCATION_PATH, served)
-            .expect("Location registers");
-        if matches!(recipe, Recipe::DefaultPlusAlt) {
-            builder = builder
-                .serve_at(ALT_LOCATION_PATH, alt_location(Arc::clone(&reads)))
-                .expect("the alt Location registers");
-        }
-
-        let service = builder.build().expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
-        Some(Self { _service: service, bus, sets, starts, reads, deny_until })
-    }
-
-    /// Deny the NEXT `Start()` the fake answers — the mid-run denial arm.
-    fn deny_next_start(&self) {
-        self.deny_until
-            .store(self.starts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
-    }
-
-    /// How many `Start()` calls the fake has answered.
-    fn starts(&self) -> usize {
-        self.starts.load(Ordering::SeqCst)
-    }
-
-    /// How many property reads the served `Location` object has answered — four per `GetAll`.
-    fn reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
-    }
-
-    /// The **production** client's own connection, pointed at this bus.
-    ///
-    /// ⚠️ Built with `Builder::address(..)` — the same call `src/location.rs::connect` makes — rather
-    /// than by setting `MEREDIAN_GEOCLUE_BUS_ADDRESS`, because this file must not mutate the
-    /// environment (see the module doc).
-    fn client(&self) -> zbus::blocking::Connection {
-        zbus::blocking::connection::Builder::address(self.bus.address.as_str())
-            .expect("private bus address is well-formed")
-            .build()
-            .expect("the client connects to the private bus")
-    }
-
-    /// Emits `LocationUpdated(old, new)` with `Connection::emit_signal`
-    /// (`zbus-5.19.0/src/connection/mod.rs:344`) — fully explicit, needing no `SignalEmitter`, so the
-    /// test emits at will from outside any interface method.
-    fn emit(&self, old: &str, new: &str) {
-        let old = OwnedObjectPath::try_from(old).expect("old is a literal object path");
-        let new = OwnedObjectPath::try_from(new).expect("new is a literal object path");
-        self._service
-            .emit_signal(
-                None::<&str>,
-                CLIENT_PATH,
-                CLIENT_INTERFACE,
-                "LocationUpdated",
-                &(old, new),
-            )
-            .expect("the fake emits LocationUpdated");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 1. LOCATION-1 — the settled sequence
-// ---------------------------------------------------------------------------
-
-/// 🔴 **LOCATION-1's LOAD-BEARING CASE, against a real bus and through the real proxy.** The four
-/// `Properties.Set` calls must arrive in LOCATION-1's order, on the connection `GetClient` answered
-/// for.
-///
-/// ⚠️ The planted positive comes FIRST and asserts the journal's LENGTH: a recorder that never
-/// records satisfies every "the journal equals []" comparison below.
 #[test]
 fn the_settled_sequence_sets_four_properties_in_order() {
     let Some(fx) = Fixture::start("the_settled_sequence_sets_four_properties_in_order", false, Recipe::Default)
@@ -1272,6 +772,7 @@ fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
     let (stop_tx, stop_rx) = channel::<String>();
     let log = AdvisoryLog::default();
     let sink = log.sink();
+    let (_cache_dir, cache_path) = scratch_cache();
     let outcome = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             serve_with(
@@ -1284,6 +785,7 @@ fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
                     schedule: BackoffSchedule::DEFAULT,
                     first_fix_timeout: FIRST_FIX_TIMEOUT,
                     log: &sink,
+                    cache_path: &cache_path,
                 },
             )
         });
@@ -1365,6 +867,7 @@ fn the_accepted_message_carries_the_fix_quality() {
     let (stop_tx, stop_rx) = channel::<String>();
     let log = AdvisoryLog::default();
     let sink = log.sink();
+    let (_cache_dir, cache_path) = scratch_cache();
     let outcome = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             serve_with(
@@ -1377,6 +880,7 @@ fn the_accepted_message_carries_the_fix_quality() {
                     schedule: BackoffSchedule::DEFAULT,
                     first_fix_timeout: FIRST_FIX_TIMEOUT,
                     log: &sink,
+                    cache_path: &cache_path,
                 },
             )
         });
@@ -1441,44 +945,6 @@ fn the_accepted_message_carries_the_fix_quality() {
 // 8. LOCATION-5 — the exponential backoff, warn-once, and the stop-aware sleep
 // ---------------------------------------------------------------------------
 
-/// 🔴 **RUN `serve_with` ON A DETACHED THREAD AND RETURN ITS BOUNDED COMPLETION SIGNAL.**
-///
-/// Why detached rather than `std::thread::scope`: every witness in this section has to measure HOW
-/// LONG the thread takes to notice a stop, and a scope joins its children before a panic can unwind
-/// — so a mutated, unresponsive thread would hang the harness instead of failing the test. The
-/// detached worker is reaped at process exit, which is the right trade for a test whose whole
-/// purpose is to prove a call RETURNS.
-///
-/// The outcome comes back over the channel rather than through a `JoinHandle` return, so the wait is
-/// bounded by an estimator the test derives, never by a number chosen after a run.
-fn serve_in_background(
-    fx: &Arc<Fixture>,
-    inward: calloop::channel::Sender<meredian::daemon::CoreMsg>,
-    stop_rx: Receiver<String>,
-    schedule: BackoffSchedule,
-    first_fix_timeout: StdDuration,
-    log: &AdvisoryLog,
-) -> (std::thread::JoinHandle<()>, Receiver<ServeOutcome>) {
-    let factory = {
-        let fx = Arc::clone(fx);
-        move || Ok(fx.client())
-    };
-    let sink = log.sink();
-    let (done_tx, done_rx) = channel::<ServeOutcome>();
-    let handle = std::thread::spawn(move || {
-        let outcome = serve_with(
-            inward,
-            offset(),
-            default_gate_config(),
-            stop_rx,
-            factory,
-            ServeSeams { schedule, first_fix_timeout, log: &sink },
-        );
-        let _ = done_tx.send(outcome);
-    });
-    (handle, done_rx)
-}
-
 /// 🔴 **THE OVERCLAIM's TOMBSTONE, AND IT IS THE TEST 05-01 COULD NOT HAVE WRITTEN.**
 ///
 /// 05-01-SUMMARY.md's decisions line said both failure paths "back off 5s→30min exponentially, warn
@@ -1503,9 +969,10 @@ fn a_denied_start_now_retries_with_backoff_instead_of_parking() {
     let (stop_tx, stop_rx) = channel::<String>();
     let log = AdvisoryLog::default();
     let schedule = fast_schedule();
+    let (_cache_dir, cache_path) = scratch_cache();
 
     let (worker, done_rx) =
-        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log);
+        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log, &cache_path);
 
     // 🔴 THE RETRY HALF. 05-01's code answered exactly ONE `Start()` ever — parked after the
     // denial — so a count above one is the whole difference between advisory and retrying.
@@ -1570,6 +1037,7 @@ fn the_silence_watchdog_re_acquires_and_warns_exactly_once() {
     let (stop_tx, stop_rx) = channel::<String>();
     let log = AdvisoryLog::default();
     let schedule = fast_schedule();
+    let (_cache_dir, cache_path) = scratch_cache();
 
     // 🔴 NO `LocationUpdated` IS EVER EMITTED — the fake authorises and then says nothing, which
     // is F4's "started, no fix yet" and NOT a denial. The two are different failures with
@@ -1581,6 +1049,7 @@ fn the_silence_watchdog_re_acquires_and_warns_exactly_once() {
         schedule,
         StdDuration::from_millis(20),
         &log,
+        &cache_path,
     );
 
     assert!(
@@ -1645,6 +1114,7 @@ fn stop_during_a_backoff_sleep_returns_immediately() {
     let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
     let (stop_tx, stop_rx) = channel::<String>();
     let log = AdvisoryLog::default();
+    let (_cache_dir, cache_path) = scratch_cache();
 
     // The CAP-SIZED delay: 30 minutes, which a plain `sleep` would wait out in full.
     let cap_sized = BackoffSchedule {
@@ -1654,7 +1124,7 @@ fn stop_during_a_backoff_sleep_returns_immediately() {
     };
 
     let (worker, done_rx) =
-        serve_in_background(&fx, inward, stop_rx, cap_sized, FIRST_FIX_TIMEOUT, &log);
+        serve_in_background(&fx, inward, stop_rx, cap_sized, FIRST_FIX_TIMEOUT, &log, &cache_path);
 
     // The advisory IS the witness that the sleep has begun: it is printed before the wait.
     assert!(
@@ -1710,6 +1180,9 @@ fn an_authorising_retry_clears_the_warned_flag() {
     let fx = Arc::new(fx);
     let schedule = fast_schedule();
     let log = AdvisoryLog::default();
+    // The injected cache path — see `scratch_cache`. A SCOPED thread, so the tempdir beside it
+    // outlives the scope by construction.
+    let (_cache_dir, cache_path) = scratch_cache();
 
     // ── RUN ONE: denied once, then authorised, and the fix lands. One advisory. ──
     fx.deny_next_start();
@@ -1728,6 +1201,7 @@ fn an_authorising_retry_clears_the_warned_flag() {
                     schedule,
                     first_fix_timeout: StdDuration::from_millis(400),
                     log: &sink,
+                    cache_path: &cache_path,
                 },
             )
         });
@@ -1768,7 +1242,7 @@ fn an_authorising_retry_clears_the_warned_flag() {
     let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
     let (stop_tx, stop_rx) = channel::<String>();
     let (worker, done_rx) =
-        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log);
+        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log, &cache_path);
     assert!(
         wait_until(|| fx.starts() >= 4, gate_ceiling()),
         "🔴 run two's denial must also RETRY — the attempt journal counts runs, not processes"
@@ -1800,242 +1274,4 @@ fn an_authorising_retry_clears_the_warned_flag() {
             )
         ),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// A local offset for the 05-02 witnesses. It is never re-derived on the location thread — the
-/// whole point of `observed` is that the loop's own sample is threaded through.
-fn offset() -> chrono::FixedOffset {
-    chrono::FixedOffset::east_opt(0).expect("UTC is a valid fixed offset")
-}
-
-/// 🔴 **THE `log` SEAM'S CAPTURE POINT — no stderr scraping.** `serve_with` prints nothing: it
-/// hands every advisory's DETAIL to this sink, so a witness can assert not only how many lines the
-/// warn-once rule let through but what they said. `Clone` so the pump's thread and the test can each
-/// hold one handle on the same log.
-#[derive(Clone, Default)]
-struct AdvisoryLog(Arc<Mutex<Vec<String>>>);
-
-impl AdvisoryLog {
-    /// Every advisory detail recorded so far, in order.
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().expect("unpoisoned").clone()
-    }
-
-    /// A `&dyn Fn(&str)` view for the seam. It OWNS a clone of the log's `Arc`, so it borrows
-    /// nothing from `self` and is `'static` — the caller binds it and lends the reference to
-    /// `ServeSeams`. The lock is held only for the push, so a blocking log cannot wedge the thread
-    /// it is logging from.
-    fn sink(&self) -> impl Fn(&str) + 'static {
-        let this = self.clone();
-        move |detail: &str| {
-            this.0.lock().expect("unpoisoned").push(detail.to_owned());
-        }
-    }
-}
-
-/// 🔴 A schedule sized for a TEST, not for production: 20 ms initial, 160 ms cap, doubling. The
-/// plan's own numbers, and the reason the retry loop's SHAPE can be witnessed in milliseconds
-/// instead of minutes — the loop reads the struct, not literals.
-fn fast_schedule() -> BackoffSchedule {
-    BackoffSchedule {
-        initial: StdDuration::from_millis(20),
-        cap: StdDuration::from_millis(160),
-        factor: 2,
-    }
-}
-
-/// 🔴 **A DERIVED CEILING, NOT A NUMBER CHOSEN AFTER A RUN.** Every 05-02 wait in this file uses
-/// the file's own `patience()` estimator — the same one `fix_through_the_receiver`'s watchdog uses
-/// — and each wait ASSERTS it held, so a ceiling that is too small fails the test rather than
-/// quietly making it vacuous.
-fn gate_ceiling() -> StdDuration {
-    patience()
-}
-
-/// Poll `cond` until it holds or the ceiling expires, then report whether it held.
-fn wait_until(cond: impl Fn() -> bool, ceiling: StdDuration) -> bool {
-    let deadline = std::time::Instant::now() + ceiling;
-    while std::time::Instant::now() < deadline {
-        if cond() {
-            return true;
-        }
-        std::thread::sleep(StdDuration::from_millis(5));
-    }
-    // One final check at the deadline: a condition that became true during the last 5 ms must not
-    // be reported as a timeout.
-    cond()
-}
-
-/// Extracts one function's body: from `marker` up to the first `\n}\n`, the same idiom as
-/// `tests/hydration_order.rs:351-361` and `tests/daemon_lifecycle.rs:422`.
-///
-/// The `\n}\n` terminator is what makes this a FUNCTION body rather than the whole file — which is
-/// what lets `exactly_one_get_all_call_lives_in_read_location` distinguish "in `read_location`" from
-/// "in some other function".
-fn extract_body<'a>(src: &'a str, marker: &str) -> Option<&'a str> {
-    let start = src.find(marker)?;
-    // 🔴 **THE CLOSING BRACE AT THE MARKER'S OWN INDENTATION, NOT A COLUMN-0 `\n}\n`.**
-    // `tests/daemon_lifecycle.rs` and `tests/hydration_order.rs` can use a column-0 `}` because
-    // their functions are top-level. Every function measured here lives inside `mod geoclue`, so its
-    // closing brace carries the module's indentation and a column-0 `}` does not arrive until the end
-    // of the MODULE. That silently made `read_location`'s "body" contain `serve` whole — so
-    // "exactly one `GetAll`, and it is in `read_location`" could not have told the two functions
-    // apart, and would have passed a `GetAll` living in either. Deriving the terminator from the
-    // marker's line also keeps this working for the column-0 synthetic strings below, which have no
-    // indentation at all.
-    let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
-    let terminator = format!("\n{}}}\n", &src[line_start..start]);
-    let end = src[start..].find(&terminator).map(|i| start + i)?;
-    Some(&src[start..end])
-}
-
-/// Drops every line whose trimmed form starts with `//`, and drops lines inside `/* … */` blocks —
-/// the same idiom, and the same justification, as `tests/location_thread.rs:562-567`.
-///
-/// 🔴 **NEEDED HERE BECAUSE A SOURCE-SHAPE CHECK THAT COUNTS RAW TEXT COUNTS PROSE.** F1 asserts
-/// `src/location.rs` never mentions `NewClient` as an entry point, and the module's own doc comment
-/// says so out loud ("No `NewClient(desktop_id)` exists in GeoClue2"). Counting the raw file finds
-/// that sentence and fails a module that never invented the method — the check was measuring the
-/// comment, not the code. Stripping comments makes it measure code.
-///
-/// ⚠️ Line-based rather than token-based: `src/location.rs` has no `//` inside any string literal
-/// (verified), and a token-based stripper would have to handle them anyway.
-fn strip_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut in_block = false;
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if in_block {
-            if trimmed.contains("*/") {
-                in_block = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("/*") {
-            if !trimmed.contains("*/") {
-                in_block = true;
-            }
-            continue;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// 🔴 **THE REAL ASSEMBLY, DRIVEN AGAINST THIS BUS — and why it exists at all.**
-///
-/// The obvious helper here polls `read_location(&conn, path)` until it succeeds, with the test
-/// supplying the path. **That would make every signal assertion in this file VACUOUS**: the reader
-/// would succeed whether or not a single signal ever crossed the bus, so LOCATION-1's ordering and
-/// LOCATION-3's "the path comes from `new`" would both be graded on a hand-passed argument.
-///
-/// So this helper rebuilds the three parts `serve` assembles — the blocking
-/// `LocationUpdatedIterator`, `offer_path`'s bounded queue, and `pump`'s reader — from the same
-/// public pieces, and the path it reads arrives ONLY as `args.new` off a real signal.
-///
-/// ⚠️ `serve` ITSELF is not callable here: it calls `connect()`, which reaches for the SYSTEM bus
-/// unless `MEREDIAN_GEOCLUE_BUS_ADDRESS` names one, and this file must not mutate the environment
-/// (see the module doc). The three parts are the public API, so the assembly is reproduced rather
-/// than reimplemented — and the receiver closure is character-for-character the production one.
-///
-/// `expected_path` is checked against the path the receiver actually handed over, so a receiver that
-/// posted `old`, or a hardcoded path, fails here rather than passing on a coincidence.
-fn fix_through_the_receiver(
-    conn: &zbus::blocking::Connection,
-    acquired: Acquired<'_>,
-    expected_path: &str,
-) -> Result<Fix, String> {
-    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
-        sync_channel(PATH_QUEUE_CAPACITY);
-    let (stop_tx, stop_rx) = channel::<String>();
-    let updates = acquired.updates;
-    // A SECOND HANDLE ON THE SAME CONNECTION, exactly as `serve` does: `Connection: Clone` shares
-    // one socket, so closing this handle is what makes the receiver's blocked `next()` return and
-    // bounds the scope's join. Without it this helper HANGS instead of failing.
-    let closer = conn.clone();
-    // A SHARED REFERENCE, not a move: the watchdog thread and the pump's `on_fix` closure both need
-    // it, and `&AtomicBool` is `Copy` where `AtomicBool` is not.
-    let arrived = std::sync::atomic::AtomicBool::new(false);
-    let arrived = &arrived;
-
-    let mut last_read: Option<String> = None;
-    let mut collected: Option<Fix> = None;
-
-    let report = std::thread::scope(|scope| {
-        // 🔴 THE RECEIVER — **THE PRODUCTION FUNCTION, NOT A COPY OF ITS BODY.** Spelling this loop
-        // out here instead would be the classic self-fulfilling test: with `args.old` in
-        // `src/location.rs`, a locally re-spelled closure posting `args.new` still passes, because it
-        // runs its own code. Calling [`forward_updates`] is what makes LOCATION-3's mutation
-        // (`args.new` → `args.old`) fail these tests.
-        let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
-
-        // 🔴 THE ONLY WAY OUT. This watchdog owns the ONE stop sender, so `drop(stop_tx)` disconnects
-        // the channel and `pump` returns on its `Disconnected` arm — the same discipline
-        // `src/daemon.rs` uses. It fires as soon as a fix lands, or at `patience()` if the signal
-        // genuinely never arrived: either way the helper BOUNDS its own runtime rather than parking
-        // until the harness timeout.
-        let watchdog = scope.spawn(move || {
-            let deadline = std::time::Instant::now() + patience();
-            while !arrived.load(std::sync::atomic::Ordering::SeqCst)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(StdDuration::from_millis(5));
-            }
-            drop(stop_tx);
-        });
-
-        let mut report = pump(
-            path_rx,
-            &stop_rx,
-            PUMP_POLL,
-            |path| {
-                last_read = Some(path.to_owned());
-                read_location(conn, path)
-            },
-            |fix| {
-                collected = Some(fix);
-                arrived.store(true, std::sync::atomic::Ordering::SeqCst);
-            },
-        );
-
-        // The pump returned, so break the receiver out of its blocked `next()`. ⚠️ The ORDER is the
-        // whole point: without the close below, the join waits for a signal that may never arrive.
-        let _ = closer.close();
-        report.dropped = receiver.join().unwrap_or(0);
-        watchdog.join().unwrap_or(());
-        report
-    });
-
-    if report.fixes == 0 {
-        return Err(format!(
-            "no fix arrived within {:?}: the signal never crossed the bus, or no path was read \
-             ({} no-fix, {} unreadable, {} dropped)",
-            patience(),
-            report.no_fix,
-            report.read_failures,
-            report.dropped
-        ));
-    }
-    let read = last_read.ok_or_else(|| "a fix was counted but no path was ever read".to_owned())?;
-    if read != expected_path {
-        return Err(format!(
-            "the receiver handed the reader {read:?}, but the signal's `new` named {expected_path:?} — \
-             a receiver that posted `old`, or a hardcoded path, lands here"
-        ));
-    }
-    collected.ok_or_else(|| "a fix was counted but none was collected".to_owned())
-}
-
-/// Generous enough that no slow CI box flakes it, short enough that a genuinely broken read still
-/// fails inside the test run rather than at the harness timeout.
-fn patience() -> StdDuration {
-    StdDuration::from_secs(5)
 }

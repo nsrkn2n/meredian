@@ -210,31 +210,41 @@ fn garbage_is_none_not_panic() {
     }
 }
 
-/// 🔴 **THE 05-05 FORWARD-COMPATIBILITY PIN, AND IT IS THE POINT OF THE WHOLE SCHEMA.** A record
-/// with a `kind` this version does not implement is CLASSIFIED, not rejected: 05-05 writes
-/// `kind = "advisory"` records, a daemon running 05-04 must still start, and the file must still be
-/// readable by whatever reads it.
+/// 🔴 **THE FORWARD-COMPATIBILITY PIN, AND IT IS THE POINT OF THE WHOLE SCHEMA.** A record with a
+/// `kind` this version does not implement is CLASSIFIED, not rejected: a daemon must still start
+/// against a file written by a NEWER version, and the file must still be readable rather than
+/// silently mistaken for garbage.
+///
+/// ⚠️ **THE PLANTED KIND MOVED, AND THAT IS THE MEASUREMENT THIS TEST EXISTS TO RECORD.** When 05-04
+/// wrote this, `kind = "advisory"` was the RESERVATION — the literal string 05-05 was going to use,
+/// planted as "a kind this version does not implement". 05-05 filled the reservation, so that exact
+/// string is no longer unknown: it is [`CacheRecord::Advisory`], tested where it belongs in
+/// `tests/location_status.rs`. Planting it here would now be testing the wrong thing, so the
+/// forward-compat case is re-planted with a kind that is STILL unimplemented — which keeps the
+/// property under test (an unknown kind is classified, never fatal) while the specific string moves
+/// on. A schema whose only forward-compat witness names a kind that has since shipped is a witness
+/// that has quietly become a test of the present.
 #[test]
 fn an_unknown_kind_is_classified_rather_than_crashing() {
     let dir = temp();
     let path = dir.path().join("location.toml");
     std::fs::write(
         &path,
-        "kind = \"advisory\"\nreason = \"the provider denied us at 03:00\"\n",
+        "kind = \"future-kind-not-yet-invented\"\nreason = \"whatever it says\"\n",
     )
-    .expect("hand-write the future record");
+    .expect("hand-write a record from a version this build has not heard of");
 
     let record = read_record_at(&path).expect("a known-shaped record parses");
     assert_eq!(
         record,
-        CacheRecord::Unknown { kind: "advisory".to_owned() },
+        CacheRecord::Unknown { kind: "future-kind-not-yet-invented".to_owned() },
         "the reader NAMES the kind it does not implement, so a future version's record is visible \
          rather than silently mistaken for garbage"
     );
     assert_eq!(
         read_fix_at(&path),
         None,
-        "…and no fix is served from an advisory, because an advisory has no coordinates"
+        "…and no fix is served from it, because an unknown kind carries nothing this daemon trusts"
     );
 }
 

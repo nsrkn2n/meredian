@@ -4,8 +4,10 @@
 //!
 //! The note this section used to open with — "NEITHER FUNCTION HERE IS CALLED IN v0.1, and that is
 //! the point" — described a module built ahead of its caller. Phase 5 made that caller real:
-//! [`write_private`] now has one, [`location_cache::write_fix`], which persists every gate-accepted
-//! GeoClue fix to `$XDG_STATE_HOME/meredian/location.toml` (LOCATION-6 tier 4) at mode 0600.
+//! [`write_private`] now has two, [`location_cache::write_fix`] (which persists every gate-accepted
+//! GeoClue fix to `$XDG_STATE_HOME/meredian/location.toml`, LOCATION-6 tier 4, at mode 0600) and
+//! [`location_cache::write_advisory`] (05-05: why GeoClue is SILENT, in its own words, into the same
+//! file through the same primitive).
 //!
 //! ⚠️ **`coarse_grid_cell` KEEPS ITS EXACT OLD STATUS AND THAT IS NOT AN OVERSIGHT.** It is still
 //! unused, still built with tests, and deliberately still UNWIRED. The honest reason is the one the
@@ -75,13 +77,27 @@ use std::io;
 ///
 /// | `kind` | written by | fields |
 /// |---|---|---|
-/// | `"fix"` | this plan (05-04) | `source`, `lat`, `lon`, `accuracy_m`, `timestamp_s`, `updated_s` |
-/// | `"advisory"` | 05-05 | `reason` |
+/// | `"fix"` | 05-04 | `source`, `lat`, `lon`, `accuracy_m`, `timestamp_s`, `updated_s` |
+/// | `"advisory"` | **05-05 (this is that reservation, filled)** | `reason`, `updated_s` |
 ///
 /// 🔴 **THE VOCABULARY IS RESERVED HERE SO 05-05 ADDS NO MIGRATION.** An unknown `kind` is
 /// [`CacheRecord::Unknown`], never an error: the reader's contract is that a file this version has
 /// not heard of is *readable* — 05-05's `"advisory"` lands without touching a line of 05-04's code,
 /// and a downgrade back to 05-04 simply stops reading it.
+///
+/// ## WHY AN `advisory` RECORD HAS NO COORDINATES, AND WHY THAT IS THE POINT
+///
+/// 05-05 turns GeoClue's SILENCE into something a second process can read. A denial, a bus that
+/// never answered and a name that is not on the bus all leave the daemon with no fix and a reason,
+/// and `meredian status` — which talks to no loop — has no other way to learn it. So the record
+/// carries the reason in WORDS and nothing else: the AccessDenied explanation is the only place
+/// that diagnosis exists (F4/D5), and a coordinate here would be a place the daemon never was.
+///
+/// 🔴 **NEWEST RECORD WINS BY CONSTRUCTION, SO RECOVERY IS AUTOMATIC AND THERE ARE NO TOMBSTONES.**
+/// The file holds ONE record. A later accepted fix overwrites the advisory with `kind = "fix"`
+/// through 05-04's write path, so "unavailable" clears itself the moment a fix lands; nothing has to
+/// notice that an advisory existed and delete it. The alternative — a tombstone, or a list — would
+/// make "is the daemon currently unavailable" a question about history rather than about now.
 ///
 /// ## WHY THE READER RE-VALIDATES EVERY NUMBER
 ///
@@ -114,6 +130,14 @@ pub mod location_cache {
 
     /// The `kind` this version understands. Anything else is [`CacheRecord::Unknown`].
     pub const KIND_FIX: &str = "fix";
+
+    /// 🔴 **THE 05-05 KIND — WHY GEOCLUE IS SILENT, IN ITS OWN WORDS.**
+    ///
+    /// One of the two arms 05-04's reserved vocabulary left room for. Written by
+    /// [`crate::location`]'s advisory paths through [`write_advisory`], read by
+    /// `meredian status` to fill the `unavailable (<reason>)` label. Carries no coordinates and no
+    /// source: a denial is not a place.
+    pub const KIND_ADVISORY: &str = "advisory";
 
     /// One accepted fix, as the cache holds it.
     ///
@@ -172,6 +196,12 @@ pub mod location_cache {
     #[derive(Clone, Debug, PartialEq)]
     pub enum CacheRecord {
         Fix(CacheFix),
+        /// 🔴 05-05's arm: no fix, and here is WHY, in the words that said so.
+        ///
+        /// `updated_s` is the clock of the WRITE, which is the record's own age — the same
+        /// distinction `CacheFix` makes between `timestamp_s` (the measurement) and `updated_s` (the
+        /// write). There is no measurement here to age from, so there is only one clock.
+        Advisory { reason: String, updated_s: u64 },
         Unknown { kind: String },
     }
 
@@ -197,6 +227,11 @@ pub mod location_cache {
         timestamp_s: Option<u64>,
         #[serde(default)]
         updated_s: Option<u64>,
+        /// 05-05's field: the advisory's own text. `Option` so a `fix` record — which has no reason
+        /// — still parses, and so an `advisory` MISSING its reason is a distinguishable state rather
+        /// than a silently empty label.
+        #[serde(default)]
+        reason: Option<String>,
     }
 
     // ---------------------------------------------------------------------------
@@ -335,12 +370,73 @@ pub mod location_cache {
     }
 
     // ---------------------------------------------------------------------------
+    // 05-05's advisory writer. One reason, no coordinates, the same 0600 discipline.
+    // ---------------------------------------------------------------------------
+
+    /// Record WHY GeoClue is unavailable. The path is resolved from the environment; use
+    /// [`write_advisory_to`] to choose it.
+    pub fn write_advisory(reason: &str, now_s: u64) -> io::Result<()> {
+        write_advisory_to(&cache_path(), reason, now_s)
+    }
+
+    /// 🔴 **THE ADVISORY WRITE, AND IT IS THE SAME ONE CALL TO `write_private` THE FIX WRITE MAKES.**
+    ///
+    /// The 0600 discipline is INHERITED, never re-implemented — and the reason is the same here as
+    /// for a fix, with one more edge: an advisory record is written on a machine whose GeoClue is
+    /// DENIED, which is exactly the machine where a world-readable state file would be the least
+    /// defensible. Remove-then-write again, so the mode is a property of this write.
+    ///
+    /// 🔴 **`{:?}` ON THE REASON, BECAUSE THE REASON CONTAINS THE ERROR'S OWN WORDS.** GeoClue2's
+    /// `AccessDenied` carries an agent's explanation and that string routinely contains both single
+    /// and double quotes (`StartDenied("org.freedesktop.DBus.Error.AccessDenied: 'meredian'
+    /// disallowed, no agent for UID 1001")`). Serialising it with `{}` would emit those quotes raw
+    /// and produce TOML the reader cannot parse — which would turn the diagnosis into an unreadable
+    /// file, on the one path whose whole purpose is to be read. `Debug` on a `&str` is a quoted,
+    /// escaped basic string, which is what TOML wants, and
+    /// `tests/location_status.rs::reason_survives_quoting` pins the round trip on the literal
+    /// denial example.
+    pub fn write_advisory_to(path: &Path, reason: &str, now_s: u64) -> io::Result<()> {
+        let body = render_advisory(reason, now_s);
+        // Removing a file that is not there is the normal case, and every other failure surfaces on
+        // the write below with its own error — so the result here is deliberately discarded.
+        let _ = std::fs::remove_file(path);
+        write_private(path, body.as_bytes())
+    }
+
+    /// The advisory record's whole format, as one string.
+    fn render_advisory(reason: &str, now_s: u64) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# meredian could not get a location, and this is why — LOCATION-10's status channel. \
+             Written by the location thread's advisory paths; read by `meredian status`. The words \
+             are the failure's OWN, so they are the diagnosis. An accepted fix overwrites this with \
+             a `kind = \"fix\"` record."
+        );
+        let _ = writeln!(out, "kind = \"{KIND_ADVISORY}\"");
+        let _ = writeln!(out, "reason = {reason:?}");
+        let _ = writeln!(out, "updated_s = {now_s}");
+        out
+    }
+
+    // ---------------------------------------------------------------------------
     // The reader. Tolerant by contract: unknown kind, garbage, or no file at all.
     // ---------------------------------------------------------------------------
 
     /// Read the cache at the environment-resolved path.
     pub fn read_last_fix() -> Option<CacheFix> {
         read_fix_at(&cache_path())
+    }
+
+    /// 🔴 **05-05's ENTRY POINT: the whole record, whatever kind it is.**
+    ///
+    /// `meredian status` needs more than a fix — it needs the advisory's reason, or the knowledge
+    /// that the file carries a kind nobody has heard of. So the reader returns the RECORD and
+    /// [`read_last_fix`] becomes the fix-shaped view of it, which is what keeps the daemon's startup
+    /// path unchanged: one tolerant reader, two questions asked of it.
+    pub fn read_record() -> Option<CacheRecord> {
+        read_record_at(&cache_path())
     }
 
     /// Read the record at `path`, classifying rather than failing on an unknown kind.
@@ -375,10 +471,23 @@ pub mod location_cache {
                 return None;
             }
         };
-        if raw.kind != KIND_FIX {
-            // The forward-compatibility arm: classified, never crashed.
-            return Some(CacheRecord::Unknown { kind: raw.kind });
+        // 🔴 **THE KIND DISPATCH, AND IT IS A `match` RATHER THAN AN `if != FIX`.**
+        //
+        // 05-04's reader rejected everything that was not `"fix"` as `Unknown`, which was the right
+        // shape for a one-kind file: an unknown kind was the ONLY other case. 05-05 adds a second
+        // known kind, and a chain of `if kind == FIX ... else if kind == ADVISORY ... else Unknown`
+        // would make the third arm reachable only by falling through two negations — the shape this
+        // repo records as "an ordering across two bodies is not a byte offset". A `match` on the
+        // string keeps every arm explicit, and a FUTURE kind is a compile-visible decision here.
+        match raw.kind.as_str() {
+            KIND_FIX => read_fix_arm(raw, path),
+            KIND_ADVISORY => read_advisory_arm(raw, path),
+            other => Some(CacheRecord::Unknown { kind: other.to_owned() }),
         }
+    }
+
+    /// The `"fix"` arm, split out so the dispatch above stays one screen.
+    fn read_fix_arm(raw: RawRecord, path: &Path) -> Option<CacheRecord> {
         let (Some(lat), Some(lon), Some(accuracy_m), Some(timestamp_s), Some(updated_s)) =
             (raw.lat, raw.lon, raw.accuracy_m, raw.timestamp_s, raw.updated_s)
         else {
@@ -406,7 +515,7 @@ pub mod location_cache {
         // source was not written by this daemon, so it is treated as garbage rather than believed:
         // the safe outcome is discarding a fix and re-acquiring, never scheduling from a record
         // whose origin the daemon cannot account for. 05-05's `advisory` records are unaffected —
-        // they are answered by the `kind` arm above, long before this line.
+        // they are answered by the dispatch above, long before this line.
         let source = match raw.source.as_deref() {
             None | Some(SOURCE_GEOCLUE) => SOURCE_GEOCLUE,
             Some(other) => {
@@ -428,6 +537,30 @@ pub mod location_cache {
         }))
     }
 
+    /// The `"advisory"` arm. 🔴 **THE ONLY FIELD THAT MATTERS IS THE REASON, AND A MISSING ONE IS A
+    /// PRINTED DIAGNOSTIC RATHER THAN AN EMPTY LABEL.**
+    ///
+    /// `status` renders an advisory as `unavailable (<reason>)`. A record whose reason did not
+    /// survive would render as `unavailable ()` — a bracket with nothing in it, which is the
+    /// "blank field" LOCATION-7 forbids arriving through the back door. So a reason-less advisory
+    /// is `None` (no record at all), and `status` falls through to its own `no location source`
+    /// text instead.
+    ///
+    /// `updated_s` defaults to `0` rather than being required: an advisory has no measurement to
+    /// age, so its write clock is informational, and refusing the whole record over it would trade
+    /// the diagnosis for a number nothing reads.
+    fn read_advisory_arm(raw: RawRecord, path: &Path) -> Option<CacheRecord> {
+        let Some(reason) = raw.reason else {
+            eprintln!(
+                "meredian: the advisory record at {} carries no reason; ignoring it and falling \
+                 back to `no location source`",
+                path.display()
+            );
+            return None;
+        };
+        Some(CacheRecord::Advisory { reason, updated_s: raw.updated_s.unwrap_or(0) })
+    }
+
     /// The usable fix at `path`, or `None` — which covers "no file", "garbage", "a missing field"
     /// and "a kind this version does not implement".
     pub fn read_fix_at(path: &Path) -> Option<CacheFix> {
@@ -435,7 +568,7 @@ pub mod location_cache {
             CacheRecord::Fix(fix) => Some(fix),
             // 05-05's `advisory` record, and any kind added after it: the daemon keeps acquiring,
             // and the status block reads the reason for itself.
-            CacheRecord::Unknown { .. } => None,
+            CacheRecord::Advisory { .. } | CacheRecord::Unknown { .. } => None,
         }
     }
 }
