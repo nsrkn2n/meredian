@@ -103,7 +103,7 @@ use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::backend::{AdapterError, CtmBackend};
-use crate::{notify, startup_fade};
+use crate::{notify, privacy, startup_fade};
 use crate::control::{self, Override, Verb};
 use crate::location;
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
@@ -346,7 +346,11 @@ impl AppState {
 /// it. A second call site is a second chance to notify before hydration, which is the one thing
 /// LIFECYCLE-5 exists to prevent — and M46's cousin in the integration suite shows what a source-shape
 /// check is worth against a call site nothing can reach.
-pub fn start_after_hydration(mut state: AppState, status: &str) -> std::process::ExitCode {
+pub fn start_after_hydration(
+    mut state: AppState,
+    status: &str,
+    startup: location::StartupInputs,
+) -> std::process::ExitCode {
     // The readiness signal. Only reached on the `Ok` arm of `hydrate`, which by construction means all
     // six steps ran — so "after hydration completes" is a consequence of WHERE this sits, not of prose.
     //
@@ -380,7 +384,7 @@ pub fn start_after_hydration(mut state: AppState, status: &str) -> std::process:
              fabricated cadence would be reporting liveness nobody asked about"
         );
     }
-    ExitCode::from(run_code(state))
+    ExitCode::from(run_code(state, startup))
 }
 
 /// Seed the startup shadow from a post-hydration snapshot, so a restarted daemon's FIRST frame is the
@@ -1278,8 +1282,10 @@ pub fn arm_fade_tick() -> Result<(Ping, PingSource), std::io::Error> {
 ///
 /// ⚠️ **This returns `ExitCode` and owns everything.** `state` is moved in, not borrowed, so there is
 /// no handle for anyone else to reach. That is the structural form of "no shared `AppState`".
-pub fn run(state: AppState) -> std::process::ExitCode {
-    std::process::ExitCode::from(run_code(state))
+///
+/// `startup` is LOCATION-6's resolved tier inputs; see [`run_code`].
+pub fn run(state: AppState, startup: location::StartupInputs) -> std::process::ExitCode {
+    std::process::ExitCode::from(run_code(state, startup))
 }
 
 /// The loop, as a plain `u8` exit code. See [`AppState::shutdown`] for why a testable verdict is a
@@ -1289,7 +1295,15 @@ pub fn run(state: AppState) -> std::process::ExitCode {
 /// and there is no `From<ExitCode> for ExitCode` — so `src/main.rs` cannot read the loop's verdict out
 /// of one. Returning the number and wrapping it here keeps ONE place that decides what the loop's
 /// outcome means.
-pub fn run_code(mut state: AppState) -> u8 {
+///
+/// 🔴 **`startup` IS WHAT THE CONFIG FILE KNEW THAT THIS FUNCTION CANNOT RE-DERIVE.** The engine's
+/// snapshot carries the schedule MODE (the config threaded it in through `CoreConfig`), but nothing in
+/// `AppState` carries `[location]`'s coordinates or its acquisition thresholds — core is frozen and
+/// holds no such section. So the caller resolves them once and hands them across the boundary as a
+/// plain value, exactly as the offset and the gate thresholds already are. This function reads no
+/// configuration file of its own: `config::` stays the only filesystem READER, and the one file this
+/// function touches is the tier-4 cache, read through `privacy::location_cache`.
+pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     let mut event_loop: EventLoop<AppState> = match EventLoop::try_new() {
         Ok(l) => l,
         Err(e) => {
@@ -1382,27 +1396,75 @@ pub fn run_code(mut state: AppState) -> u8 {
     // original — which of the two ends up holding the original is immaterial to D2, and both are the
     // same channel either way.
     let location_sender = _outward.clone();
+
+    // 🔴🔴🔴 LOCATION-6 — THE FOUR-TIER COORDINATE CHAIN, RESOLVED ONCE, BEFORE ANY THREAD STARTS.
+    //
+    // `location::plan_startup` is the decision and this is the wiring: read the tier-4 cache, ask
+    // the decision, post whatever it says, and start the provider thread only when the decision
+    // says so. Three properties of that order are load-bearing rather than tidy:
+    //
+    // 1. **THE CACHE IS READ BEFORE THE SEEDS ARE POSTED.** A seed that arrived after the first
+    //    geoclue fix would be posted second and overwrite a live fix with a stale one.
+    // 2. **THE SEEDS GO THROUGH THE SAME `CoreMsg` THE GEOCLUE PATH USES.** One message type for
+    //    "adopt this location", so the loop's handler needs no arm per tier and a cache-sourced
+    //    location is indistinguishable from a live one except by `quality.source` — which is the
+    //    point of D6 carrying provenance at all.
+    // 3. **THE POSTS HAPPEN BEFORE THE LOOP DISPATCHES.** Sending into a `calloop` channel before
+    //    its source is served is QUEUING, not shared state: the messages sit in the channel's buffer
+    //    and are handled in order on the first iteration. That is ordering, which is exactly what
+    //    LIFECYCLE-1 wants — no interior mutability anywhere near this block.
+    //
+    // ⚠️ ONE CLOCK READ, and it is the same `sample_now` the fade-tick callback calls, not a second
+    // derivation of "now" beside it. Its only job is the cache's age: how stale the seed is, as
+    // opposed to how old the fix inside it is.
+    let startup_sample = sample_now(state.engine.snapshot().offset);
+    let plan = location::plan_startup(
+        &startup.mode,
+        startup.coords,
+        privacy::location_cache::read_last_fix().as_ref(),
+        startup_sample.utc_now.timestamp().max(0) as u64,
+    );
+    for msg in location::startup_seeds(&plan, startup_sample.offset) {
+        // A failed send means the loop is gone, in which case there is nobody to tell and the
+        // daemon is shutting down. Nothing here may panic on that path.
+        let _ = _outward.send(msg);
+    }
+
+    // Thread 3's stop sender and handle, held apart so a plan that starts NO thread leaves both
+    // slots empty and the teardown below stays symmetric: dropping `None` and skipping a `None`
+    // join are no-ops, so the drop-before-join discipline is preserved arm for arm rather than
+    // being conditional on a shape that does not exist in the manual/`UseConfig` case.
+    let mut thread3_stop: Option<Sender<String>> = None;
+    let mut thread3: Option<std::thread::JoinHandle<()>> = None;
+
     let (_tx2, thread2) = start_secondary_thread(_outward, state.engine.snapshot().offset);
 
     // Thread 3: the GeoClue2 client, on its own named thread. See the module doc for what each
     // thread carries and why neither reuses the other's name.
     // ⚠️ THE ENGINE'S OFFSET AGAIN, for the same reason as thread 2: one sample, threaded through.
     //
-    // 🔴 05-02: LOCATION-4's two thresholds, RESOLVED ONCE HERE AT STARTUP and handed to thread 3
-    // as a plain pair — never re-read on that thread, so a threshold cannot move under a running
-    // gate (see `location::spawn_location_thread`'s own note).
+    // 🔴 **THE THREAD STARTS IF AND ONLY IF `location::should_acquire` SAYS SO, AND THE SPAWN SITS
+    // UNDER THAT CALL.** This is tier 1 and tier 2 of LOCATION-6, in code: `[location]` coordinates
+    // in the config file mean there is nothing to ask a provider for, and a manual schedule means no
+    // location machinery is wanted at all — so on both of those paths GeoClue is never contacted, no
+    // acquisition is attempted, and the provider is never told this application exists. LOCATION-10's
+    // "works with geoclue entirely absent" is therefore structural rather than hopeful, and a test
+    // greps for exactly this shape (`tests/location_chain.rs`'s skip witness) so a future refactor
+    // cannot quietly start the thread again.
     //
-    // 🔴 **WHY THIS RESOLVES THE DEFAULTS RATHER THAN THE CONFIG FILE'S VALUES, AND WHERE THAT
-    // CHANGES.** `[location]`'s `max_accuracy_m`/`max_jump_m` parse and validate from 05-02 on, but
-    // the FILE's values do not reach this function in this plan: `config::load` returns the frozen
-    // `core::CoreConfig` and the `ConfigFile` dies inside it, so the hand-off would mean editing
-    // `src/main.rs`'s load path — which is 05-04's to do, beside the four-tier chain it builds. The
-    // defaults ARE the requirement's numbers (50 km / 100 km), so LOCATION-4 is fully enforced
-    // today; 05-04 replaces this one call with the resolved `[location]` values. Recorded in
-    // `05-02-SUMMARY.md`.
-    let gate_config = location::default_gate_config();
-    let (_tx3, thread3) =
-        location::spawn_location_thread(location_sender, state.engine.snapshot().offset, gate_config);
+    // 🔴 05-02's hand-off, closed by this plan: the two thresholds are the FILE's values, resolved
+    // once by `src/main.rs` through `LocationSection::gate_config`, not the built-in defaults. They
+    // are handed across the thread boundary as a plain pair and never re-read on that thread, so a
+    // threshold cannot move under a running gate.
+    if location::should_acquire(&startup.mode, startup.coords) {
+        let (stop, handle) = location::spawn_location_thread(
+            location_sender,
+            state.engine.snapshot().offset,
+            startup.gate_config,
+        );
+        thread3_stop = Some(stop);
+        thread3 = Some(handle);
+    }
 
     let mut running = true;
     while running {
@@ -1422,8 +1484,13 @@ pub fn run_code(mut state: AppState) -> u8 {
     // so the wait is bounded rather than absent, which is why the same discipline applies.
     drop(_tx2);
     let _ = thread2.join();
-    drop(_tx3);
-    let _ = thread3.join();
+    // Thread 3 may not exist: a manual schedule and a config-coordinates schedule start NO location
+    // thread, so there is no sender to drop and no handle to join. Both no-ops are spelled out
+    // rather than folded away, so the symmetry with thread 2 is visible on the page.
+    drop(thread3_stop);
+    if let Some(handle) = thread3 {
+        let _ = handle.join();
+    }
     0
 }
 

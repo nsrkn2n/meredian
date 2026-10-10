@@ -285,20 +285,33 @@ fn run_loads_config_before_the_nesting_check_before_connect() {
     let body = &rest[..end];
 
     // Each search must match EXACTLY ONCE inside this range.
+    //
+    // ⚠️ **TWO OF THESE NEEDLES MOVED IN 05-04, AND THE MEASUREMENT THEY MAKE DID NOT.**
+    // The four-tier coordinate chain needs `[location]`'s coordinate pair inside `run_loop`, and a
+    // frozen `core::CoreConfig` cannot carry one — so the config load became `config::load_full`
+    // (one read returning BOTH shapes) and the loop call became `run_loop(cfg, startup)`. The old
+    // spellings `config::load(path)` and `run_loop(cfg)` then matched **zero** times, which is the
+    // trap this file already records once: a needle that matches nothing reports `found 0` and
+    // fails loudly rather than passing vacuously — but the ORDERING claim itself (load, then
+    // refusal, then the first compositor contact) is unchanged and is asserted below exactly as
+    // before. The needles were re-spelled to the code, never the other way round.
     let sites: [(&str, &str); 3] = [
         // ⚠️ MEASURED CORRECTION to plan 03-03's `key_links` pattern, which greps
-        // `config::load\(&path\)`. `load_and_run`'s parameter is ALREADY `&std::path::Path`, so
+        // `config::load(&path)`. `load_and_run`'s parameter is ALREADY `&std::path::Path`, so
         // the real call is `config::load(path)` with no `&`. The plan's needle matches nothing here:
         // the ordering test reported `found 0` before this was corrected. The needle must match the
         // code, not the plan's sketch of it.
-        ("config::load(path)", "the config load"),
+        ("config::load_full(path)", "the config load"),
         // ⚠️ MEASURED: the needle is `refuse_or_exit(`, not `refuse_if_nested(`. `load_and_run`
         // calls the wrapper, and the wrapper is what `#[cfg(test)]`-free injection reaches — that
         // factoring is what made `EXIT_REFUSED` observable at all (M21 survived against the old
         // needle, and against the un-factored call). With the old needle this test reported
         // `found 0` while passing nothing useful about the ordering.
         ("refuse_or_exit(", "the nesting refusal"),
-        ("run_loop(cfg)", "the loop, i.e. the first thing that can touch the compositor"),
+        // `run_loop(` rather than `run_loop(cfg`: 05-04 gives the loop TWO arguments (the validated
+        // `CoreConfig` and the resolved `[location]` tier inputs), and the closing-paren form of
+        // the old needle cannot match a two-argument call.
+        ("run_loop(", "the loop, i.e. the first thing that can touch the compositor"),
     ];
     let mut lines = Vec::new();
     for (needle, what) in sites {

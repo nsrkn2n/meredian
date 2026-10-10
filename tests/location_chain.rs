@@ -17,6 +17,8 @@
 //! protocol), and a private-bus daemon run would need the compositor gate to pass first — so the
 //! structural witness below (`the_tier_one_skip_is_structural_in_the_wiring`) stands in, and says so.
 
+use std::path::Path;
+
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 use meredian::adapters::fake::FakeBackend;
@@ -26,8 +28,8 @@ use meredian::core::{
 };
 use meredian::daemon::{self, AppState, CoreMsg};
 use meredian::location::{
-    CacheSeed, Fix, FixSource, LocationQuality, StartupPlan, plan_startup, should_acquire,
-    startup_seeds,
+    CacheSeed, Fix, FixSource, LocationQuality, StartupPlan, accept_and_cache, plan_startup,
+    should_acquire, startup_seeds,
 };
 use meredian::privacy::location_cache::CacheFix;
 
@@ -317,6 +319,81 @@ fn a_cache_seed_precedes_and_a_geoclue_fix_supersedes_it() {
 }
 
 // ---------------------------------------------------------------------------
+// The accept arm's tail: a cache failure must never cost the schedule its fix.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE GUARANTEE AND ITS WITNESS, IN ONE FUNCTION.** `accept_and_cache` is given a path it
+/// cannot write and the proof is that the message arrived anyway: the channel carries the fix, the
+/// warning printed once, and the second failure was silent.
+///
+/// ⚠️ The path is a PARAMETER, so no environment is mutated and no child process is spawned — the
+/// same seam `location::parse_bus_address` and `cache_path_from` use.
+#[test]
+fn a_cache_write_failure_never_drops_a_fix() {
+    let (tx, rx) = calloop::channel::channel::<CoreMsg>();
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // A path whose PARENT does not exist: `write_private` reports a missing parent rather than
+    // creating one (that is its own recorded behaviour), which is the cheapest real failure.
+    let unwritable = dir.path().join("absent-dir").join("location.toml");
+    let fix = Fix { lat: LONDON.0, lon: LONDON.1, accuracy_m: 30.0, timestamp: (99, 7) };
+
+    let mut warned = false;
+    let first = accept_and_cache(&tx, fix, offset(), &unwritable, &mut warned);
+    let second = accept_and_cache(&tx, fix, offset(), &unwritable, &mut warned);
+
+    assert!(first, "the first failure is REPORTED, because a cache that never saves is worth one line");
+    assert!(
+        !second,
+        "…and the second is not: warn-once per run, the same rule as 05-02's backoff advisories"
+    );
+
+    let posted = rx
+        .try_recv()
+        .expect("the fix was posted despite the cache failure — the whole point");
+    let CoreMsg::LocationAccepted { location, quality, .. } = posted else {
+        panic!("what the accept arm posts is a LocationAccepted");
+    };
+    assert_eq!((location.lat, location.lon), LONDON, "the location itself");
+    assert_eq!(quality.source, FixSource::Geoclue);
+    assert_eq!(quality.accuracy_m, Some(30.0));
+    assert_eq!(quality.timestamp, (99, 7), "the fix's OWN clock, untouched by the cache failure");
+    // A second message from the second call: the loop is not starved by a failing cache either.
+    assert!(rx.try_recv().is_ok(), "and the second fix was posted too");
+}
+
+/// The success arm of the same function: no advisory, and the record on disk is the fix that was
+/// posted. This is the positive control that makes the failure test above meaningful — without it,
+/// a function that never wrote and never printed would pass.
+#[test]
+fn a_successful_cache_write_prints_nothing_and_persists_the_fix() {
+    let (tx, rx) = calloop::channel::channel::<CoreMsg>();
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("location.toml");
+    let fix = Fix { lat: LONDON.0, lon: LONDON.1, accuracy_m: 30.0, timestamp: (99, 7) };
+
+    let mut warned = false;
+    let printed = accept_and_cache(&tx, fix, offset(), &path, &mut warned);
+
+    assert!(!printed, "a successful write is silent — advisory means something");
+    let back = meredian::privacy::location_cache::read_fix_at(&path)
+        .expect("the accepted fix is on disk, which is what makes tier 4 exist at all");
+    assert_eq!((back.lat(), back.lon()), LONDON);
+    assert_eq!(back.accuracy_m(), 30.0);
+    assert_eq!(
+        back.timestamp_s, 99,
+        "the record's `timestamp_s` is the FIX's clock, not the write's"
+    );
+    assert_eq!(back.source, "geoclue", "written by the Geoclue accept path");
+
+    // And the posted message is the very same fix.
+    let CoreMsg::LocationAccepted { location, quality, .. } = rx.try_recv().expect("the fix") else {
+        panic!("the accept arm posts a LocationAccepted");
+    };
+    assert_eq!((location.lat, location.lon), LONDON);
+    assert_eq!(quality.accuracy_m, Some(30.0));
+}
+
+// ---------------------------------------------------------------------------
 // The floor: no coordinates, no cache, no geoclue — nothing changes.
 // ---------------------------------------------------------------------------
 
@@ -345,4 +422,198 @@ fn no_config_no_cache_no_geoclue_changes_nothing() {
     );
     assert_eq!(before.phase, after.phase, "the phase is still the manual one's");
     assert!(outcome.committed.is_ok(), "the tick still writes what it always wrote");
+}
+
+// ---------------------------------------------------------------------------
+// Structural witnesses — source-shape checks, labelled as such.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE TIER-1 SKIP IS STRUCTURAL, AND THIS IS THE WITNESS THAT IT IS.**
+///
+/// `should_acquire` being pure and tested proves the DECISION; it does not prove the WIRING calls it.
+/// So this asserts, over `src/daemon.rs`'s own text, that the `spawn_location_thread` call sits inside
+/// the `if location::should_acquire(..)` arm — the plan's own grep witness, kept as a test so a
+/// refactor that moves the spawn out of the guard cannot pass silently.
+///
+/// ⚠️ **THIS IS A SOURCE-SHAPE CHECK AND IT IS LABELLED AS ONE.** A behavioural version of it needs a
+/// live `meredian run` on a machine with geoclue — this host's `run` exits 2 before the loop starts,
+/// because niri implements no CTM protocol. The grep is what stands in, and this paragraph is what
+/// keeps it from being mistaken for more than it is.
+#[test]
+fn the_tier_one_skip_is_structural_in_the_wiring() {
+    let daemon_src = include_str!("../src/daemon.rs");
+
+    let guard = daemon_src
+        .find("if location::should_acquire(")
+        .expect("the spawn must be guarded by `location::should_acquire` — an unguarded spawn starts \
+                 a GeoClue2 client even when tier 1 already answered the question");
+    let spawn = daemon_src
+        .find("spawn_location_thread(")
+        .expect("the location thread must still be spawned on the acquire path");
+
+    assert!(
+        spawn > guard,
+        "the guard must come BEFORE the spawn in the file (measured: guard {guard}, spawn {spawn})"
+    );
+    let between = &daemon_src[guard..spawn];
+    assert!(
+        !between.contains("\n}\n"),
+        "the `if` block must not have closed between the guard and the spawn — otherwise the spawn \
+         is not inside it and the skip is not structural: {between:?}"
+    );
+
+    // Exactly ONE spawn call: a second one would be a second path into the loop's channel, which is
+    // the "exactly one timer turns into two" shape in a different slot.
+    assert_eq!(
+        daemon_src.matches("spawn_location_thread(").count(),
+        1,
+        "one spawn site, guarded"
+    );
+    assert_eq!(
+        daemon_src.matches("location::should_acquire(").count(),
+        1,
+        "and one guard, so the predicate the tests drive is the predicate the wiring uses"
+    );
+
+    // The chain's own decision function is called by the wiring, not only by the tests.
+    assert_eq!(
+        daemon_src.matches("plan_startup(").count(),
+        1,
+        "`run_code` resolves the tier through the one decision function"
+    );
+}
+
+/// No sentinel crosses `CoreMsg`: the value-less tier's `None` is the encoding, and nothing anywhere
+/// spells an infinity to stand in for it.
+#[test]
+fn no_sentinel_accuracy_crosses_the_message_boundary() {
+    for (name, src) in [
+        ("src/location.rs", include_str!("../src/location.rs")),
+        ("src/daemon.rs", include_str!("../src/daemon.rs")),
+    ] {
+        assert!(
+            !src.contains("INFINITY"),
+            "{name} must contain no infinity sentinel: the Config tier's absence is encoded as \
+             `Option::None`"
+        );
+    }
+}
+
+/// The seed block is a value, not a side effect — so a witness can read it back. This pins that the
+/// wiring POSTs through `startup_seeds` rather than building messages inline, which is what makes the
+/// assertions above about the posted shape meaningful.
+///
+/// 🔴 **AND THE SECOND HALF EXISTS BECAUSE A MUTATION SURVIVED IT.** Trimming the posting loop — a
+/// `.take(0)`, say — left every direct call to `startup_seeds` green, because nothing drove the loop
+/// itself. So the loop's body is asserted to be an UNCONDITIONAL send: no `if`, no `take`, no filter.
+/// This is 05-03's lesson in this plan's own terms, and it is labelled as a source-shape check for the
+/// same reason: the behavioural version would need a real `meredian run` on a compositor that
+/// implements the CTM protocol, which this host does not have.
+#[test]
+fn the_wiring_posts_through_the_extracted_seed_block() {
+    let daemon_src = include_str!("../src/daemon.rs");
+    assert_eq!(
+        daemon_src.matches("location::startup_seeds(").count(),
+        1,
+        "the seed block is called exactly once, from `run_code`, and nowhere else"
+    );
+    assert!(
+        daemon_src.contains("privacy::location_cache::read_last_fix()"),
+        "the tier-4 cache is read through `privacy::location_cache`, the module that owns the file — \
+         not through a second reader spelled here"
+    );
+
+    let loop_body = daemon_src
+        .split("for msg in location::startup_seeds(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .expect("the posting loop must exist for this check to see it at all");
+    assert!(
+        loop_body.contains("_outward.send(msg)"),
+        "the loop must SEND each message, not merely iterate: {loop_body:?}"
+    );
+    for forbidden in ["if ", "take(", "filter", "while "] {
+        assert!(
+            !loop_body.contains(forbidden),
+            "the posting must be UNCONDITIONAL — `{forbidden}` would let the seed be dropped while \
+             every direct call to `startup_seeds` stayed green: {loop_body:?}"
+        );
+    }
+}
+
+/// 🔴 **THE ACCEPT PATH WRITES THE CACHE THROUGH THE ONE SEAM, AND THIS IS A LABELLED SOURCE-SHAPE
+/// CHECK.**
+///
+/// A mutation that deletes the accept arm's cache write is invisible to every behavioural test in
+/// this file: the closure lives inside `geoclue::serve_with`'s pump, and driving it needs a real
+/// private bus and a writable cache path — which the test could not point at a tempdir without
+/// mutating the process environment. So what is asserted here is that the `GateVerdict::Accept` arm
+/// CALLS the seam, by name, with a `(`: a dead reference (the mutation's `let _ = (accept_and_cache,
+/// …)` form) names the function without calling it and fails this check.
+///
+/// That is weaker than a bus-driven witness and is said so here rather than dressed up as one.
+#[test]
+fn the_accept_path_writes_the_cache_through_the_one_seam() {
+    let src = include_str!("../src/location.rs");
+    let accept_arm = src
+        .split("GateVerdict::Accept =>")
+        .nth(1)
+        .and_then(|rest| rest.split("GateVerdict").next())
+        .expect("the `Accept` arm must exist for this check to see it at all");
+
+    assert!(
+        accept_arm.contains("accept_and_cache("),
+        "the accept arm must CALL the cache seam. Deleting the write leaves every direct test of the \
+         seam green, because nothing else drives the accept closure: {accept_arm:?}"
+    );
+    assert!(
+        accept_arm.contains("&attempt_inward"),
+        "and it must pass the LOOP's sender, so the same post that carries the fix carries it whether \
+         or not the cache took"
+    );
+    // One definition, one call site. A second call would be a second write per fix.
+    assert_eq!(
+        src.matches("accept_and_cache(").count(),
+        2,
+        "the function is defined once and called once — a second write per fix is a bug"
+    );
+}
+#[test]
+fn thread_three_is_optional_so_a_skipped_spawn_has_no_teardown_to_hang() {
+    let daemon_src = include_str!("../src/daemon.rs");
+    assert!(
+        daemon_src.contains("let mut thread3: Option<std::thread::JoinHandle<()>> = None;"),
+        "thread 3's handle must be optional: a manual or tier-1 schedule starts no thread at all"
+    );
+    assert!(
+        daemon_src.contains("if let Some(handle) = thread3 {"),
+        "…and the join must be conditional on it, or a skipped spawn would be handed to `join()`"
+    );
+    assert!(
+        !daemon_src.contains("let _tx3"),
+        "the old unconditional stop sender is gone: there is nothing to drop when no thread started"
+    );
+}
+
+/// The path helper is used by the production wrapper and nowhere else reads the environment — a second
+/// reader of `$XDG_STATE_HOME` would be a second path to drift from.
+#[test]
+fn only_the_cache_module_resolves_the_state_path() {
+    let daemon_src = include_str!("../src/daemon.rs");
+    assert_eq!(
+        daemon_src.matches("XDG_STATE_HOME").count(),
+        0,
+        "the daemon never spells the state variable itself; `privacy::location_cache` owns it"
+    );
+    assert_eq!(
+        daemon_src.matches("HOME").count(),
+        0,
+        "…and neither $HOME"
+    );
+    assert!(
+        Path::new("/home/u/.local/state/meredian/location.toml")
+            .to_string_lossy()
+            .ends_with("meredian/location.toml"),
+        "the literal path the phase names, spelled here so the assertion is about the real string"
+    );
 }

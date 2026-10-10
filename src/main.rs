@@ -143,8 +143,12 @@ fn run_daemon(args: &[std::ffi::OsString]) -> ExitCode {
 
 fn load_and_run(path: &std::path::Path) -> ExitCode {
     // 2. CONFIG — the FIRST failure-capable statement, and the only thing above it that can fail.
-    let cfg = match config::load(path) {
-        Ok(c) => c,
+    //
+    // 🔴 05-04: `load_full`, not `load`. The frozen `core::CoreConfig` carries the schedule mode but
+    // not `[location]`'s coordinates, so `run_loop` needs the section itself — and reading the file
+    // twice to get it would be a second chance for the two reads to disagree.
+    let loaded = match config::load_full(path) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("meredian: invalid configuration in {}: {e}", path.display());
             return config::exit_code_for(&e); // 4, from the ONE mapping — never re-derived
@@ -154,14 +158,17 @@ fn load_and_run(path: &std::path::Path) -> ExitCode {
     //    already `pub` and already tested; this is the one-line wiring Phase 2 left for this phase.
     //    Measured at `f2630ad`: it had NO caller anywhere outside src/detect.rs.
     //    ⚠️ REQUIREMENTS.md's BACKEND-13 cites `backend_gate.rs` for that grep. The citation is WRONG —
-    //    src/backend_gate.rs contains zero occurrences. The conclusion is right; the evidence names
-    //    the wrong file.
+    // src/backend_gate.rs contains zero occurrences. The conclusion is right; the evidence names
+    // the wrong file.
     if let Some(code) = refuse_or_exit(&detect::ProcEnvironment, &detect::ProcTree) {
         return code;
     }
     // 4. ONLY NOW may anything touch the compositor. Because the refusal is ABOVE this line, "exits
     //    without writing a single CTM" follows from control flow rather than from discipline.
-    run_loop(cfg)
+    run_loop(
+        loaded.config,
+        meredian::location::StartupInputs::from_loaded(&loaded.config, &loaded.location),
+    )
 }
 
 /// The nesting refusal, as a SEPARATE step so it can be driven with injected reads.
@@ -305,7 +312,12 @@ fn load_and_run_from_defaults() -> ExitCode {
     if let Some(code) = refuse_or_exit(&detect::ProcEnvironment, &detect::ProcTree) {
         return code;
     }
-    run_loop(cfg)
+    // 05-04: the same tier inputs with the `[location]` section ABSENT — no coordinates, and the
+    // requirement's own 50 km / 100 km thresholds. `hydrate` is untouched.
+    run_loop(
+        cfg,
+        meredian::location::StartupInputs::from_core_config(&cfg),
+    )
 }
 
 /// The `ExecCondition=` self-check. Its exit code is INVERTED from what `ROADMAP.md` and
@@ -507,6 +519,11 @@ fn desktop_file_advisory(id: &str, search_dirs: Vec<PathBuf>) {
 
 /// Build the daemon's `AppState` and run the event loop until a signal or a shutdown message.
 ///
+/// `startup` is LOCATION-6's four-tier inputs, resolved by the caller from the config file
+/// (`LocationSection::coordinates` / `gate_config`) and threaded to `daemon::run_code`, which uses
+/// them once, before the location thread. See `daemon::run_code`'s own note on why they cannot be
+/// re-derived inside the loop.
+///
 /// ⚠️ On THIS host this returns 2 before the loop starts: niri implements no CTM protocol, so
 /// `hyprland_backend_concrete()` is `None`. That is the correct answer and it is NOT a failure — it is
 /// the same "no capability" verdict `meredian probe` already reports. The loop itself is exercised
@@ -515,7 +532,10 @@ fn desktop_file_advisory(id: &str, search_dirs: Vec<PathBuf>) {
 ///
 /// ⚠️ **The readiness signal is sent by `daemon::start_after_hydration`, not here.** LIFECYCLE-5 requires
 /// it AFTER hydration completes, so it must not be sent on this path — this function IS the hydration.
-fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
+fn run_loop(
+    cfg: meredian::core::CoreConfig,
+    startup: meredian::location::StartupInputs,
+) -> ExitCode {
     // ---- P-18: the GeoClue2 `.desktop` discoverability advisory, FIRST on this path.
     //
     // 🔴 THE POSITION IS THE REQUIREMENT, not a style choice. On this host the CTM backend gate below
@@ -527,9 +547,24 @@ fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
     // a missing desktop file must never become a fatal condition, because the daemon's manual
     // schedule is unaffected by geoclue's authorisation and P-3 stays true either way.
     //
-    // 05-04: skip when tier-1 coordinates exist
+    // 🔴 05-04 — THE MARKER 05-03 LEFT HERE IS NOW IMPLEMENTED, AND THE GUARD IS EXACTLY THE ONE IT
+    // ASKED FOR. The advisory exists to warn about a location this daemon is about to ASK a provider
+    // for. A `[location] lat/lon` pair (tier 1) means the daemon never asks: GeoClue is never
+    // contacted, so its authorisation cannot be denied and there is nothing to warn about. Printing
+    // the line there would be a warning about a denial that cannot happen — the repo's own
+    // "a check that cannot fail" shape, on a message a user would then learn to ignore.
+    //
+    // ⚠️ The guard reads `should_acquire`, the SAME predicate `daemon::run_code` uses to decide
+    // whether to spawn the location thread, rather than re-deriving "are there coordinates" here.
+    // Two spellings of that question would be the drift shape: this would say "skip" while the
+    // thread started, and the advisory would be the only thing that noticed.
+    //
+    // ⚠️ A MANUAL schedule is covered by the same predicate, and that is correct: no acquisition is
+    // attempted there either, so the same reasoning applies.
     #[cfg(feature = "dbus")]
-    desktop_file_advisory(meredian::location::DESKTOP_ID, desktop_file_search_dirs());
+    if meredian::location::should_acquire(&startup.mode, startup.coords) {
+        desktop_file_advisory(meredian::location::DESKTOP_ID, desktop_file_search_dirs());
+    }
 
     // ⚠️ THE OFFSET IS RESOLVED FIRST, BEFORE THE BACKEND IS BUILT, and the position is the point.
     // Building the backend is the FIRST compositor contact on this path, so a zone failure must be
@@ -650,7 +685,7 @@ fn run_loop(cfg: meredian::core::CoreConfig) -> ExitCode {
     // THEN runs the loop — so the signal is structurally AFTER all six hydration steps, because this
     // line is downstream of the `hydrate` call above. Nothing here sends it.
     let status = status_line(&state);
-    meredian::daemon::start_after_hydration(state, &status)
+    meredian::daemon::start_after_hydration(state, &status, startup)
 }
 
 

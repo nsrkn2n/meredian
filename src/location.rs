@@ -585,6 +585,77 @@ pub fn startup_seeds(plan: &StartupPlan, offset: chrono::FixedOffset) -> Vec<Cor
 }
 
 // ---------------------------------------------------------------------------
+// The accept arm's tail — the cache write that must never be able to lose a fix
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE GEOCLUE ACCEPT ARM, PAST THE GATE: CACHE BEST-EFFORT, THEN POST UNCONDITIONALLY.**
+///
+/// The order is the requirement: a cache write failure must not cost the schedule its location, so
+/// there is no early return, no `?` and no `unwrap` between the write attempt and the send. The
+/// caller reads the clock ONCE, hands it here, and both the message and the cache record use it.
+///
+/// Returns whether an advisory was PRINTED — which is what makes LOCATION-5's warn-once rule
+/// observable without scraping stderr: the second failure in a run returns `false`, and a caller can
+/// assert that directly.
+///
+/// ⚠️ **`cache_path` IS A PARAMETER, so this function touches no environment.** The production caller
+/// (`geoclue::serve_with`) resolves the path ONCE, at thread start, and passes it in — a second
+/// resolution inside here would be a second thing to drift from the one the reader uses, and an
+/// unused wrapper is scaffolding that rots. A witness injects a tempdir path instead; `set_var`
+/// in-process is unsound in Rust 2024 and this repo has already recorded the hazard
+/// (`tests/notify_cli.rs:109-110`).
+pub fn accept_and_cache(
+    inward: &ChannelSender<CoreMsg>,
+    fix: Fix,
+    offset: chrono::FixedOffset,
+    cache_path: &std::path::Path,
+    warned: &mut bool,
+) -> bool {
+    let observed = crate::daemon::sample_now(offset);
+    let now_s = observed.utc_now.timestamp().max(0) as u64;
+    let record = crate::privacy::location_cache::CacheFix::from_fix(
+        fix.lat,
+        fix.lon,
+        fix.accuracy_m,
+        fix.timestamp.0,
+        // The clock read above, so the record's age is the age of the CACHE rather than of the
+        // measurement — a fix can be minutes old by the time it is persisted.
+        now_s,
+    );
+    let printed = match crate::privacy::location_cache::write_fix_to(cache_path, &record, now_s) {
+        Ok(()) => false,
+        Err(e) => {
+            // Warn ONCE per run, in the same spirit as 05-02's `warned` backoff flag: a daemon on a
+            // read-only $HOME must not print one line per fix for the life of the process.
+            if *warned {
+                false
+            } else {
+                eprintln!(
+                    "meredian: could not cache the last fix to {}: {e}; the schedule is unaffected, \
+                     but the last fix will not survive a restart",
+                    cache_path.display()
+                );
+                *warned = true;
+                true
+            }
+        }
+    };
+    let _ = inward.send(CoreMsg::LocationAccepted {
+        location: CoreLocation {
+            lat: fix.lat,
+            lon: fix.lon,
+        },
+        observed,
+        quality: LocationQuality {
+            source: FixSource::Geoclue,
+            accuracy_m: Some(fix.accuracy_m),
+            timestamp: fix.timestamp,
+        },
+    });
+    printed
+}
+
+// ---------------------------------------------------------------------------
 // D3 — the bounded hand-off, and D4 — the bounded stop
 // ---------------------------------------------------------------------------
 
@@ -843,11 +914,10 @@ fn park(stop_rx: &Receiver<String>) {
 #[cfg(feature = "dbus")]
     mod geoclue {
     use super::{
-        BackoffSchedule, Fix, FixSource, FIRST_FIX_TIMEOUT, Gate, GateVerdict, LocationQuality,
-        PATH_QUEUE_CAPACITY, PUMP_POLL, PumpReport, geoclue_bus_address, offer_path, pump,
+        BackoffSchedule, Fix, FIRST_FIX_TIMEOUT, Gate, GateVerdict, PATH_QUEUE_CAPACITY, PUMP_POLL,
+        PumpReport, accept_and_cache, geoclue_bus_address, offer_path, pump,
     };
-    use crate::core::solar::Location as CoreLocation;
-    use crate::daemon::{self, CoreMsg};
+    use crate::daemon::CoreMsg;
     use calloop::channel::Sender as ChannelSender;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{
@@ -1395,6 +1465,18 @@ fn park(stop_rx: &Receiver<String>) {
         // 🔴 The warn-once state: set by a failure, CLEARED by the first accepted fix. Per failure
         // RUN, not per process — see `an_authorising_retry_clears_the_warned_flag`.
         let mut warned = false;
+        // 🔴 LOCATION-6 tier 4's OWN warn-once flag, and it is NOT cleared by an accepted fix. An
+        // accepted fix is exactly what tries to write the cache, so clearing it there would defeat
+        // it: the advisory is about a filesystem that cannot take the write, and a read-only
+        // `$XDG_STATE_HOME` does not become writable because a fix arrived. 05-03's mutation row
+        // records the same shape on the 05-02 flag — here the flag is load-bearing from the first
+        // fix onward, so there is no reachability gap to record.
+        let mut cache_warned = false;
+        // 🔴 RESOLVED ONCE, HERE, AND NEVER RE-READ. The path is configuration-shaped
+        // (`$XDG_STATE_HOME` / `$HOME`), and thread 3 reads no configuration after hand-off for the
+        // same reason the gate thresholds do not: a value that moved mid-run would write some fixes
+        // to one place and the rest to another, and the reader at startup would have no way to tell.
+        let cache_path = crate::privacy::location_cache::cache_path();
         let mut attempts = 0u32;
         let mut retries_silenced = 0u32;
         let mut pump_total = PumpReport::default();
@@ -1574,15 +1656,23 @@ fn park(stop_rx: &Receiver<String>) {
                                 // connection's life and ends the failure run.
                                 arrived.store(true, Ordering::SeqCst);
                                 warned = false;
-                                let _ = attempt_inward.send(CoreMsg::LocationAccepted {
-                                    location: CoreLocation { lat: fix.lat, lon: fix.lon },
-                                    observed: daemon::sample_now(offset),
-                                    quality: LocationQuality {
-                                        source: FixSource::Geoclue,
-                                        accuracy_m: Some(fix.accuracy_m),
-                                        timestamp: fix.timestamp,
-                                    },
-                                });
+                                // 🔴 LOCATION-6 tier 4's WRITE, and `accept_and_cache` is the
+                                // whole tail: the best-effort cache write with its warn-once
+                                // advisory, then the inward post, unconditionally. A read-only
+                                // `$HOME` must not cost the schedule its location. The clock is
+                                // read inside, ONCE, for both the record's `updated_s` and the
+                                // message's `observed`.
+                                //
+                                // The return value is the "did it print" signal a witness asserts
+                                // on; production needs nothing from it because `cache_warned` was
+                                // advanced inside.
+                                let _ = accept_and_cache(
+                                    &attempt_inward,
+                                    fix,
+                                    offset,
+                                    &cache_path,
+                                    &mut cache_warned,
+                                );
                             }
                             // Counted, and never posted. The per-verdict NUMBERS stay on the
                             // `GateVerdict` — this counter's claim is only "N were read, N were
