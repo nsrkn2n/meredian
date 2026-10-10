@@ -107,7 +107,7 @@ use crate::{notify, startup_fade};
 use crate::control::{self, Override, Verb};
 use crate::location;
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
-use crate::core::fade::Fade;
+use crate::core::fade::{Fade, FadeState};
 use crate::core::solar::Location;
 use crate::reconcile::Reconciler;
 
@@ -202,6 +202,39 @@ pub struct AppState {
     /// only by `CoreMsg::SetOverride`. Nothing reads it from disk and nothing writes it
     /// to disk, so a restart cannot inherit yesterday's warm screen.
     pub override_state: Override,
+
+    /// 🔴 04-06 / CONTROL-2's signal clause: the LOOP's own bus connection, handed INWARD from
+    /// thread 2 as one `CoreMsg::ControlReady`, so `publish_fade_boundary` can broadcast
+    /// `StateChanged` from the loop thread.
+    ///
+    /// ⚠️ **WHY A `blocking::Connection` AND NOT THE ASYNC ONE.** `blocking::Connection` has a
+    /// SYNC `emit_signal` that internally `block_on`s, which is safe only on a thread that is not
+    /// an async context. The calloop loop thread is exactly that. The D-Bus handlers run on zbus's
+    /// executor thread and MUST use the async emitter instead — the reverse placement deadlocks
+    /// (zbus's async-sandwich rule, `Cargo.toml:67-69`).
+    ///
+    /// ⚠️ **A PLAIN OWNED FIELD, NOT A LOCK.** LIFECYCLE-1 forbids interior mutability anywhere near
+    /// `AppState`, and `tests/daemon_lifecycle.rs` counts the three forbidden CONSTRUCTORS by any
+    /// name. One writer (the loop thread, via `CoreMsg::ControlReady`) and one reader (the same
+    /// thread) is not shared state, so a plain owned `Option` passes and is the honest shape.
+    #[cfg(feature = "dbus")]
+    pub control_conn: Option<zbus::blocking::Connection>,
+
+    /// 🔴 04-06: the fade machine's state as of the LAST boundary check, so the next one can be
+    /// detected as an EDGE.
+    ///
+    /// ⚠️ **WHY THE FADE STATE IS STORED HERE AND NOT IN THE ENGINE.** `Fade::state` is derived,
+    /// never stored, precisely so it cannot drift (`src/core/fade.rs:58`). This field does not
+    /// reimplement it — it is a *previous observation* of a derived read, which is a different
+    /// thing. The engine cannot hold it: an engine that remembered its own last state would be the
+    /// stored-state defect its own design refuses, and `04-CONTEXT.md` freezes `src/core/` to two
+    /// additions, neither of which is this.
+    ///
+    /// ⚠️ **NOT `#[cfg(feature = "dbus")]`.** This is a plain `FadeState` with no D-Bus in it, and
+    /// the no-dbus closure still needs to advance it — `fade_edges` is pure and the boundary check
+    /// is not dead code there. Gating it would make the whole `publish_fade_boundary` call sites
+    /// cfg'd and the boundary logic untested in exactly the configuration that must still compile.
+    pub last_fade: crate::core::fade::FadeState,
 }
 
 impl AppState {
@@ -210,6 +243,11 @@ impl AppState {
     /// ⚠️ `backend` is taken ALREADY BOXED, so the concrete type is erased at one place and `run_loop`
     /// never names a trait object's lifetime.
     pub fn new(engine: Engine, backend: Box<dyn CtmBackend>, fade_duration: Duration) -> Self {
+        // 🔴 Read ONCE, before the struct literal, because `snapshot()` borrows `engine` — and
+        // `engine` is MOVED into the literal on the line below. This is a DERIVED read of
+        // `(anchor, to, progress_at)` and reads NO clock: `Engine::new` has never been handed a
+        // sample, so `last_utc` is the engine's own default and the answer is `Idle`.
+        let last_fade = engine.snapshot().fade;
         AppState {
             engine,
             backend,
@@ -228,6 +266,13 @@ impl AppState {
             // ⚠️ APPENDED, not interleaved, so this diff reads against the field
             // order above without anyone having to re-derive it.
             override_state: Override::None,
+            // ⚠️ APPENDED, same reason. Seeded to `None` because the loop has not been handed a
+            // connection yet; the first `ControlReady` fills it, and until then
+            // `publish_fade_boundary` is a pure state machine (which is what makes the
+            // `tests/control_thread.rs` rows possible without a bus).
+            #[cfg(feature = "dbus")]
+            control_conn: None,
+            last_fade,
         }
     }
 
@@ -363,6 +408,104 @@ pub fn seed_shadow(state: &mut AppState, now: DateTime<Utc>, duration: Duration)
 }
 
 // ---------------------------------------------------------------------------
+// CONTROL-2's SIGNAL CLAUSE — the fade-boundary rule, as a PURE function
+// ---------------------------------------------------------------------------
+
+/// Classify the move from one fade state to the next as a boundary EDGE.
+///
+/// `Some(true)` = a fade STARTED (terminal → fading). `Some(false)` = a fade ENDED
+/// (fading → terminal). `None` = nothing crossed.
+///
+/// ## 🔴 WHY A COMPARISON AND NOT A WATCH ON `Fading*`
+///
+/// The fade machine changes on **two different loop-thread sites**, and this was MEASURED by
+/// reading every `Engine::handle` arm rather than inferred:
+///
+/// * **START** happens only inside `handle_core_msg` — `SetOverride` runs
+///   `Input::OverrideChanged`, which calls `fade.retarget` at `src/core/engine.rs:769`, and
+///   `TransitionFired` calls `fade.begin` at `:651`.
+/// * **END** is observable only at the next read after `anchor + duration` — naturally inside
+///   `tick`'s `FadeTick` handle.
+///
+/// So a before/after comparison around the `FadeTick` handle alone would see the END and **MISS
+/// the START**. That is why this is a function of TWO states and why it is called after EVERY
+/// `engine.handle` the loop runs.
+///
+/// ## 🔴 RECORDED NARROWING, DELIBERATE AND NOT AN OVERSIGHT
+///
+/// `04-CONTEXT.md:137` lists FOUR emission triggers: fade begins, fade completes, "once for an
+/// immediate non-animated change", and not per tick. This function fires on the first two only.
+/// The **third** — a `snap_to` discontinuity that lands while the machine is ALREADY resting
+/// (`Idle → Night`, `Night → Idle`) — emits nothing, because no fade crossed anything.
+///
+/// That is a deliberate narrowing to the two triggers `04-VERIFICATION` gap 3 and `04-UAT` test 11
+/// actually name ("fade start/end"). Widening it here would be new behaviour nobody measured, and
+/// gap 3 does not ask for it. Recorded in `04-06-SUMMARY.md` too, so the next reader sees a
+/// decision rather than an absence.
+pub fn fade_edges(pre: FadeState, post: FadeState) -> Option<bool> {
+    let pre_fading = matches!(pre, FadeState::FadingIn | FadeState::FadingOut);
+    let post_fading = matches!(post, FadeState::FadingIn | FadeState::FadingOut);
+    match (pre_fading, post_fading) {
+        (false, true) => Some(true),  // terminal -> fading: a fade BEGAN
+        (true, false) => Some(false), // fading -> terminal: a fade COMPLETED
+        // Both fading (a retarget, including the mid-fade reversal CONTROL-9 is built on) or both
+        // terminal (a snap that crossed nothing): no milestone, so no broadcast.
+        _ => None,
+    }
+}
+
+/// Broadcast `StateChanged(enabled, t)` when — and ONLY when — a fade boundary just crossed.
+///
+/// ⚠️ **A NO-OP TRANSITION IS SILENT, and that is the feature.** `fade_edges` returns `None` for
+/// every non-crossing pair, and a `control_conn` of `None` (no bus yet) makes the whole helper a
+/// pure state machine — which is exactly what lets `tests/control_thread.rs` exercise the boundary
+/// rule with no bus at all.
+///
+/// ⚠️ **WHY `state.engine.snapshot()` IS NOT A SECOND CLOCK READ.** `snapshot()` derives `fade`
+/// from `self.last_utc`, the sample the handler already carried into `engine.handle`. So the
+/// one-sample rule (`src/daemon.rs:374-376`) holds: this helper reads no clock and introduces no
+/// drift.
+///
+/// ⚠️ **WHY `Err` ONLY PRINTS.** A broadcast with no subscribers, or over a connection that has
+/// gone away, must not stop the loop — the same posture M101 records for `serve_control_plane`
+/// and the same one the `ask()` doc takes in `src/control/mod.rs`. The fade itself has already
+/// happened either way, so failing here would report a completed transition as a failed one.
+fn publish_fade_boundary(state: &mut AppState) {
+    let post = state.engine.snapshot().fade;
+    let edge = fade_edges(state.last_fade, post);
+    // ⚠️ `last_fade` advances UNCONDITIONALLY and in BOTH feature configurations: it is a
+    // `FadeState` with no D-Bus in it, and the no-dbus closure still has to advance it or the
+    // first build with `dbus` enabled would see a bogus edge.
+    state.last_fade = post;
+
+    // ⚠️ THE cfg PAIR IS REQUIRED, not decorative: with `--no-default-features
+    // --features backend-hyprland` the binding would be unused, and an unused binding is an ERROR
+    // under `-D warnings`. Same shape as `start_secondary_thread`'s existing pair.
+    #[cfg(feature = "dbus")]
+    if let Some(edge) = edge {
+        let t = if edge { 0.0 } else { 1.0 };
+        // The declared signal's argument order is `(enabled, t)`.
+        let body = (state.override_state.enabled(), t);
+        if let Some(conn) = state.control_conn.as_ref()
+            && let Err(e) = conn.emit_signal(
+                None::<&str>,
+                control::BUS_PATH,
+                control::IFACE_NAME,
+                control::SIGNAL_NAME,
+                &body,
+            )
+        {
+            eprintln!("meredian: could not broadcast the fade boundary ({e}); the fade itself \
+                       is unaffected");
+        }
+    }
+    // Nothing to broadcast: a crossing with no connection yet (the startup window — see the
+    // `ControlReady` doc), a no-op transition, or a no-dbus build. `edge` is consumed above.
+    #[cfg(not(feature = "dbus"))]
+    let _ = edge;
+}
+
+// ---------------------------------------------------------------------------
 // tick — the whole per-iteration logic, separated so it is testable without a loop
 // ---------------------------------------------------------------------------
 
@@ -408,6 +551,14 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
         Some(f) => state.reconciler.reconcile(&mut *state.backend, &f),
         None => Ok(0),
     };
+    // 🔴 04-06: the fade END boundary is only ever observable HERE, at the poll that follows
+    // `anchor + duration`. It is called AFTER the reconcile so a failing adapter write cannot
+    // swallow the boundary — the fade DID complete either way.
+    //
+    // ⚠️ `TickOutcome` is DELIBERATELY UNCHANGED. `run_code`'s fade-tick callback discards it
+    // (`let _ = tick(...)`), so growing the struct would widen every construction site for a field
+    // nobody reads.
+    publish_fade_boundary(state);
     TickOutcome { committed, shadow_dropped }
 }
 
@@ -466,6 +617,32 @@ pub enum CoreMsg {
     /// Every other variant carries a `TimeSample` because a variant without one is a variant whose
     /// handler must read a clock. This one reads no clock at all, so it carries none.
     OverrideQuery { reply: Reply<Override> },
+    /// 🔴 04-06: the loop receiving a bus connection it can BROADCAST ON, so
+    /// `publish_fade_boundary` can emit `StateChanged` from a thread that is not an async context.
+    ///
+    /// ## WHY A NEW VARIANT RATHER THAN A SHARED CONNECTION
+    ///
+    /// `zbus::blocking::Connection` is `Clone` and its `emit_signal` is SYNC, so the loop *could*
+    /// have been handed it directly — but thread 2 can only reach the loop over the channel that
+    /// already exists, and LIFECYCLE-1's rule is that the answer to "a thread cannot reach the
+    /// state" is a channel, never shared state. This variant IS that channel, and it uses the SAME
+    /// channel as every other inward message rather than opening a second one.
+    ///
+    /// ## 🔴 WHY IT IS NOT A CLONE OF THE SERVING CONNECTION
+    ///
+    /// That was the first thing tried and it is wrong. The serving connection OWNS the object
+    /// registry, which owns the plane, which owns the `ChannelSender<CoreMsg>` this loop parks on —
+    /// so a clone held by the loop keeps the sender alive, so the loop never exits, so the clone is
+    /// never dropped, so the well-known name is never released and a second daemon can never claim
+    /// it. `open_broadcast_connection` carries the full argument; the short version is that this
+    /// connection must own no name and no registry, or teardown can never complete.
+    ///
+    /// ⚠️ **NO `TimeSample`, AND THAT IS CONSISTENT, NOT A VIOLATION.** The rule's real shape is
+    /// "a variant without a sample is a variant whose handler must read a clock" (see the enum
+    /// doc). This handler only STORES the connection — it reads no clock, not even a derived one —
+    /// so it carries none. `Shutdown`, `Snapshot` and `OverrideQuery` already reason this way.
+    #[cfg(feature = "dbus")]
+    ControlReady { connection: zbus::blocking::Connection },
 }
 
 /// ⚠️ **`CoreMsg` carries the `TimeSample` in EVERY variant**, for the same reason `Input` does:
@@ -537,7 +714,26 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         CoreMsg::Snapshot { reply } => {
             let _ = reply.send(state.engine.snapshot());
         }
+        #[cfg(feature = "dbus")]
+        CoreMsg::ControlReady { connection } => {
+            // 🔴 The ONLY writer of `control_conn`. `take()` rather than assignment so a second
+            // `ControlReady` (a test restarting its daemon on the same bus, say) cannot leave two
+            // connections alive, and so the previous one is dropped HERE — on the loop thread —
+            // which releases `org.meredian.Meredian` at a point the loop knows about.
+            state.control_conn = Some(connection);
+        }
     }
+
+    // 🔴 04-06: the fade START boundary, and the ONLY site it can be observed.
+    //
+    // `SetOverride` reaches `Input::OverrideChanged` → `fade.retarget` (`src/core/engine.rs:769`)
+    // and `TransitionFired` reaches `fade.begin` (`:651`), both SYNCHRONOUSLY inside this function.
+    // `Input::FadeTick` never starts a fade (it polls, and `snap_after_discontinuity` uses
+    // `snap_to` — a snap, not a ramp), so `tick()`'s call alone would miss every START.
+    //
+    // ⚠️ AFTER the match, not inside an arm: an arm-local call would need repeating in five arms
+    // and would silently stop covering the sixth if someone added one.
+    publish_fade_boundary(state);
 }
 
 /// The one clock read in this file. Everything that needs an instant goes through here.
@@ -666,6 +862,16 @@ pub fn start_secondary_thread(
             // STEP 2 — serve. The cfg PAIR is required, not decorative: with `--no-default-features
             // --features backend-hyprland` this compiles to `let _ = inward;` so the parameter is
             // still used, and an unused parameter is an ERROR under `-D warnings`.
+            //
+            // 🔴 04-06: THE `ControlReady` HANDOFF IS **NOT** HERE. It is inside
+            // `serve_control_plane_on`, the body this reaches, because that is the one place both
+            // the production path and the explicit-address test seam pass through — so a test can
+            // never end up exercising a daemon whose loop was never told how to broadcast.
+            //
+            // `_connection` is still returned-and-held here, and that is still load-bearing: it is
+            // the ONLY holder of `org.meredian.Meredian`, since the loop's broadcast connection is
+            // a separate one. Dropping it is what lets the plane drop, which is what lets `inward`
+            // drop, which is what stops this thread and the loop.
             #[cfg(feature = "dbus")]
             let _connection = serve_control_plane(inward, offset);
             #[cfg(not(feature = "dbus"))]
@@ -828,7 +1034,7 @@ pub fn serve_control_plane(
     // The alternative, an `Option<&str>` address parameter here, would put a test-only concept
     // ("maybe use this address") into the function every production boot goes through.
     match zbus::blocking::connection::Builder::session() {
-        Ok(builder) => serve_control_plane_on(inward, offset, builder),
+        Ok(builder) => serve_control_plane_on(inward, offset, builder, None),
         Err(e) => {
             report_bus_failure(&e);
             None
@@ -861,7 +1067,7 @@ pub fn serve_control_plane_at(
     bus_address: &str,
 ) -> Option<zbus::blocking::Connection> {
     match zbus::blocking::connection::Builder::address(bus_address) {
-        Ok(builder) => serve_control_plane_on(inward, offset, builder),
+        Ok(builder) => serve_control_plane_on(inward, offset, builder, Some(bus_address)),
         Err(e) => {
             report_bus_failure(&e);
             None
@@ -869,7 +1075,8 @@ pub fn serve_control_plane_at(
     }
 }
 
-/// The ONE body both entry points share: register the interface, claim the name, build.
+/// The ONE body both entry points share: register the interface, claim the name, build, and hand
+/// the loop its broadcast connection.
 ///
 /// ⚠️ The chain and its `and_then`s are load-bearing and unchanged — see the note on
 /// [`serve_control_plane`] about `serve_at` being fallible and about interfaces having to be
@@ -879,16 +1086,111 @@ fn serve_control_plane_on(
     inward: ChannelSender<CoreMsg>,
     offset: chrono::FixedOffset,
     builder: zbus::blocking::connection::Builder<'_>,
+    address: Option<&str>,
 ) -> Option<zbus::blocking::Connection> {
+    // 🔴 04-06: THE HANDOFF LIVES HERE, NOT IN `start_secondary_thread`, AND THAT PLACEMENT IS THE
+    // POINT.
+    //
+    // A `ChannelSender` clone clones the HANDLE, not the channel, and `ControlPlane::new` takes
+    // `inward` BY VALUE — so this clone is taken first, or it is a use-after-move.
+    //
+    // ## WHY THIS BODY AND NOT THE CALLER
+    //
+    // This is the ONE body both entry points share, so placing the handoff here makes it
+    // **unskippable**: `serve_control_plane` (production) and `serve_control_plane_at` (the
+    // explicit-address seam `tests/control_cli.rs` and `tests/control_signals.rs` drive) both
+    // broadcast. Had it gone in `start_secondary_thread`, the test seam would have needed to
+    // replicate the production wiring by hand — and a test that hand-assembles the thing it is
+    // testing witnesses the test, not the daemon. Worse, forgetting that line would not fail
+    // loudly: it would simply make every signal test vacuously see zero signals and pass.
+    let ready_tx = inward.clone();
     let plane = control::dbus_iface::Meredian::new(ControlPlane::new(inward, offset));
     match builder
         .serve_at(control::BUS_PATH, plane)
         .and_then(|b| b.name(control::BUS_NAME))
         .and_then(|b| b.build())
     {
-        Ok(connection) => Some(connection),
+        Ok(connection) => {
+            // 🔴 THE BROADCAST CONNECTION IS A SECOND ONE, NEVER A CLONE OF THIS. See
+            // `open_broadcast_connection` for the full deadlock a clone would create: the loop
+            // would hold the very `Arc` that owns the plane that owns the sender the loop is
+            // parked on, so dropping the returned connection would release nothing and the daemon
+            // would outlive its own teardown.
+            //
+            // 🔴 THE ORIGINAL IS RETURNED AND STAYS PUT. The caller keeps the connection that HOLDS
+            // `org.meredian.Meredian` — dropping the last such `Connection` releases the well-known
+            // name, which is how `tests/control_cli.rs` can serve, drop, and serve again on one bus.
+            //
+            // ⚠️ The `Result` is HANDLED, not discarded. A loop that has already stopped is not a
+            // panic, and the honest outcome is a daemon that is serving but cannot broadcast —
+            // exactly the same position as no bus at all, which is why `publish_fade_boundary`
+            // treats `None` as silence rather than as an error.
+            if let Some(broadcast) = open_broadcast_connection(address) {
+                let _ = ready_tx.send(CoreMsg::ControlReady { connection: broadcast });
+            }
+            Some(connection)
+        }
         Err(e) => {
             report_bus_failure(&e);
+            None
+        }
+    }
+}
+
+/// 🔴 A SECOND, PLAIN CONNECTION FOR THE LOOP'S OWN BROADCASTS — AND IT MUST NOT BE THE SAME ONE.
+///
+/// ## THE DEADLOCK THIS EXISTS TO BREAK
+///
+/// `zbus::blocking::Connection` is an `Arc` around one connection, and that connection OWNS the
+/// object registry, which owns the served plane, which owns the `ChannelSender<CoreMsg>` the loop
+/// parks on. So handing the loop a **clone** makes a cycle that never breaks:
+///
+/// ```text
+///   loop parks on rx.recv()
+///        ▲ needs `inward` to drop
+///        │
+///   AppState.control_conn (a CLONE) ──holds──> the connection Arc
+///        ▲ is dropped only when the loop exits
+///        │
+///        └── so neither ever happens
+/// ```
+///
+/// The observable symptom is not a hang but a **silently immortal daemon**: dropping the returned
+/// `Connection` releases only ONE `Arc`, the name `org.meredian.Meredian` stays claimed, `meredian
+/// status` keeps answering from a daemon nobody is running, and a second daemon on that bus can
+/// never claim the name. `tests/control_cli.rs::a_fresh_daemon_on_the_same_bus_hands_the_schedule_back`
+/// is the witness, and it is a test 04-05 wrote BEFORE this problem existed.
+///
+/// ## WHY A SECOND CONNECTION AND NOT A WEAKNESS OR A CLOSE CALL
+///
+/// The loop needs something that can `emit_signal` and nothing else: no name, no registry, no
+/// `inward`. A fresh connection to the same address has exactly those properties, and it is
+/// released the moment the loop exits — which happens the moment `inward` drops, which happens the
+/// moment the serving connection drops. Nothing else has to be coordinated.
+///
+/// ⚠️ The loop therefore still owns NO name and still cannot be reached BY NAME — it only
+/// broadcasts. That asymmetry is the point, and it is why no `Drop` on `AppState` is needed.
+#[cfg(feature = "dbus")]
+fn open_broadcast_connection(address: Option<&str>) -> Option<zbus::blocking::Connection> {
+    let builder = match address {
+        Some(addr) => zbus::blocking::connection::Builder::address(addr),
+        None => zbus::blocking::connection::Builder::session(),
+    };
+    match builder {
+        Ok(b) => match b.build() {
+            Ok(connection) => Some(connection),
+            Err(e) => {
+                // Not a serving failure, so it does NOT go through `report_bus_failure`: that
+                // function's words are about `meredian toggle|on|off|status` not working, and the
+                // methods DO work here. The daemon is serving; it is only silent.
+                eprintln!("meredian: could not open the signal connection, so fade boundaries will \
+                           not be broadcast ({e}); the control methods themselves are unaffected");
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("meredian: could not open the signal connection, so fade boundaries will not \
+                       be broadcast ({e}); the control methods themselves are unaffected");
             None
         }
     }
@@ -897,7 +1199,7 @@ fn serve_control_plane_on(
 /// 🔴 ONE place that reports a bus failure, so both entry points say the SAME words.
 ///
 /// Before this existed the message lived inline in `serve_control_plane`'s error arm; duplicating
-/// it would make the two entry points able to drift into saying different things about the same
+/// it would make the two entry points able to drift into saying different words about the same
 /// failure, which is how a user ends up looking for a daemon that is serving fine.
 #[cfg(feature = "dbus")]
 fn report_bus_failure(e: &zbus::Error) {

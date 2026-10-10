@@ -42,6 +42,7 @@ use calloop::channel::{self as cchan, Sender as ChannelSender};
 use meredian::adapters::fake::FakeBackend;
 use meredian::control::{self, ControlDispatch, Verb};
 use meredian::core::engine::{Engine, TimeSample};
+use meredian::core::fade::FadeState;
 use meredian::daemon::CoreMsg;
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{
@@ -70,6 +71,16 @@ fn anchor_utc() -> DateTime<Utc> {
 
 fn sample() -> TimeSample {
     TimeSample { utc_now: anchor_utc(), offset: offset(), monotonic_elapsed: None }
+}
+
+/// The same anchor, `by` later on the civil timeline.
+///
+/// 🔴 `TimeSample` has no `advanced_by`, and adding one to `src/core/` would be a THIRD edit to a
+/// file `04-CONTEXT.md`'s CORRECTION #4 does not permit. A test-local helper is the honest
+/// substitute: it constructs the same struct every other sample here constructs, so the fade
+/// machine cannot tell it from a real one.
+fn sample_after(by: Duration) -> TimeSample {
+    TimeSample { utc_now: anchor_utc() + by, offset: offset(), monotonic_elapsed: None }
 }
 
 /// A REAL loop, minus the `EventLoop`.
@@ -442,9 +453,207 @@ fn a_missing_session_bus_is_not_fatal() {
 }
 
 
-/// 🔴 P1: `AppState.override_state` has EXACTLY ONE WRITER, and a second would be a bug the
-/// other tests cannot see.
+// ---------------------------------------------------------------------------
+// 04-06 — CONTROL-2's signal clause: the fade-boundary rule, PURE, no bus
+// ---------------------------------------------------------------------------
+
+/// 🔴 THE BOUNDARY TABLE, AS A TEST, WITH NO BUS ANYWHERE.
 ///
+/// `fade_edges` is the whole of 04-06's boundary decision, and a rule that is only witnessed live
+/// is a rule whose off-by-one nobody notices until a fade is running. Every row is enumerated from
+/// the four `FadeState` variants rather than restated, so a new variant cannot be added without
+/// this test's own row count changing — the same construction `tests/control_interface.rs` uses for
+/// the override matrix, and for the same reason.
+///
+/// ⚠️ `idle_to_night_via_a_snap_is_NOT_an_edge` is the row the plan asked to be READ rather than
+/// GUESSED. `snap_after_discontinuity` (`src/core/engine.rs:863`) calls `fade.snap_to`, which
+/// clears the anchor — so a snap FROM a fading state lands `fading → terminal` and IS an END,
+/// while a snap from an already-resting machine lands `Idle → Night` and crosses nothing. Both rows
+/// are below, and they are the pair that distinguishes "an edge" from "a change".
+#[test]
+fn fade_edges_classifies_every_crossing_and_no_crossing() {
+    use meredian::core::fade::FadeState::{FadingIn, FadingOut, Idle, Night};
+
+    // (pre, post, expected). `None` = no milestone, so no broadcast.
+    let rows: &[(FadeState, FadeState, Option<bool>)] = &[
+        // 🔴 STARTS: a terminal machine that has begun to move.
+        (Idle, FadingOut, Some(true)),
+        (Night, FadingIn, Some(true)),
+        (Idle, FadingIn, Some(true)),
+        (Night, FadingOut, Some(true)),
+        // 🔴 ENDS: a ramp that has arrived.
+        (FadingOut, Idle, Some(false)),
+        (FadingIn, Night, Some(false)),
+        (FadingOut, Night, Some(false)),
+        (FadingIn, Idle, Some(false)),
+        // 🔴 A MID-FADE RETARGET IS NOT A BOUNDARY, and this row is why the count is never
+        // per-frame: CONTROL-9's "two rapid toggles reverse smoothly" retargets FadingOut →
+        // FadingIn, which must NOT produce a start OR an end.
+        (FadingOut, FadingIn, None),
+        (FadingIn, FadingOut, None),
+        (FadingIn, FadingIn, None),
+        (FadingOut, FadingOut, None),
+        // 🔴 A SNAP FROM AN ALREADY-RESTING MACHINE crosses nothing.
+        (Idle, Night, None),
+        (Night, Idle, None),
+        // And the identity, which is what a STATIONARY 20 Hz fade tick produces every frame.
+        (Idle, Idle, None),
+        (Night, Night, None),
+    ];
+
+    let mut starts = 0;
+    let mut ends = 0;
+    for (pre, post, want) in rows {
+        let got = daemon::fade_edges(*pre, *post);
+        assert_eq!(
+            got, *want,
+            "🔴 the boundary rule is wrong for {pre:?} -> {post:?}. A client interpolating from \
+             `StateChanged` must be told when a fade BEGINS and when it COMPLETES, and told nothing \
+             in between — a wrong row here is either a missing broadcast or a per-frame flood."
+        );
+        match got {
+            Some(true) => starts += 1,
+            Some(false) => ends += 1,
+            None => {}
+        }
+    }
+
+    // 🔴 THE COUNT PINS, not just the rows: a table that lost its START rows would still pass a
+    // row-by-row loop that simply no longer iterates them.
+    assert_eq!(starts, 4, "🔴 four rows must begin a fade; got {starts}");
+    assert_eq!(ends, 4, "🔴 four rows must complete a fade; got {ends}");
+}
+
+/// 🔴 THE BOUNDARY IS OBSERVED AT EXACTLY TWO PLACES, AND ONE OF THEM IS NOT `tick()`.
+///
+/// This is the structural half of the claim, and it is the reason `fade_edges` takes TWO states
+/// rather than watching `Fading*`. A fade STARTS synchronously inside `handle_core_msg`
+/// (`SetOverride` → `Input::OverrideChanged` → `fade.retarget` at `src/core/engine.rs:769`; and
+/// `TransitionFired` → `fade.begin` at `:651`) and only COMPLETES across a `tick()`. An
+/// implementation that checked boundaries in `tick()` alone would see every END and miss every
+/// START — and it would still look correct on a test that only ever drove `tick`.
+///
+/// So this drives the REAL `handle_core_msg` against a STACK-ALLOCATED `AppState` and reads
+/// `state.last_fade` directly, which is the only place the boundary decision is observable at
+/// all. `control_conn` is `None` here, which makes `publish_fade_boundary` a PURE STATE MACHINE in
+/// this file: the bus carries the result, it never decides the edge.
+#[test]
+fn the_fade_boundary_advances_at_the_set_override_pump_and_not_on_steady_ticks() {
+    let mut state = AppState::new(
+        Engine::new(core_config()),
+        Box::new(FakeBackend::mirrored(&[("DP-1", None)])),
+        Duration::seconds(1800),
+    );
+
+    // 🔴 SEEDED, NOT DEFAULTED: `AppState::new` reads `engine.snapshot().fade` once. If it did
+    // not, the very first real transition would be compared against a value the machine never
+    // held and the first boundary would be a false positive.
+    assert_eq!(
+        state.last_fade, FadeState::Idle,
+        "🔴 a fresh state must seed `last_fade` from the engine's own derived fade state, or every \
+         daemon's first fade reports a boundary that never crossed anything"
+    );
+
+    // 🔴 THE PUMP — the START site. `off` from `None` retargets, and `handle_core_msg`'s tail
+    // must advance `last_fade` to the fading state it just produced.
+    let (rtx, rrx) = oneshot();
+    daemon::handle_core_msg(
+        &mut state,
+        CoreMsg::SetOverride { verb: Verb::Off, arg: None, observed: sample(), reply: rtx },
+    );
+    assert_eq!(
+        rrx.recv_timeout(patience()).expect("the handler must answer"),
+        control::Override::OffForNow,
+        "the setup `off` must land on off-for-now"
+    );
+    let after_pump = state.last_fade;
+    assert_eq!(
+        after_pump, FadeState::FadingOut,
+        "🔴 the START boundary is only reachable through `handle_core_msg`, because that is where \
+         `fade.retarget` runs. If `last_fade` is still `Idle` after the override was applied, the \
+         START broadcast never happens — which is the 04-UAT test-11 defect in its new form."
+    );
+
+    // 🔴 AND THE LOAD-BEARING HALF: steady 20 Hz ticks must NOT advance the boundary. The fade is
+    // in flight, so every one of these is the same crossing-free pair (`FadingOut → FadingOut`),
+    // and a helper that emitted per frame would show up here as a moving `last_fade`.
+    //
+    // `TickOutcome` is deliberately unchanged by 04-06 — `run_code` discards it — so there is no
+    // new field to read, and the evidence is the FIELD that does exist. Twelve ticks at the real
+    // 20 Hz cadence is a fade spanning >=10 ticks, which is the window Task 3's live witness uses.
+    for i in 1..=12 {
+        let ticked = sample_after(Duration::milliseconds(50 * i));
+        let _ = daemon::tick(&mut state, ticked);
+        assert_eq!(
+            state.last_fade, after_pump,
+            "🔴 tick #{i} moved the fade boundary while a fade was still in flight. At 20 Hz this is \
+             exactly the per-frame flood 04-CONTEXT's emission policy forbids: a 1 s fade would \
+             become 20 broadcasts instead of 2."
+        );
+    }
+
+    // 🔴 THE PLANTED NEGATIVE, so the loop above is not vacuous: once the fade is COMPLETE the
+    // next tick MUST cross back to terminal, and that is the END boundary.
+    //
+    // The 1800 s fade does not complete in a test, so it is driven to its end by handing the
+    // engine a sample past `anchor + duration` — the same read a real wall-clock would produce.
+    let long_past = sample_after(Duration::seconds(3600));
+    let _ = daemon::tick(&mut state, long_past);
+    assert_eq!(
+        state.last_fade,
+        FadeState::Idle,
+        "🔴 once `anchor + duration` has passed the machine is terminal again, so `last_fade` must \
+         have followed it. If it did not, the END boundary is never detected and a client that \
+         started an interpolation would wait forever."
+    );
+}
+
+/// 🔴 THE BOUNDARY RULE SURVIVES THE SOURCE IT LIVES IN.
+///
+/// A pure function can be deleted, renamed, or reduced to a constant `None`, and every row above
+/// would then fail — but a rule with no witness at the CALL SITE can also be silently bypassed by
+/// removing one of its two call sites, which no unit test of `fade_edges` can see. So the two call
+/// sites are counted in the source, by name.
+///
+/// ⚠️ The needles are ASSEMBLED AT RUNTIME so this file's prose cannot satisfy its own count. That
+/// is not a stylistic choice: `daemon_lifecycle.rs` records that a needle matching only the
+/// negative test's own explanation proves nothing, and this project has been bitten by it enough
+/// times that the pattern is now the default.
+#[test]
+fn the_boundary_rule_is_called_from_both_loop_thread_sites() {
+    let daemon_rs = include_str!("../src/daemon.rs");
+    let call = format!("publish_fade_{}", "boundary(state);");
+
+    let sites = daemon_rs.lines().filter(|l| l.trim() == call).count();
+    assert_eq!(
+        sites, 2,
+        "🔴 `publish_fade_boundary` must be called from EXACTLY TWO loop-thread sites: the tail of \
+         `handle_core_msg` (where a fade STARTS) and the tail of `tick` (where one ENDS). Found \
+         {sites}. One call site means one class of boundary is silently never broadcast; three \
+         means a boundary is emitted twice."
+    );
+
+    // The pure rule itself must still exist under the name the callers use.
+    assert!(
+        daemon_rs.contains(&format!("pub fn fade_{}", "edges")),
+        "🔴 `fade_edges` has been renamed or removed. If the rule genuinely moved, this test is the \
+         wrong witness — but it must not be deleted silently, because every row above names it."
+    );
+
+    // 🔴 THE PLANTED POSITIVE. Without it the count above could pass because the needle matches
+    // nothing at all — the exact defect that has produced 15 unfailable checks in this project.
+    let planted = daemon_rs.replace(&call, &format!("    {call}\n    {call}"));
+    let planted_sites = planted.lines().filter(|l| l.trim() == call).count();
+    assert_eq!(
+        planted_sites, 4,
+        "🔴 the scanner is blind: two extra call sites planted beside the real ones were counted \
+         as {planted_sites}, not 4, so the two-site assertion above is vacuous."
+    );
+}
+
+
+/// 🔴 P1: `AppState.override_state` has EXACTLY ONE WRITER, and a second would be a bug the
+/// other tests cannot see.///
 /// ⚠️ THE NEEDLE IS SCOPED TO `state.override_state = `, NOT the bare `override_state = `. The bare
 /// needle reports TWO hits today — `src/daemon.rs:480` (`AppState`) and `src/core/engine.rs:761`
 /// (`self.override_state`, which is a *different* field on a *different* struct, the Engine's).
