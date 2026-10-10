@@ -70,6 +70,36 @@ pub struct ConfigFile {
     pub fade: FadeSection,
     #[serde(default)]
     pub outputs: OutputsSection,
+    /// 🔴 LOCATION-4's two acquisition-side thresholds. **PARSE-ONLY**, like every section here: they
+    /// are validated at deserialise time and then carried by [`LocationSection`], because the values
+    /// that reach the gate are sampled ONCE at startup and never re-read.
+    #[serde(default)]
+    pub location: LocationSection,
+}
+
+/// 🔴 **LOCATION-4's `[location]` TABLE — ACQUISITION THRESHOLDS, NOT SCHEDULE COORDINATES.**
+///
+/// Both fields are `Option`, and `None` means "absent", which resolves to
+/// [`crate::location::DEFAULT_MAX_ACCURACY_M`] / [`crate::location::DEFAULT_MAX_JUMP_M`] at the
+/// hand-off. That two-step is deliberate: an absent key must mean the requirement's DEFAULT rather
+/// than a value baked into the TOML layer, so changing the default is a change to one constant and not
+/// a silent redefinition of what an omitted key parses as.
+///
+/// ⚠️ **NO `lat` / `lon` HERE, AND THE DEFERRED `BadCoordinates` VARIANT BELOW IS WHY.** Phase 1's
+/// schema has no `location` section at all — STATE.md [Order] settles that the manual schedule ships a
+/// full phase before GeoClue — and out-of-range coordinates are a location-*acquisition* concern that
+/// belongs with the gate, not with the schedule. 05-04 adds the coordinates and rewrites the
+/// `ConfigError::BadCoordinates` note; this plan adds only the thresholds, so that note's wording is
+/// left intact.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationSection {
+    /// METRES. `None` ⇒ [`crate::location::DEFAULT_MAX_ACCURACY_M`] (the requirement's 50 km).
+    #[serde(default, deserialize_with = "de_max_accuracy_m")]
+    pub max_accuracy_m: Option<f64>,
+    /// METRES. `None` ⇒ [`crate::location::DEFAULT_MAX_JUMP_M`] (the requirement's 100 km).
+    #[serde(default, deserialize_with = "de_max_jump_m")]
+    pub max_jump_m: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -300,6 +330,36 @@ fn de_hhmm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NaiveTime>, 
         .map_err(|_| D::Error::custom(format!("expected HH:MM 24-hour wall clock, got {s:?}")))
 }
 
+/// 🔴 **ONE RULE, TWO KEYS — SO EACH KEY'S MESSAGE NAMES ITS OWN KEY.** This is `de_hhmm`'s house
+/// style carried one step further, and the extra step is forced by the thing `de_hhmm`'s own note
+/// records: `toml` 1.1 renders the snippet and the serde line but does **NOT** prefix the offending
+/// field with its table path. A single generic "must be >= 0" message would therefore leave the user
+/// with a rule and no key — and CORE-14's contract is "rejected with a **specific** message".
+#[allow(clippy::needless_pass_by_value)] // the value is read out of `d` by value, like `de_hhmm`'s
+fn non_negative_metres<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    key: &str,
+) -> Result<Option<f64>, D::Error> {
+    let Some(got) = Option::<f64>::deserialize(d)? else {
+        return Ok(None);
+    };
+    if !got.is_finite() || got < 0.0 {
+        return Err(D::Error::custom(format!(
+            "[location] {key} = {got} must be a finite number of metres >= 0: a negative or \
+             non-finite sanity threshold would reject every fix, which is never what the key is for"
+        )));
+    }
+    Ok(Some(got))
+}
+
+fn de_max_accuracy_m<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    non_negative_metres(d, "max_accuracy_m")
+}
+
+fn de_max_jump_m<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    non_negative_metres(d, "max_jump_m")
+}
+
 // ---------------------------------------------------------------------------
 // Errors. CORE-14: "rejected with a specific message" — so every `Display` names
 // the offending value AND the rule it broke.
@@ -314,6 +374,13 @@ fn de_hhmm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NaiveTime>, 
 /// concern, and `sunrise::Coordinates::new` returns `Option`, so the check belongs in
 /// Phase 5 where the location is obtained. Its absence here is a decision, not an
 /// oversight.
+///
+/// ⚠️ **05-02 HAS NOW ADDED THE `[location]` TABLE, AND THIS NOTE IS STILL CORRECT.** What landed is
+/// the two ACQUISITION-SIDE sanity THRESHOLDS (`max_accuracy_m`, `max_jump_m`), validated at
+/// deserialise time by `non_negative_metres`; `lat`/`lon` are still absent and still are 05-04's, so
+/// the "no `BadCoordinates` yet" half of this note stands unchanged. What is no longer true is the
+/// first sentence's premise — the schema does have a `location` section — so a reader is told here
+/// rather than left to infer it from the struct.
 #[derive(Debug)]
 pub enum ConfigError {
     Read {

@@ -141,6 +141,201 @@ pub struct PumpReport {
     pub dropped: usize,
     /// A path arrived and could not be read. One unreadable path must not end the thread.
     pub read_failures: usize,
+    /// 🔴 **LOCATION-4's COUNT, AND IT IS VERDICT-BLIND ON PURPOSE.** The per-verdict detail lives on
+    /// [`Gate`] — every variant of [`GateVerdict`] carries the numbers it rejected on, because
+    /// LOCATION-7's status block must eventually say *why* in words and a rejection that has thrown its
+    /// measurement away cannot. Here the pump only counts what it WITHHELD, because that is the claim
+    /// this counter can actually make: N fixes were read and N were not passed inward.
+    pub rejected: usize,
+}
+
+// ---------------------------------------------------------------------------
+// LOCATION-4 — the sanity gates. PURE: no bus, no thread, no clock, no I/O.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE SPHERE RADIUS THE GATE'S DISTANCES ARE MEASURED WITH — 6 371 008.8 m, NOT 6 371 000.**
+///
+/// The IUGG mean radius R₁ is 6 371 008.8 m; `05-RESEARCH.md`'s Q-E table measured London→Paris as
+/// 343.6 km and London→Oxford as 82.6 km with exactly this constant, and
+/// `tests/location_gates.rs::great_circle_matches_the_measured_table` asserts both. Spelling the
+/// rounded 6 371 000 instead would make the fixture and the function disagree in the fifth significant
+/// figure — which is a discrepancy nobody would notice and which would make the table a lie by
+/// rounding.
+pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
+
+/// The great-circle distance between two coordinates, in METRES.
+///
+/// 🔴 **HAVERSINE, NOT THE SPHERICAL LAW OF COSINES.** The law of cosines is one fewer transcendental
+/// per call, but it loses precision catastrophically for the SHORT distances this gate cares about —
+/// London→Oxford is 82.6 km out of a 6 371 km radius, and the law of cosines rounds `1 - cos(dθ)`
+/// towards zero there, which is exactly where a 100 km jump threshold must not be mushy. The haversine
+/// form never takes that difference, so the short-distance arm keeps its accuracy.
+///
+/// ⚠️ **ANGLES ARE RADIANS.** The public signature is degrees because GeoClue2's `Latitude`/`Longitude`
+/// are degrees and every caller in this file already holds degrees; converting here means no caller
+/// can forget to. NaN in, NaN out: the gate's non-finite arm rejects before this ever sees a NaN.
+pub fn great_circle_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (phi1, phi2) = (lat1.to_radians(), lat2.to_radians());
+    let d_phi = (lat2 - lat1).to_radians();
+    let d_lambda = (lon2 - lon1).to_radians();
+    let h =
+        (d_phi / 2.0).sin().powi(2) + phi1.cos() * phi2.cos() * (d_lambda / 2.0).sin().powi(2);
+    // `asin(sqrt(h))`, not `atan2(sqrt(h), sqrt(1 - h))`: the haversine keeps `h` in [0, 1] up to
+    // rounding, and `asin` of the square root is the form that stays accurate near h = 0.
+    2.0 * EARTH_RADIUS_M * h.sqrt().clamp(0.0, 1.0).asin()
+}
+
+/// Where a fix came from — D6's provenance, and the answer to "should `status` trust this?".
+///
+/// ⚠️ **`Config` and `Cache` ARE 05-04's PRODUCERS, not this plan's.** They exist now so the enum is
+/// the full vocabulary rather than a one-variant type that a later plan has to break, and so D6's
+/// `status` consumer can already say "geoclue" honestly instead of printing a hardcoded string it would
+/// later have to un-claim. `Geoclue` is the only variant 05-02 constructs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixSource {
+    /// Read live from GeoClue2 on this thread. The only source the location thread produces.
+    Geoclue,
+    /// Read once from `[location]` in the config file, before any provider answered (05-04).
+    Config,
+    /// Served from the on-disk last-known-fix cache, because no provider answered (05-04).
+    Cache,
+}
+
+/// 🔴 **D6's PAYLOAD: what the source layer knows about a fix BEYOND its coordinates.**
+///
+/// ⚠️ **`src/core/solar::Location` STAYS `{ lat, lon }` AND `src/core/` IS UNTOUCHED.** That struct is
+/// Phase 1's, its module map is frozen, and the solar maths needs nothing else — but LOCATION-4's
+/// gates, LOCATION-7's status block and LOCATION-8's movement threshold all need to know how GOOD a fix
+/// was and HOW OLD it is, and a `CoreMsg` that carried only `{ lat, lon }` could not tell the loop
+/// anything honest about its own inputs. So the quality travels beside the location, in this
+/// source-layer type, rather than by widening a frozen core struct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocationQuality {
+    pub source: FixSource,
+    /// METRES. GeoClue2's `Accuracy` verbatim — never a re-derived or smoothed figure.
+    pub accuracy_m: f64,
+    /// The fix's OWN `Timestamp` as it came off the wire, `(seconds, microseconds)`.
+    pub timestamp: (u64, u64),
+}
+
+/// 🔴 **LOCATION-4's VERDICT, AND EVERY REJECTION CARRIES ITS NUMBERS.**
+///
+/// That is the whole reason this is an enum with payloads rather than a `bool`: LOCATION-7 requires
+/// `status` to be able to say WHY a fix was dropped, and a rejection that has discarded its
+/// measurement cannot be explained in words — it can only be counted. `RejectAccuracy` names the
+/// accuracy and the ceiling, `RejectJump` the measured distance and the ceiling, and
+/// `RejectOutOfOrder` both timestamps, so a diagnostic built on this type is derived rather than
+/// guessed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GateVerdict {
+    Accept,
+    RejectAccuracy { accuracy_m: f64, max_m: f64 },
+    /// `(0, 0)` exactly — the Null Island sentinel. See [`Gate::check`].
+    RejectNullIsland,
+    RejectJump { distance_m: f64, max_m: f64 },
+    RejectOutOfOrder { got: (u64, u64), last: (u64, u64) },
+}
+
+/// 🔴 **LOCATION-4's THRESHOLDS, AS NAMED CONSTANTS RATHER THAN INLINE LITERALS.**
+///
+/// `.planning/REQUIREMENTS.md` states them as "default 50 km" and "default 100 km", and
+/// `tests/location_gates.rs::defaults_are_the_requirements_numbers` asserts these two values against
+/// the requirement's own numbers. They are `pub` so `[location]`'s defaults and the gate's defaults
+/// cannot drift apart.
+pub const DEFAULT_MAX_ACCURACY_M: f64 = 50_000.0;
+pub const DEFAULT_MAX_JUMP_M: f64 = 100_000.0;
+
+/// 🔴 **LOCATION-4'S GATE, AND IT IS PURE STATE: TWO NUMBERS AND THE LAST ACCEPTED FIX.**
+///
+/// It holds no bus, no thread, no clock and no connection, which is what makes every rule below
+/// testable with no `dbus-daemon` at all — the same reason `pump` takes its read as a parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gate {
+    max_accuracy_m: f64,
+    max_jump_m: f64,
+    /// The reference for BOTH the jump arm and the ordering arm — and it is updated ONLY on
+    /// [`GateVerdict::Accept`]. See [`Gate::check`].
+    last: Option<Fix>,
+}
+
+impl Gate {
+    pub fn new(max_accuracy_m: f64, max_jump_m: f64) -> Self {
+        Self {
+            max_accuracy_m,
+            max_jump_m,
+            last: None,
+        }
+    }
+
+    /// 🔴 **THE FOUR RULES, IN THIS ORDER, AND THE ORDER IS THE ARGUMENT.**
+    ///
+    /// The order runs cheapest-and-most-catastrophic first, so a fix that is unusable for several
+    /// reasons is reported for the one that makes the rest meaningless:
+    ///
+    /// 1. **accuracy (and non-finite)** — a 60 km-accuracy fix is garbage *wherever* it points, so
+    ///    judging its position would be spending a measurement on a number that is already void.
+    /// 2. **`(0, 0)`** — the Null Island sentinel. This is an EXACT zero comparison, not an epsilon
+    ///    one: the requirement names `(0, 0)`, and the planted positive in
+    ///    `null_island_is_rejected_even_with_good_accuracy` is `(0.0, 0.0001)` ACCEPTING, which is what
+    ///    distinguishes the sentinel from "near the Gulf of Guinea". An epsilon here would silently
+    ///    reject a real fix somewhere off the west coast of Africa.
+    /// 3. **jump** — only meaningful once a reference exists, so the FIRST fix is exempt, exactly as
+    ///    LOCATION-4's text says ("unless it is the first fix").
+    /// 4. **ordering** — also relative to the reference. A tag EQUAL to the last accepted one is
+    ///    rejected too: "out-of-order updates are ignored" and re-accepting an identical `tt` would be
+    ///    re-accepting the same fix, which would move the jump reference without any new observation.
+    #[must_use]
+    pub fn check(&mut self, fix: &Fix) -> GateVerdict {
+        // ARM 1 — accuracy, WITH THE NON-FINITE GUARD FOLDED IN.
+        //
+        // ⚠️ `NaN > x` is `false`, so a NaN accuracy would sail PAST a bare `>` and be ACCEPTED by
+        // every other arm — the gate's one failure mode that turns a broken provider into a confident
+        // schedule. Non-finite is therefore rejected here, in the arm that already measures accuracy,
+        // because that is what a non-finite accuracy IS. `lat`/`lon` are checked for the same reason:
+        // they reach `great_circle_m`, and a NaN there poisons every later comparison.
+        if !fix.lat.is_finite()
+            || !fix.lon.is_finite()
+            || !fix.accuracy_m.is_finite()
+            || fix.accuracy_m > self.max_accuracy_m
+        {
+            return GateVerdict::RejectAccuracy {
+                accuracy_m: fix.accuracy_m,
+                max_m: self.max_accuracy_m,
+            };
+        }
+
+        // ARM 2 — the Null Island sentinel. EXACT zero, and the doc above says why.
+        if fix.lat == 0.0 && fix.lon == 0.0 {
+            return GateVerdict::RejectNullIsland;
+        }
+
+        // ARMS 3 and 4 — both relative to the last ACCEPTED fix, so both are inside the same `if let`
+        // and both are skipped for the first fix.
+        if let Some(last) = self.last {
+            let distance_m = great_circle_m(last.lat, last.lon, fix.lat, fix.lon);
+            if distance_m > self.max_jump_m {
+                return GateVerdict::RejectJump {
+                    distance_m,
+                    max_m: self.max_jump_m,
+                };
+            }
+            if fix.timestamp <= last.timestamp {
+                return GateVerdict::RejectOutOfOrder {
+                    got: fix.timestamp,
+                    last: last.timestamp,
+                };
+            }
+        }
+
+        // 🔴 **`last` IS ADVANCED HERE AND NOWHERE ELSE.** This single line is the difference between a
+        // GATE and a DRIFT. A rejected fix must move NEITHER the jump reference NOR the ordering
+        // watermark: if a bad 60 km-accuracy fix in Paris advanced `last`, then the next perfectly good
+        // fix in Oxford would be judged 411 km away from Paris and rejected for a jump that never
+        // happened. `tests/location_gates.rs::a_rejected_fix_does_not_move_the_gate_reference` is that
+        // mutation's tombstone.
+        self.last = Some(*fix);
+        GateVerdict::Accept
+    }
 }
 
 // ---------------------------------------------------------------------------
