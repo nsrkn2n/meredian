@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use meredian::adapters::fake::FakeBackend;
+use meredian::backend::CtmBackend;
 use meredian::daemon;
 use meredian::core::engine::{Input, TimeSample};
 use meredian::core::mat3::ColorDomain;
@@ -584,7 +585,9 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
         progress: 0.5,
     };
     let mut reconciler = meredian::reconcile::Reconciler::s24_8();
-    reconciler.reconcile(&mut backend, &frame).expect("a LinearLight frame is appliable");
+    // 06-06: no selection here — the full live list is the all-selected case.
+    let all: Vec<u32> = backend.outputs().iter().map(|o| o.registry_name).collect();
+    reconciler.reconcile(&mut backend, &frame, &all).expect("a LinearLight frame is appliable");
     backend.flush();
 
     assert_eq!(backend.commits().len(), 1, "the first frame after a mid-fade restart commits once");

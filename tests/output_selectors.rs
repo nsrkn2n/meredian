@@ -61,8 +61,16 @@ impl CtmBackend for StubBackend {
     fn outputs(&self) -> &[OutputInfo] {
         &self.outputs
     }
-    fn apply(&mut self, _frame: &Frame) -> Result<(), AdapterError> {
+    /// 06-06 / OUTPUTS-1: the per-output seam. This stub records no commits, so the selection
+    /// has no observable effect here.
+    fn apply_selection(&mut self, _frame: &Frame, _selected: &[u32]) -> Result<(), AdapterError> {
         Ok(())
+    }
+    /// The all-selected case delegates over this stub's own list, so the two agree by
+    /// construction (the trait's own requirement).
+    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+        let all: Vec<u32> = self.outputs.iter().map(|o| o.registry_name).collect();
+        self.apply_selection(frame, &all)
     }
     fn events(&mut self) -> std::sync::mpsc::Receiver<BackendEvent> {
         self.events_rx.take().unwrap_or_else(|| {

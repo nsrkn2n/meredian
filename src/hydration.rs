@@ -228,7 +228,11 @@ pub fn hydrate(
     // an `f64` for equality is sound here.
     assert_eq!(identity.progress, 0.0, "the startup frame must report progress 0.0");
     let mut reconciler = Reconciler::s24_8();
-    let committed = reconciler.reconcile(backend, &identity).map_err(HydrationError::Backend)?;
+    // 06-06: hydration has NO selection, and passing the full live list keeps it the
+    // all-selected case rather than a special one (for an identity frame the complement rule
+    // would write the same payloads anyway, but one rule beats two).
+    let all: Vec<u32> = outputs.iter().map(|o| o.registry_name).collect();
+    let committed = reconciler.reconcile(backend, &identity, &all).map_err(HydrationError::Backend)?;
     sink.step(STEP_IDENTITY, HYDRATION_LABELS[3], format!("outputs={} committed={}", outputs.len(), committed));
 
     // 5. SCHEDULE. Read back out of the engine rather than recomputed: the engine owns the schedule and

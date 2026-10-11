@@ -28,10 +28,11 @@
 //! `AppState` — the same shape `tests/daemon_lifecycle.rs`'s destroyer counter uses, and the
 //! prohibition that test enforces is about the daemon's own state.
 //!
-//! ⚠️ `WitnessBackend::apply` records the commit immediately (one `Commit` per `apply`), where
-//! `FakeBackend` defers until `flush`. That is not a contract difference: the real adapter
-//! issues its single `commit` at the end of `apply`, and this file drives the production path
-//! (`daemon::tick`), which has no way to call `flush` on a boxed backend.
+//! ⚠️ `WitnessBackend::apply_selection` records the commit immediately (one `Commit` per
+//! `apply_selection`), where `FakeBackend` defers until `flush`. That is not a contract
+//! difference: the real adapter issues its single `commit` at the end of `apply_selection`, and
+//! this file drives the production path (`daemon::tick`), which has no way to call `flush` on a
+//! boxed backend.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -115,21 +116,34 @@ impl CtmBackend for WitnessBackend {
         &self.outputs
     }
 
-    /// BACKEND-6's contract, honoured exactly as the real adapter honours it: refuse a
-    /// gamma-encoded frame (P-11), then write EVERY live output, ascending, one payload.
-    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+    /// BACKEND-6's contract + 06-06 / OUTPUTS-1's seam, honoured exactly as the real adapter
+    /// honours it: refuse a gamma-encoded frame (P-11), then write EVERY live output, ascending,
+    /// with the frame's payload for the selected outputs and IDENTITY for the complement.
+    fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError> {
         if frame.domain != ColorDomain::LinearLight {
             return Err(AdapterError::UnsupportedDomain { got: frame.domain });
         }
         let payload = S24_8.encode(&frame.matrix);
-        let writes: Vec<(u32, [i32; 9])> =
-            self.outputs.iter().map(|o| (o.registry_name, payload)).collect();
+        let identity = S24_8.encode(&Mat3::IDENTITY);
+        let writes: Vec<(u32, [i32; 9])> = self
+            .outputs
+            .iter()
+            .map(|o| {
+                (o.registry_name, if selected.contains(&o.registry_name) { payload } else { identity })
+            })
+            .collect();
         self.record
             .lock()
             .expect("the record mutex is never poisoned")
             .commits
             .push(Commit { writes });
         Ok(())
+    }
+
+    /// The named all-selected case: every live output receives the frame's payload.
+    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+        let all: Vec<u32> = self.outputs.iter().map(|o| o.registry_name).collect();
+        self.apply_selection(frame, &all)
     }
 
     fn events(&mut self) -> Receiver<BackendEvent> {

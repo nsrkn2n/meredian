@@ -254,7 +254,21 @@ pub trait CtmBackend {
     /// The outputs currently known to this backend.
     fn outputs(&self) -> &[OutputInfo];
 
-    /// Apply one frame to every live output.
+    /// 🔴 **06-06 / OUTPUTS-1: THE PER-OUTPUT WRITE SEAM.** Apply one frame to the SELECTED
+    /// live outputs, and the IDENTITY matrix to every other live output, inside ONE commit.
+    ///
+    /// `selected` holds `wl_registry` global names (the only handle the adapter holds). Every
+    /// live output is WRITTEN — the complement receives identity, never omission — because
+    /// Hyprland's `commit` resets any output not set in a frame to identity (BACKEND-6): an
+    /// omitted output is not left alone, it is reset. A name in `selected` that is not live is
+    /// IGNORED: the write set is the adapter's live enumeration, read at call time, never the
+    /// selection. `apply_selection(frame, &[])` therefore writes identity to every live output.
+    fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError>;
+
+    /// Apply one frame to every live output — the named all-selected case:
+    /// [`CtmBackend::apply_selection`] with every live output, kept so callers that mean "tint
+    /// everything" (the probe's self-test) do not build a list themselves. The two must agree:
+    /// each implementation delegates one to the other.
     ///
     /// Returns `Result` because BACKEND-1 spells out the parameters and the return type of
     /// `probe`/`verify` but says nothing about `apply`'s — so this is *unspecified* rather

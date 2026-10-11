@@ -753,7 +753,8 @@ impl CtmBackend for HyprlandBackend {
         &self.info
     }
 
-    /// BACKEND-4 + BACKEND-5 + BACKEND-6: write every live output, then commit **once**.
+    /// BACKEND-4 + BACKEND-5 + BACKEND-6 + 06-06 / OUTPUTS-1: write the SELECTED live outputs
+    /// with the frame's target and EVERY OTHER live output with identity, then commit **once**.
     ///
     /// # BACKEND-6 IS NOT DEFENSIVE OVER-ENGINEERING
     ///
@@ -765,9 +766,8 @@ impl CtmBackend for HyprlandBackend {
     /// three frames and then omitted again keeps whatever stale value was last written.
     ///
     /// Skipping an output therefore does not leave it alone; it **resets** it. The adapter's
-    /// only obligation is: write every output, every frame. The "this output has nothing to
-    /// say" case is expressed by the reconciler handing over a frame whose matrix **is**
-    /// `Mat3::IDENTITY` — never by the adapter special-casing an output.
+    /// only obligation is: write every output, every frame. The "this output is not selected"
+    /// case is expressed by WRITING `Mat3::IDENTITY` to it — never by omitting it.
     ///
     /// # WHY THE VALUES GO OUT AS DECODED `f64`, NOT AS THE RAW `i32`s
     ///
@@ -777,8 +777,10 @@ impl CtmBackend for HyprlandBackend {
     /// reproduces `wire`. Round-tripping through the quantised payload is deliberate: it makes
     /// the bytes on the wire the bytes the reconciler diffed, so BACKEND-14's "no redundant
     /// encoded update" is a claim about the real payload rather than about a pre-quantisation
-    /// `f64` that may not survive the wire intact.
-    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+    /// `f64` that may not survive the wire intact. The complement's identity payload goes
+    /// through the SAME route, so "the bytes on the wire are the bytes the reconciler diffed"
+    /// holds for every output, not only the selected ones.
+    fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError> {
         // P-11 / CORE-1: this protocol operates on LINEAR RGB. A gamma-encoded frame is
         // REFUSED, never reinterpreted — reinterpreting it is precisely the failure the
         // `ColorDomain` marker on the matrix exists to make impossible.
@@ -810,18 +812,35 @@ impl CtmBackend for HyprlandBackend {
         }
 
         let d = self.marshal.decode(&wire);
-        // `.values()` rather than destructuring the `(key, value)` pair: the key is not needed
-        // here, and `clippy::for_kv_map` rejects the destructuring form under `-D warnings`.
-        // The ORDER is identical either way — `BTreeMap` iterates in ascending key order, so
-        // this is still registry-name order, which is what makes the recorded sequence
+        // The complement's identity payload goes through the SAME codec route as the target, so
+        // the reconciler's per-output diff compares exactly the bytes that go on the wire.
+        let identity = self.marshal.decode(&self.marshal.encode(&Mat3::IDENTITY));
+        // The KEY is needed now — a selected output receives the target, every other live output
+        // receives identity — so this destructures the `(name, output)` pair rather than using
+        // `.values()`. The ORDER is identical either way: `BTreeMap` iterates in ascending key
+        // order, so this is still registry-name order, which is what makes the recorded sequence
         // deterministic.
-        for output in self.state.outputs.values() {
+        for (name, output) in &self.state.outputs {
+            let payload = if selected.contains(name) { d } else { identity };
             // EXACTLY TEN ARGUMENTS: the XML declares the output plus nine matrix coefficients.
             // An elided `…` here is a wrong-arity error, not a placeholder.
-            self.mgr.set_ctm_for_output(output, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
+            self.mgr.set_ctm_for_output(output, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7], payload[8]);
         }
         self.mgr.commit(); // EXACTLY ONE, and only after every write.
         Ok(())
+    }
+
+    /// The named all-selected case: [`Self::apply_selection`] with every live output.
+    ///
+    /// Kept REQUIRED on the trait (no provided default) so a caller that means "tint everything"
+    /// — the probe's self-test — does not have to enumerate the outputs itself.
+    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+        // Drain BEFORE enumerating, exactly as the pre-seam `apply` did: an output whose registry
+        // event is still queued must be covered by this write. `apply_selection` refreshes again
+        // (idempotent, I/O-free), so the second call is a no-op.
+        self.refresh();
+        let all: Vec<u32> = self.state.outputs.keys().copied().collect();
+        self.apply_selection(frame, &all)
     }
 
     /// P-5: a behavioural read-back, **never a declaration of success**.

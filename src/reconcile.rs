@@ -2,6 +2,11 @@
 //! also carries Phase 1's CORE-7 deferral's discharge: **no redundant encoded update is
 //! committed**.
 //!
+//! 06-06 / OUTPUTS-1: the payloads are **PER OUTPUT**. The selection's members receive the
+//! quantised frame; every other live output receives quantised **identity**; the diff compares
+//! each output against its own desired payload, and one [`Reconciler::reconcile`] call is one
+//! commit that WRITES every live output (identity, never omission — BACKEND-6).
+//!
 //! # WHY THIS FILE IS A TOP-LEVEL SIBLING OF `core/`, AND NOT A MEMBER OF IT
 //!
 //! That placement is load-bearing, not incidental. ARCHITECTURE.md puts the reconciler at
@@ -137,35 +142,49 @@ impl Reconciler {
         Self::new(Box::new(S24_8))
     }
 
-    /// Reconcile one frame, writing it only if it differs from what is already applied.
+    /// Reconcile one frame against a selection, writing it only if some output's payload differs
+    /// from what is already applied.
     ///
     /// Returns the number of outputs actually written: `0` when nothing changed, or the live
-    /// output count when everything is rewritten. An adapter error propagates.
+    /// output count when the frame is rewritten. An adapter error propagates.
     ///
-    /// ### (a) The write is all-or-nothing across outputs, so the skip is a COMMIT skip.
+    /// `selected` holds the `wl_registry` global names the resolved set chose; every other live
+    /// output's DESIRED payload is the IDENTITY matrix. The per-output payloads are computed here
+    /// — selected → the quantised frame, complement → quantised identity — and handed to
+    /// [`CtmBackend::apply_selection`], which WRITES every live output (identity, never omission:
+    /// BACKEND-6).
     ///
-    /// [`CtmBackend::apply`] takes **one** [`Frame`] and BACKEND-6 requires it to write *every*
-    /// live output — because Hyprland's `destroy`/`commit` cycle resets any output not set in a
-    /// frame, so omitting one inside a committed frame would *reset* it. So when anything changed,
-    /// everything is written; when nothing changed, **no `commit` is issued at all**. That is
-    /// BACKEND-14's "calls `apply` only where they differ" read at frame granularity, and it is
-    /// why this does not violate BACKEND-6: the skip is the whole frame or nothing.
+    /// ### (a) The skip is all-or-nothing, so it is a COMMIT skip.
     ///
-    /// ### (b) An `apply` error must NOT record the payload as applied.
+    /// [`CtmBackend::apply_selection`] takes **one** [`Frame`] and writes every live output inside
+    /// ONE commit — the selected outputs with the frame's matrix, the complement with identity —
+    /// because Hyprland's `destroy`/`commit` cycle resets any output not set in a frame, so
+    /// omitting one inside a committed frame would *reset* it. So when any output's payload
+    /// changed, every output is written; when nothing changed, **no `commit` is issued at all**.
+    /// That is BACKEND-14's "calls `apply` only where they differ" read at frame granularity, and
+    /// it is why this does not violate BACKEND-6: the skip is the whole frame or nothing.
     ///
-    /// `?` propagates, so the `Ok` path is the only path that reaches the `applied` insert and the
-    /// next tick retries. Returning `0` on error would report "nothing changed" for a frame that in
-    /// fact failed to apply — a silent wrong answer, and the reason the return type is a `Result`
-    /// rather than a `usize`. There is deliberately **no `last_error` field**: only the caller can
-    /// decide whether to retry or to surface the failure, so the error must reach the caller.
+    /// ### (b) An `apply_selection` error must NOT record the payloads as applied.
     ///
-    /// ### ⚠️ THIS IS THE ONE SIGNATURE. Three parameters, `Result` return.
-    pub fn reconcile(&mut self, be: &mut dyn CtmBackend, frame: &Frame) -> Result<usize, AdapterError> {
-        let desired = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &frame.matrix);
+    /// `?` propagates, so the `Ok` path is the only path that reaches the `applied` inserts and
+    /// the next tick retries. Returning `0` on error would report "nothing changed" for a frame
+    /// that in fact failed to apply — a silent wrong answer, and the reason the return type is a
+    /// `Result` rather than a `usize`. There is deliberately **no `last_error` field**: only the
+    /// caller can decide whether to retry or to surface the failure, so the error must reach the
+    /// caller.
+    ///
+    /// ### ⚠️ THIS IS THE ONE SIGNATURE. Four parameters, `Result` return.
+    pub fn reconcile(&mut self, be: &mut dyn CtmBackend, frame: &Frame, selected: &[u32]) -> Result<usize, AdapterError> {
+        let target = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &frame.matrix);
+        // The complement's desired payload goes through the SAME encoder as the target's, so the
+        // diff below compares exactly what the adapter will send (it decodes identity through the
+        // same codec route).
+        let identity = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &Mat3::IDENTITY);
+        let desired = |n: u32| if selected.contains(&n) { target } else { identity };
         // COPY THE REGISTRY NAMES OUT so the borrow of `*be` ends here. Holding
-        // `let outputs = be.outputs();` across `be.apply(frame)` is `error[E0502]: cannot borrow
-        // *be as mutable because it is also borrowed as immutable`, because
-        // `CtmBackend::outputs(&self) -> &[OutputInfo]` returns a BORROW, not an owned Vec.
+        // `let outputs = be.outputs();` across `be.apply_selection(frame, selected)` is
+        // `error[E0502]: cannot borrow *be as mutable because it is also borrowed as immutable`,
+        // because `CtmBackend::outputs(&self) -> &[OutputInfo]` returns a BORROW, not an owned Vec.
         // (`OutputInfo` does derive `Clone`, so `be.outputs().to_vec()` would also silence E0502 —
         // but it clones a `String` per output per frame to read one `u32`. Copy the names.)
         let names: Vec<u32> = be.outputs().iter().map(|o| o.registry_name).collect();
@@ -173,14 +192,16 @@ impl Reconciler {
             return Ok(0);
         }
 
-        let changed = names.iter().any(|n| self.applied.get(n) != Some(&desired));
+        // PER OUTPUT: the selection decides each output's desired payload, so a changed selection
+        // with an unchanged frame is a change, and vice versa.
+        let changed = names.iter().any(|n| self.applied.get(n) != Some(&desired(*n)));
         if !changed {
             return Ok(0); // no redundant encoded update is COMMITTED
         }
         // `?` PROPAGATES — see (b).
-        be.apply(frame)?;
+        be.apply_selection(frame, selected)?;
         for n in &names {
-            self.applied.insert(*n, desired);
+            self.applied.insert(*n, desired(*n));
         }
         Ok(names.len())
     }
@@ -195,16 +216,19 @@ impl Reconciler {
         self.applied.len()
     }
 
-    /// Mark every output's applied payload as `desired` **without writing** — used after the
+    /// Mark every output's applied payload as ITS OWN desired payload — the selection's target
+    /// for selected outputs, identity for the complement — **without writing** — used after the
     /// adapter has applied a target itself (the [`FadeDriving::CompositorAnimatesTheTarget`] path
     /// below), so the reconciler does not immediately re-issue the same write.
     ///
     /// It takes `be` because it must enumerate the outputs to mark, and `&dyn CtmBackend` (**not**
     /// `&mut`) because it only READS — so this does not hit the E0502 described on
     /// [`Reconciler::reconcile`].
-    pub fn assume_applied(&mut self, be: &dyn CtmBackend, frame: &Frame) {
-        let desired = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &frame.matrix);
+    pub fn assume_applied(&mut self, be: &dyn CtmBackend, frame: &Frame, selected: &[u32]) {
+        let target = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &frame.matrix);
+        let identity = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &Mat3::IDENTITY);
         for o in be.outputs() {
+            let desired = if selected.contains(&o.registry_name) { target } else { identity };
             self.applied.insert(o.registry_name, desired);
         }
     }
@@ -244,8 +268,9 @@ pub enum FadeDriving {
     ClientTicksEachFrame,
     /// The client writes the target **once** and the compositor animates to it.
     ///
-    /// To drive this: one `apply(target)`, then [`Reconciler::assume_applied`] so the reconciler
-    /// does not re-issue the identical write on the next tick.
+    /// To drive this: one `apply_selection(target, selected)`, then [`Reconciler::assume_applied`]
+    /// with the SAME selection so the reconciler does not re-issue the identical write on the
+    /// next tick.
     CompositorAnimatesTheTarget,
 }
 
@@ -317,6 +342,34 @@ mod tests {
         ])
     }
 
+    /// Two live outputs — the fixture the per-output payload witnesses use.
+    fn two_outputs() -> FakeBackend {
+        FakeBackend::new(vec![
+            FakeOutput { id: 10, mirror_of: None },
+            FakeOutput { id: 11, mirror_of: None },
+        ])
+    }
+
+    /// Every live registry name of `be`, as the all-selected list.
+    ///
+    /// ⚠️ BIND THE RESULT BEFORE PASSING `&mut be` TO THE RECONCILER. Explicit `&mut` borrows are
+    /// not two-phase, so `r.reconcile(&mut be, &frame, &all(&be))` is
+    /// `error[E0502]: cannot borrow *be as immutable ... as it is also borrowed as mutable`.
+    fn all(be: &FakeBackend) -> Vec<u32> {
+        be.outputs().iter().map(|o| o.registry_name).collect()
+    }
+
+    /// The per-output witness fixture: **ASYMMETRIC**, non-diagonal, all-non-negative — the same
+    /// rule `src/adapters/fake.rs` states for its own copy (a diagonal is invariant under
+    /// transposition, so a mirrored-pair "identical" assertion built on one could not tell a
+    /// correct write from a transposed one). Defined locally because the fake's copy is
+    /// `#[cfg(test)]`-private to that module.
+    const ASYMMETRIC: Mat3 = Mat3 { c: [1.0, 0.10, 0.20, 0.05, 0.90, 0.30, 0.15, 0.25, 0.80] };
+    /// The exact payload `ASYMMETRIC` encodes to (`0.10 * 256 = 25.6 -> 25`, …), as literals.
+    const ASYMMETRIC_WIRE: [i32; 9] = [256, 25, 51, 12, 230, 76, 38, 64, 204];
+    /// The identity payload on the wire.
+    const IDENTITY_WIRE: [i32; 9] = [256, 0, 0, 0, 256, 0, 0, 0, 256];
+
     // -- the type ---------------------------------------------------------------------
 
     #[test]
@@ -385,8 +438,9 @@ mod tests {
     #[test]
     fn reconcile_writes_every_output_on_the_first_frame() {
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
-        let n = r.reconcile(&mut be, &linear(Mat3::diagonal(1.0, 0.7, 0.45))).unwrap();
+        let n = r.reconcile(&mut be, &linear(Mat3::diagonal(1.0, 0.7, 0.45)), &sel).unwrap();
         be.flush();
 
         assert_eq!(n, 3, "the return value is the live output count, not a bool");
@@ -404,15 +458,16 @@ mod tests {
     fn reconcile_skips_the_commit_when_the_payload_is_unchanged() {
         // The CORE-7 property in its purest form: the identical frame twice commits ONCE.
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(1.0, 0.7, 0.45));
 
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3);
         be.flush();
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 0);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 0);
         be.flush();
         // ...and a third time, so the check is not satisfied by exactly one skip.
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 0);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 0);
         be.flush();
 
         assert_eq!(be.commits().len(), 1, "three identical frames, one commit");
@@ -440,11 +495,12 @@ mod tests {
         );
 
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
-        assert_eq!(r.reconcile(&mut be, &linear(base)).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &linear(base), &sel).unwrap(), 3);
         be.flush();
         assert_eq!(
-            r.reconcile(&mut be, &linear(nudged)).unwrap(),
+            r.reconcile(&mut be, &linear(nudged), &sel).unwrap(),
             0,
             "within one LSB per coefficient IS the same wire payload, so the commit is redundant"
         );
@@ -461,10 +517,11 @@ mod tests {
         assert_ne!(S24_8.encode(&base), S24_8.encode(&stepped));
 
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
-        assert_eq!(r.reconcile(&mut be, &linear(base)).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &linear(base), &sel).unwrap(), 3);
         be.flush();
-        assert_eq!(r.reconcile(&mut be, &linear(stepped)).unwrap(), 3, "a crossed boundary is a change");
+        assert_eq!(r.reconcile(&mut be, &linear(stepped), &sel).unwrap(), 3, "a crossed boundary is a change");
         be.flush();
         assert_eq!(be.commits().len(), 2);
         assert_ne!(be.commits()[0].writes[0].1, be.commits()[1].writes[0].1);
@@ -477,10 +534,11 @@ mod tests {
         // other one has a backend that succeeds.
         let mut be = three_outputs();
         be.fail_next_apply();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(1.0, 0.7, 0.45));
 
-        let err = r.reconcile(&mut be, &frame).expect_err("a refused apply must not report success");
+        let err = r.reconcile(&mut be, &frame, &sel).expect_err("a refused apply must not report success");
         match err {
             AdapterError::Unavailable { ref detail } => assert_eq!(detail, "fake"),
             other => panic!("wrong error variant: {other:?}"),
@@ -493,7 +551,7 @@ mod tests {
         assert_eq!(be.applies().len(), 0, "the refusal is not recorded as an applied frame");
 
         assert_eq!(
-            r.reconcile(&mut be, &frame).unwrap(),
+            r.reconcile(&mut be, &frame, &sel).unwrap(),
             3,
             "the retry must succeed — proof that `applied` was not poisoned by the error"
         );
@@ -504,8 +562,9 @@ mod tests {
     #[test]
     fn reconcile_returns_zero_for_a_backend_with_no_outputs() {
         let mut be = FakeBackend::new(vec![]);
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
-        assert_eq!(r.reconcile(&mut be, &linear(Mat3::IDENTITY)).unwrap(), 0);
+        assert_eq!(r.reconcile(&mut be, &linear(Mat3::IDENTITY), &sel).unwrap(), 0);
         be.flush();
         assert_eq!(be.commits().len(), 0, "no outputs means no commit at all");
         assert_eq!(be.applies().len(), 0);
@@ -515,18 +574,19 @@ mod tests {
     #[test]
     fn reconcile_invalidate_forces_a_rewrite_after_an_output_set_change() {
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(1.0, 0.7, 0.45));
 
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3);
         be.flush();
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 0);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 0);
 
         // A hotplug may hand the reconciler a set of registry names it has never seen, and may
         // retire ones it has. Forgetting everything is the only safe reading.
         r.invalidate();
         assert_eq!(r.applied_len(), 0, "invalidate forgets every output");
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 3, "so the next frame rewrites");
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3, "so the next frame rewrites");
         be.flush();
         assert_eq!(be.commits().len(), 2);
     }
@@ -536,25 +596,26 @@ mod tests {
         // The `FadeDriving::CompositorAnimatesTheTarget` mechanism: the adapter applied the target
         // itself, so the reconciler must not immediately re-issue the same write.
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(0.7, 0.44, 0.12));
 
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 3, "a fresh reconciler writes");
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3, "a fresh reconciler writes");
         be.flush();
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 0);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 0);
 
         // Now a *fresh* reconciler that the runtime has told the target is already applied.
         let mut r2 = Reconciler::s24_8();
-        r2.assume_applied(&be, &frame);
+        r2.assume_applied(&be, &frame, &sel);
         assert_eq!(r2.applied_len(), 3, "every live output is marked");
-        assert_eq!(r2.reconcile(&mut be, &frame).unwrap(), 0, "so the identical write is skipped");
+        assert_eq!(r2.reconcile(&mut be, &frame, &sel).unwrap(), 0, "so the identical write is skipped");
         be.flush();
         assert_eq!(be.commits().len(), 1, "still only the first frame's commit");
 
         // …and a genuinely different frame is NOT suppressed, so `assume_applied` cannot become a
         // way to freeze the display.
         let changed = linear(Mat3::diagonal(0.8, 0.44, 0.12));
-        assert_eq!(r2.reconcile(&mut be, &changed).unwrap(), 3);
+        assert_eq!(r2.reconcile(&mut be, &changed, &sel).unwrap(), 3);
         be.flush();
         assert_eq!(be.commits().len(), 2);
     }
@@ -566,27 +627,27 @@ mod tests {
         // is still holding at identity. A per-output skip would leave it wrong, and — worse — would
         // do so inside a committed frame, which resets it.
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(1.0, 0.7, 0.45));
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3);
         be.flush();
 
         // Forge the state a hotplug produces: outputs 10 and 11 applied, 12 not.
         r.invalidate();
         let applied_for_two = QuantizedMatrix::from_matrix(&S24_8, &frame.matrix);
-        r.assume_applied(
-            &FakeBackend::new(vec![
-                FakeOutput { id: 10, mirror_of: None },
-                FakeOutput { id: 11, mirror_of: None },
-            ]),
-            &frame,
-        );
+        let two = FakeBackend::new(vec![
+            FakeOutput { id: 10, mirror_of: None },
+            FakeOutput { id: 11, mirror_of: None },
+        ]);
+        let two_sel = all(&two);
+        r.assume_applied(&two, &frame, &two_sel);
         assert_eq!(r.applied_len(), 2);
         assert_eq!(r.applied(12), None);
         assert_eq!(r.applied(10), Some(applied_for_two));
 
         assert_eq!(
-            r.reconcile(&mut be, &frame).unwrap(),
+            r.reconcile(&mut be, &frame, &sel).unwrap(),
             3,
             "one unapplied output forces the whole frame — and the whole frame is what BACKEND-6 wants"
         );
@@ -600,19 +661,103 @@ mod tests {
         // (P-11) — so the error surfaces from `apply`, and the reconciler still must not record
         // the payload as applied.
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let gamma = Frame {
             matrix: Mat3::diagonal(1.0, 0.7, 0.45),
             domain: ColorDomain::GammaEncoded,
             progress: 1.0,
         };
-        let err = r.reconcile(&mut be, &gamma).expect_err("a GammaEncoded frame must be refused");
+        let err = r.reconcile(&mut be, &gamma, &sel).expect_err("a GammaEncoded frame must be refused");
         assert!(
             matches!(err, AdapterError::UnsupportedDomain { got: ColorDomain::GammaEncoded }),
             "wrong variant: {err:?}"
         );
         assert_eq!(r.applied_len(), 0);
         assert_eq!(be.commits().len(), 0);
+    }
+
+    // -- the per-output payloads (06-06 / OUTPUTS-1) -----------------------------------
+
+    #[test]
+    fn reconcile_writes_the_target_to_the_selected_and_identity_to_the_complement_in_one_commit() {
+        let mut be = two_outputs();
+        let mut r = Reconciler::s24_8();
+        let frame = linear(ASYMMETRIC);
+
+        assert_eq!(r.reconcile(&mut be, &frame, &[10]).unwrap(), 2, "the count is the LIVE count");
+        be.flush();
+
+        assert_eq!(be.commits().len(), 1, "one commit writes both payloads together");
+        assert_eq!(
+            be.commits()[0].writes,
+            vec![(10, ASYMMETRIC_WIRE), (11, IDENTITY_WIRE)],
+            "the selected output carries the frame's target; the complement carries IDENTITY — \
+             written, never omitted"
+        );
+        assert_eq!(r.applied(10), Some(QuantizedMatrix::from_matrix(&S24_8, &ASYMMETRIC)));
+        assert_eq!(r.applied(11), Some(QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY)));
+    }
+
+    #[test]
+    fn reconcile_skips_only_when_every_outputs_payload_is_unchanged() {
+        let mut be = two_outputs();
+        let mut r = Reconciler::s24_8();
+        let frame = linear(ASYMMETRIC);
+
+        assert_eq!(r.reconcile(&mut be, &frame, &[10]).unwrap(), 2);
+        be.flush();
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &[10]).unwrap(),
+            0,
+            "the identical frame under the identical selection commits nothing"
+        );
+        be.flush();
+        assert_eq!(be.commits().len(), 1);
+
+        // The SAME frame under a DIFFERENT selection moves both payloads, so it is a change —
+        // the per-output half of the diff, which a frame-only diff cannot express.
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &[11]).unwrap(),
+            2,
+            "the same frame under a different selection is a change, not a skip"
+        );
+        be.flush();
+        assert_eq!(be.commits().len(), 2);
+        assert_eq!(
+            be.commits()[1].writes,
+            vec![(10, IDENTITY_WIRE), (11, ASYMMETRIC_WIRE)],
+            "the payloads FLIP with the selection — the frame did not move"
+        );
+    }
+
+    #[test]
+    fn assume_applied_marks_each_outputs_own_payload() {
+        let mut be = two_outputs();
+        let mut r = Reconciler::s24_8();
+        let frame = linear(ASYMMETRIC);
+
+        r.assume_applied(&be, &frame, &[10]);
+        assert_eq!(r.applied(10), Some(QuantizedMatrix::from_matrix(&S24_8, &ASYMMETRIC)));
+        assert_eq!(r.applied(11), Some(QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY)));
+
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &[10]).unwrap(),
+            0,
+            "an identical reconcile is suppressed by the assumed payloads"
+        );
+        be.flush();
+        assert_eq!(be.commits().len(), 0, "and nothing was ever written");
+
+        // The complement's assumed payload is identity, NOT the target, so flipping the
+        // selection is not suppressed: `assume_applied` marked each output's OWN payload.
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &[11]).unwrap(),
+            2,
+            "a changed selection is NOT suppressed — the assumption is per output"
+        );
+        be.flush();
+        assert_eq!(be.commits().len(), 1);
     }
 
     // -- the CORE-7 discharge ----------------------------------------------------------
@@ -651,10 +796,11 @@ mod tests {
     /// a single commit and make every assertion below vacuous.
     fn drive(frames: &[Frame]) -> (Vec<bool>, usize) {
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let mut committed = Vec::with_capacity(frames.len());
         for f in frames {
-            let written = r.reconcile(&mut be, f).expect("the fake never refuses unless told to");
+            let written = r.reconcile(&mut be, f, &sel).expect("the fake never refuses unless told to");
             be.flush();
             committed.push(written > 0);
         }
@@ -810,13 +956,14 @@ mod tests {
         // reconciler issues no further write for that target — which is exactly what
         // "let the compositor animate" requires of the client.
         let mut be = three_outputs();
+        let sel = all(&be);
         let mut r = Reconciler::s24_8();
         let target = linear(Mat3::diagonal(0.70, 0.45, 0.85));
-        assert_eq!(r.reconcile(&mut be, &target).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &target, &sel).unwrap(), 3);
         be.flush();
-        r.assume_applied(&be, &target);
+        r.assume_applied(&be, &target, &sel);
         for _ in 0..199 {
-            assert_eq!(r.reconcile(&mut be, &target).unwrap(), 0, "no further write for the same target");
+            assert_eq!(r.reconcile(&mut be, &target, &sel).unwrap(), 0, "no further write for the same target");
         }
         assert_eq!(be.commits().len(), 1, "200 ticks toward one target, one commit");
     }

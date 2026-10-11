@@ -15,6 +15,7 @@
 //! that order, and a `contains` assertion could not distinguish six steps from five.
 
 use meredian::adapters::fake::FakeBackend;
+use meredian::backend::CtmBackend;
 use meredian::backend::ProbeResult;
 use meredian::backend::CtMarshal;
 use meredian::core::engine::{Frame, TimeSample};
@@ -176,7 +177,8 @@ fn hydration_applies_identity_explicitly_to_every_output() {
         TINTED_WIRE,
         "the tinted payload is what the contrast turns on, so it is pinned against the codec itself"
     );
-    warm.reconcile(&mut backend, &tint).expect("a LinearLight frame is always appliable");
+    let all: Vec<u32> = backend.outputs().iter().map(|o| o.registry_name).collect();
+    warm.reconcile(&mut backend, &tint, &all).expect("a LinearLight frame is always appliable");
     backend.flush();
     assert_eq!(
         backend.commits()[0].writes[0].1, TINTED_WIRE,
@@ -195,7 +197,8 @@ fn hydration_applies_identity_explicitly_to_every_output() {
     // same "the second write hides the first" hazard the plan's M40 mutation targets, hit here by
     // accident.
     let mut backend2 = two_outputs();
-    Reconciler::s24_8().reconcile(&mut backend2, &tint).expect("appliable");
+    let all2: Vec<u32> = backend2.outputs().iter().map(|o| o.registry_name).collect();
+    Reconciler::s24_8().reconcile(&mut backend2, &tint, &all2).expect("appliable");
     // ⚠️ FLUSH BEFORE HYDRATION, and this is a MEASURED property of `FakeBackend`, not a style choice:
     // there is exactly ONE staging slot, so a second `apply` REPLACES the first and the tint would
     // never become a commit at all. Reading `commits()` is therefore not enough — the staged state has

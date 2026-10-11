@@ -802,7 +802,10 @@ pub fn mirror_gate(
 /// same commit) is NOT expressible through this trait, and is recorded as an open Rule-4 item
 /// in `06-02-SUMMARY.md` §1 and `06-03-SUMMARY.md` §6 rather than faked here.
 pub fn commit_all(state: &mut AppState, frame: &Frame) -> Result<usize, AdapterError> {
-    state.reconciler.reconcile(&mut *state.backend, frame)
+    // 06-06 Task 2 replaces this with `resolved_outputs`; today every live output is selected,
+    // so the seam's arrival is behaviour-preserving and the suite stays green.
+    let all: Vec<u32> = state.backend.outputs().iter().map(|o| o.registry_name).collect();
+    state.reconciler.reconcile(&mut *state.backend, frame, &all)
 }
 
 // ---------------------------------------------------------------------------

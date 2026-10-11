@@ -124,6 +124,11 @@ impl CtmBackend for RecordingBackend {
     fn outputs(&self) -> &[OutputInfo] {
         self.inner.outputs()
     }
+    /// 06-06 / OUTPUTS-1: both methods delegate to the inner fake, so this wrapper cannot
+    /// change the per-output semantics it stands in front of.
+    fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError> {
+        self.inner.apply_selection(frame, selected)
+    }
     fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
         self.inner.apply(frame)
     }

@@ -2,7 +2,9 @@
 //!
 //! It records the ORDERED list of `(output registry name, quantised payload)` pairs per commit,
 //! not merely a count, so a test can assert both the per-frame output COUNT **and** that a
-//! mirrored pair received identical matrices. `mirror_of` exists so the mirrored-pair topology is
+//! mirrored pair received identical matrices. 🔴 06-06 / OUTPUTS-1: the payload is **per output**
+//! — a selected output records the frame's payload and the complement records IDENTITY — which is
+//! what makes the selection witnesses possible. `mirror_of` exists so the mirrored-pair topology is
 //! expressible at all: two `wl_output`s sharing a connector are two globals with different
 //! registry names, and a fake that only holds names cannot tell that case from two independent
 //! monitors.
@@ -14,10 +16,10 @@
 //!
 //! # ⚠️ `apply` here DEFERS the commit; the real adapter does not
 //!
-//! `CtmBackend` has no `commit` method — `apply` is what carries the write, and
-//! `HyprlandBackend::apply` issues N × `set_ctm_for_output` followed by exactly one `commit`
-//! itself. This fake splits that into two steps so a test can inspect the writes `apply` produced
-//! *before* a commit exists:
+//! `CtmBackend` has no `commit` method — `apply_selection` (and its all-selected case `apply`) is
+//! what carries the write, and `HyprlandBackend::apply_selection` issues N × `set_ctm_for_output`
+//! followed by exactly one `commit` itself. This fake splits that into two steps so a test can
+//! inspect the writes `apply_selection` produced *before* a commit exists:
 //!
 //! * `apply` records the frames it was handed and stages a `pending` write list;
 //! * [`FakeBackend::flush`] turns `pending` into one [`FakeCommit`].
@@ -282,24 +284,40 @@ impl CtmBackend for FakeBackend {
     }
 
     /// Follows the adapter's contract exactly, because a fake that behaves differently from the
-    /// real thing tests nothing.
-    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+    /// real thing tests nothing: the selected outputs receive the frame's payload and every other
+    /// live output receives IDENTITY, in one staged commit.
+    fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError> {
         if self.fail_next_apply {
             self.fail_next_apply = false;
             return Err(AdapterError::Unavailable { detail: "fake".into() });
         }
-        // P-11 / CORE-1, honoured exactly as `HyprlandBackend::apply` honours it: the CTM
-        // protocol is linear-RGB, so a `GammaEncoded` frame is REFUSED, never reinterpreted.
+        // P-11 / CORE-1, honoured exactly as `HyprlandBackend::apply_selection` honours it: the
+        // CTM protocol is linear-RGB, so a `GammaEncoded` frame is REFUSED, never reinterpreted.
         if frame.domain != ColorDomain::LinearLight {
             return Err(AdapterError::UnsupportedDomain { got: frame.domain });
         }
         self.applies.push(*frame);
         let payload = S24_8.encode(&frame.matrix);
+        let identity = S24_8.encode(&Mat3::IDENTITY);
         // BACKEND-6, in the fake too: EVERY live output, in ascending registry-name order — not
         // just the changed ones, and not one per mirror group. `destroy` resets any output not
-        // set in a frame, so omitting one inside a committed frame would reset it.
-        self.pending = Some(self.outputs.iter().map(|o| (o.registry_name, payload)).collect());
+        // set in a frame, so omitting one inside a committed frame would reset it. The SELECTION
+        // decides each output's payload: the complement is written identity, never omitted.
+        self.pending = Some(
+            self.outputs
+                .iter()
+                .map(|o| {
+                    (o.registry_name, if selected.contains(&o.registry_name) { payload } else { identity })
+                })
+                .collect(),
+        );
         Ok(())
+    }
+
+    /// The named all-selected case: [`Self::apply_selection`] with every live output.
+    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+        let all: Vec<u32> = self.outputs.iter().map(|o| o.registry_name).collect();
+        self.apply_selection(frame, &all)
     }
 
     fn events(&mut self) -> Receiver<BackendEvent> {
@@ -388,6 +406,9 @@ mod tests {
     /// `0.30 * 256 = 76.8 -> 76`, `0.15 * 256 = 38.4 -> 38`, `0.25 * 256 = 64.0 -> 64`.
     const ASYMMETRIC_WIRE: [i32; 9] = [256, 25, 51, 12, 230, 76, 38, 64, 204];
 
+    /// The identity payload on the wire — the complement's payload under the selection seam.
+    const IDENTITY_WIRE: [i32; 9] = [256, 0, 0, 0, 256, 0, 0, 0, 256];
+
     fn transpose(m: Mat3) -> Mat3 {
         Mat3 { c: [m.c[0], m.c[3], m.c[6], m.c[1], m.c[4], m.c[7], m.c[2], m.c[5], m.c[8]] }
     }
@@ -409,7 +430,7 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let frame = linear(ASYMMETRIC);
 
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 3);
+        assert_eq!(r.reconcile(&mut be, &frame, &[10, 11, 12]).unwrap(), 3);
         be.flush();
 
         // 1. exactly one commit
@@ -492,7 +513,7 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let frame = linear(ASYMMETRIC);
 
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 1);
+        assert_eq!(r.reconcile(&mut be, &frame, &[10]).unwrap(), 1);
         be.flush();
         assert_eq!(be.commits()[0].writes.len(), 1);
 
@@ -500,7 +521,7 @@ mod tests {
         // at identity — an adapter that skipped "unchanged" outputs would leave it wrong.
         be.add_output(FakeOutput { id: 12, mirror_of: Some(10) });
         r.invalidate();
-        assert_eq!(r.reconcile(&mut be, &frame).unwrap(), 2, "the new output is counted");
+        assert_eq!(r.reconcile(&mut be, &frame, &[10, 12]).unwrap(), 2, "the new output is counted");
         be.flush();
 
         assert_eq!(be.commits().len(), 2);
@@ -519,7 +540,7 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let identity = linear(Mat3::IDENTITY);
 
-        assert_eq!(r.reconcile(&mut be, &identity).unwrap(), 3, "identity is a WRITE, not a no-op");
+        assert_eq!(r.reconcile(&mut be, &identity, &[10, 11, 12]).unwrap(), 3, "identity is a WRITE, not a no-op");
         be.flush();
 
         assert_eq!(be.commits().len(), 1);
@@ -532,13 +553,43 @@ mod tests {
 
         // And the converse, so the pair cannot be satisfied by "always skip identity":
         assert_eq!(
-            r.reconcile(&mut be, &linear(ASYMMETRIC)).unwrap(),
+            r.reconcile(&mut be, &linear(ASYMMETRIC), &[10, 11, 12]).unwrap(),
             3,
             "a non-identity frame after identity is a change"
         );
         be.flush();
         assert_eq!(be.commits().len(), 2);
         assert_ne!(be.commits()[1].writes[0].1, [256, 0, 0, 0, 256, 0, 0, 0, 256]);
+    }
+
+    /// 🔴 **06-06 / OUTPUTS-1: the fake records the SELECTION's complement as IDENTITY.**
+    ///
+    /// A narrow selection over the mirrored trio: the selected output stages the frame's payload,
+    /// every other live output stages identity — WRITTEN, never omitted, which is what makes the
+    /// staged commit a faithful model of the adapter's per-output write.
+    #[test]
+    fn fake_backend_records_the_identity_complement() {
+        let mut be = mirrored_trio();
+        let frame = linear(ASYMMETRIC);
+        be.apply_selection(&frame, &[10]).expect("the fake does not refuse unless told to");
+        be.flush();
+
+        assert_eq!(be.applies().len(), 1, "the frame WAS handed to apply_selection");
+        assert_eq!(
+            be.commits()[0].writes,
+            vec![(10, ASYMMETRIC_WIRE), (11, IDENTITY_WIRE), (12, IDENTITY_WIRE)],
+            "the selected output carries the target; every other live output carries identity"
+        );
+
+        // The converse, so the fixture cannot be satisfied by "always write identity": selecting
+        // the mirrored partner instead flips which output carries the target.
+        be.apply_selection(&frame, &[12]).expect("apply_selection again");
+        be.flush();
+        assert_eq!(
+            be.commits()[1].writes,
+            vec![(10, IDENTITY_WIRE), (11, IDENTITY_WIRE), (12, ASYMMETRIC_WIRE)],
+            "the payloads follow the selection, not the enumeration"
+        );
     }
 
     // -- the recording, which is the point of the type -----------------------------------

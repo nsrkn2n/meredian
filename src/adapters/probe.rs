@@ -620,7 +620,28 @@ mod tests {
             &[]
         }
 
+        /// The probe's self-test calls this (the named all-selected case). It stays this fake's
+        /// OWN override — deliberately NOT delegating — and records `frame.matrix.c` without
+        /// consulting `outputs()`, which is what keeps the D-8 assertion
+        /// (`outputs_calls() == 0`) green.
         fn apply(&mut self, frame: &Frame) -> Result<(), crate::backend::AdapterError> {
+            if self.refuse {
+                return Err(crate::backend::AdapterError::Unavailable {
+                    detail: "faked refusal".into(),
+                });
+            }
+            self.applied.push(frame.matrix.c);
+            Ok(())
+        }
+
+        /// 06-06 / OUTPUTS-1: the per-output seam, recording exactly as `apply` does. The
+        /// selection is not modelled here — `self_test` never selects a subset — and the D-8
+        /// property (the read-back path derives nothing from the output list) holds for both.
+        fn apply_selection(
+            &mut self,
+            frame: &Frame,
+            _selected: &[u32],
+        ) -> Result<(), crate::backend::AdapterError> {
             if self.refuse {
                 return Err(crate::backend::AdapterError::Unavailable {
                     detail: "faked refusal".into(),
