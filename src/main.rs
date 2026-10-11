@@ -33,7 +33,7 @@ use meredian::control;
 use meredian::detect;
 use meredian::status::{self, ChosenCapability, FamilySignals, StatusView};
 
-const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-session|toggle|on|off> [args]\n\
+const USAGE: &str = "usage: meredian <check-config|probe|status|outputs|run|reset|check-session|toggle|on|off> [args]\n\
                      \n\
                        meredian check-config <path.toml>   parse and validate a config file\n\
                        meredian probe                      graded probe: capability, settings, self-test\n\
@@ -43,6 +43,9 @@ const USAGE: &str = "usage: meredian <check-config|probe|status|run|reset|check-
                        meredian status [--json]            the DAEMON's control state as one JSON line:\n\
                                                            enabled, override, t, transitioning,\n\
                                                            next_transition — needs a daemon, not a display\n\
+                       meredian outputs [--json] [--width <n>]\n\
+                                                           report every live output: the name it\n\
+                                                           resolved by, its selector quality and its state\n\
                        meredian run [--config <path>]      run the daemon: fade on the schedule\n\
                        meredian reset [--quiet]            destroy the CTM manager and leave identity\n\
                        meredian check-session              ExecCondition self-check: is there a session?\n\
@@ -847,6 +850,9 @@ fn main() -> ExitCode {
         Some("probe") => run_probe(&args[1..]),
         // BACKEND-2's second named reporting surface. It grades nothing and writes nothing.
         Some("status") => run_status(&args[1..]),
+        // 06-05 / OUTPUTS-6. A local report over the live enumeration — it talks to the
+        // compositor, never to the daemon, and it makes no CTM request.
+        Some("outputs") => run_outputs(&args[1..]),
         // ⚠️ CORRECTION to `ROADMAP.md`'s Phase-3 exit gate, step 3. It reads:
         //
         //     meredian run --config /tmp/bad.toml ; echo "exit=$?"      # expect exit=4, no CTM written
@@ -1182,6 +1188,198 @@ fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
         eprintln!("meredian: note: {note}");
     }
     exit_for(&report, conflict)
+}
+
+// ---------------------------------------------------------------------------
+// 06-05 / OUTPUTS-6 — `meredian outputs`: the live report, no selector accepted
+// ---------------------------------------------------------------------------
+
+/// `meredian outputs --help`. Names BOTH read-only flags (`--json`, `--width`) and documents the
+/// exit codes, because this is where a scripted caller checks what an invocation can expect.
+///
+/// 🔴 **THE DAEMONLESS CONTRAST IS STATED, NOT IMPLIED.** `toggle`/`on`/`off`/`status --json` are
+/// thin clients and carry the Phase-4 codes (69/70/71/75) when no daemon answers. This command
+/// reads the compositor directly and needs no daemon at all, so none of those codes can occur —
+/// and saying so is cheaper than a user waiting for a daemon they do not need.
+const OUTPUTS_USAGE: &str = "usage: meredian outputs [--json] [--width <n>]\n\
+                             \n\
+                               meredian outputs              report every live output: the name it\n\
+                                                             resolved by, its selector quality\n\
+                                                             (Stable/BestEffort/Index), which step of\n\
+                                                             the chain answered (name/description/\n\
+                                                             index), whether it is selected, and its\n\
+                                                             mirror group when mirrored\n\
+                               meredian outputs --json       the same rows as one JSON array of objects\n\
+                               meredian outputs --width <n>  minimum width of the NAME column\n\
+                                                             (default 20); a longer name widens the\n\
+                                                             column rather than being truncated\n\
+                             \n\
+                             The selection state is resolved from the default config path — the same\n\
+                             file `meredian run` reads when no --config is given — against the live\n\
+                             output set.\n\
+                             \n\
+                             exit codes: 0 = report printed; 2 = nothing to enumerate (no compositor\n\
+                             reachable) or a usage error. This command reads the compositor directly\n\
+                             and needs no daemon, so the thin-client codes (69/70/71/75) do not apply.\n";
+
+/// `--width`'s value: a positive integer, or `None` (which every caller reports as usage).
+fn output_width_arg(v: &str) -> Option<usize> {
+    v.parse::<usize>().ok().filter(|n| *n > 0)
+}
+
+/// `meredian outputs` — OUTPUTS-6's report.
+///
+/// 🔴 **A REPORT, NOT A FILTER.** No selector string is accepted, and the flag set is read-only
+/// (`--json`, `--width`): the command exists to make what was RESOLVED visible, and a second way
+/// to write selectors would be a second place the selection vocabulary could drift.
+///
+/// ## WHERE THE SELECTION COMES FROM, AND WHY
+///
+/// The per-output state needs a selection, and the only config source this command consults is
+/// the DEFAULT path — the same one `meredian run` uses when no `--config` is given (a `--config`
+/// flag here would be a third flag, which this command's documented flag set does not have). An
+/// ABSENT default file is not an error: it is the empty selection, which selects every output —
+/// the documented default. A present-but-invalid file exits through the existing
+/// `config::exit_code_for` mapping (4), the same code `meredian run` gives it.
+///
+/// ## WHERE THE OUTPUTS COME FROM
+///
+/// [`enumerate_live_outputs_for_report`] — the CTM-free sibling of the backend build the daemon
+/// uses, sharing `bind_advertised_outputs` and `rebuild_info` with it, so the report cannot
+/// disagree with what the daemon enumerates. It makes NO CTM request, which is what lets it run
+/// on a compositor that cannot be tinted at all (this host's niri among them).
+///
+/// ## EXIT CODES
+///
+/// `0` on a successful report; `2` when there is nothing to enumerate (the compositor is not
+/// reachable) or for a usage error. The thin-client codes (`69/70/71/75`) do NOT apply: this
+/// command talks to the compositor, never to the daemon, and therefore never needs one.
+fn run_outputs(args: &[std::ffi::OsString]) -> ExitCode {
+    // A CONSUMING scan, not `for flag in &flags`: `--width` takes a VALUE, so a naive scan over
+    // every argv entry would reject the number as an unknown flag — the trap `run_daemon` and
+    // `run_status` both record. Both spellings of the flag are accepted, as `--config`'s are.
+    let mut json = false;
+    let mut width: Option<usize> = None;
+    let mut scan = args.iter();
+    while let Some(raw) = scan.next() {
+        let Some(a) = raw.to_str() else { continue };
+        match a {
+            "--json" => json = true,
+            "--help" | "-h" => {
+                print!("{OUTPUTS_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--width" => {
+                let Some(v) = scan.next().and_then(|v| v.to_str()) else {
+                    eprintln!("meredian outputs: `--width` expects a value");
+                    eprint!("{OUTPUTS_USAGE}");
+                    return ExitCode::from(2);
+                };
+                match output_width_arg(v) {
+                    Some(n) => width = Some(n),
+                    None => {
+                        eprintln!("meredian outputs: `--width` expects a positive number, got `{v}`");
+                        eprint!("{OUTPUTS_USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ => {
+                if let Some(v) = a.strip_prefix("--width=") {
+                    match output_width_arg(v) {
+                        Some(n) => {
+                            width = Some(n);
+                            continue;
+                        }
+                        None => {
+                            eprintln!("meredian outputs: `--width` expects a positive number, got `{v}`");
+                            eprint!("{OUTPUTS_USAGE}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                eprintln!("meredian outputs: unknown flag `{a}`");
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    // The selection: the default config path, exactly as `meredian run` resolves it without
+    // `--config`. An ABSENT default file is not an error (the empty selection selects all).
+    let selection = match default_config_path() {
+        Some(path) if path.exists() => match config::load_full(&path) {
+            Ok(loaded) => loaded.outputs,
+            Err(e) => {
+                eprintln!("meredian: invalid configuration in {}: {e}", path.display());
+                return config::exit_code_for(&e);
+            }
+        },
+        _ => meredian::config::SelectionSet::all(),
+    };
+
+    // The enumeration: CTM-free, so it works on a compositor that cannot be tinted. The
+    // topology source is injected inside the helper exactly as `hyprland_backend_concrete`
+    // injects it, so the mirror column comes from the same one `hyprctl` read the daemon uses.
+    let outputs = match enumerate_live_outputs_for_report() {
+        Ok(outputs) => outputs,
+        Err(e) => {
+            eprintln!("meredian outputs: there is nothing to enumerate: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // The SAME resolution the daemon runs — `resolve_set` over the chain, warning machine and
+    // all — so an unknown selector prints the daemon's own loud line here too, and the state
+    // column cannot disagree with what the daemon would do.
+    let mut warning = meredian::outputs::OutputWarning::new();
+    let resolved = meredian::outputs::resolve_set(
+        &selection,
+        &outputs,
+        &mut warning,
+        meredian::outputs::WarningTarget::Startup,
+    );
+    let rows = meredian::outputs::report_rows(&resolved, &outputs);
+    if json {
+        println!("{}", meredian::outputs::render_report_json(&rows));
+    } else {
+        print!(
+            "{}",
+            meredian::outputs::render_report(
+                &rows,
+                width.unwrap_or(meredian::outputs::DEFAULT_NAME_WIDTH),
+            )
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// The CTM-free live enumeration, in both feature configurations.
+///
+/// ⚠️ **Both `cfg` arms have the SAME return type**, deliberately — the same rule
+/// `hyprland_backend_concrete` states for the same reason, and the third instance of the shape
+/// in this file. A no-backend build cannot disagree about the type because there is only one.
+#[cfg(feature = "backend-hyprland")]
+fn enumerate_live_outputs_for_report()
+-> Result<Vec<meredian::backend::OutputInfo>, meredian::backend::AdapterError> {
+    // The mirror source is injected HERE, at enumeration, exactly as `hyprland_backend_concrete`
+    // injects it: `HyprctlTopology`'s constructor is the only place in the crate that runs
+    // `hyprctl`, and it runs ONCE, behind this call. On this host it degrades to an empty map
+    // plus an `Availability::Absent`, which is the honest answer.
+    let topology = meredian::topology::HyprctlTopology::new();
+    meredian::adapters::hyprland::HyprlandBackend::enumerate_live_outputs(&topology)
+}
+
+/// No backend compiled in, so there is no enumeration to perform. Still an error the caller maps
+/// to **2**: the answer really is "this build has nothing to enumerate", the same shape of answer
+/// as "this compositor cannot be enumerated".
+#[cfg(not(feature = "backend-hyprland"))]
+fn enumerate_live_outputs_for_report()
+-> Result<Vec<meredian::backend::OutputInfo>, meredian::backend::AdapterError> {
+    Err(meredian::backend::AdapterError::Unavailable {
+        detail: "this build has no backend compiled in (rebuild with --features backend-hyprland)"
+            .to_string(),
+    })
 }
 
 /// 🔴 **05-05's `status` ASSEMBLER — the one place the location block's DATA comes from.**

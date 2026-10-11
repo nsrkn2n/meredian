@@ -617,6 +617,224 @@ fn message(target: WarningTarget, selector: Option<&str>, resolved: usize, total
 }
 
 // ---------------------------------------------------------------------------
+// OUTPUTS-6 — the `meredian outputs` report: one row per live output
+// ---------------------------------------------------------------------------
+
+/// The NAME column's default width, in characters.
+///
+/// 🔴 **CHOSEN FOR A REAL HYPRLAND BOX, NOT FOR THIS ONE.** The host this was written on runs
+/// niri and its longest connector name is `HDMI-A-1` (8 characters). A real Hyprland session can
+/// also report `HDMI-A-10` (9) and hierarchical MST names such as `DP-1-1-1-1` (10), and
+/// `--width` exists for everything longer. 20 leaves headroom so the common case needs no
+/// recomputation — and the renderer grows the column when a name exceeds it anyway, because the
+/// width is a FLOOR and never a truncation. Truncating would destroy the one string the report
+/// exists to show.
+pub const DEFAULT_NAME_WIDTH: usize = 20;
+
+/// One line of the `meredian outputs` report: **every live output, exactly once.**
+///
+/// A plain value with no formatting decisions in it, so the text and JSON renderers are two
+/// views of ONE document rather than two documents. The fields are the report's columns, in
+/// column order:
+///
+/// * `name` — the `wl_output` v4 name, or `None` when the output has none (a below-v4 bind).
+///   The renderers show `registry-N` for `None` and **never** a fabricated name.
+/// * `quality` — the adapter's [`SelectorQuality`], verbatim.
+/// * `resolution` — the step that answered for this output. For a SELECTED output it is the
+///   resolution that admitted it to the resolved set — including [`Resolution::All`] (the
+///   selection is "everything") and [`Resolution::ByCloneGroup`] (a mirror's other half), so a
+///   row can never claim a selector answered when none did. For a NON-selected output it is the
+///   step its identity resolves by (never `All`/`ByCloneGroup`) — the "which step of the chain
+///   produced the name" half of OUTPUTS-6.
+/// * `selected` — whether the output is in the resolved set: a tint target, or identity.
+/// * `mirror_of` — the clone group, when the compositor reports one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputReportRow {
+    /// The `wl_registry` global name — the handle an `Index` output is selected by, and the
+    /// join key between the live enumeration and the resolved set.
+    pub registry_name: u32,
+    /// The `wl_output` v4 name, `None` when the bind was below v4 (or a BestEffort output whose
+    /// name never arrived). Never filled with a fabricated value.
+    pub name: Option<String>,
+    /// The quality of this output's identity, as the adapter published it.
+    pub quality: SelectorQuality,
+    /// The chain step that answered for this output — see the type-level note for the two cases.
+    pub resolution: Resolution,
+    /// In the resolved set (a tint target) or not (identity).
+    pub selected: bool,
+    /// The clone group, when the compositor reported one. `None` means "not known to be
+    /// mirrored", never "not mirrored" (`OutputInfo::mirror_of`'s own rule).
+    pub mirror_of: Option<String>,
+}
+
+/// Build one row per live output, in the enumeration's own order.
+///
+/// `resolved` is the set [`resolve_set`] produced for the same `outputs`; the join is by
+/// `registry_name`, the only handle both sides share. Every output in `outputs` produces exactly
+/// one row whether or not it is selected — the report's first promise is that nothing live is
+/// invisible — and the enumeration's order is preserved (ascending registry name, the adapter's
+/// own `BTreeMap` order), so two runs against one topology are byte-identical.
+pub fn report_rows(resolved: &ResolvedSet, outputs: &[OutputInfo]) -> Vec<OutputReportRow> {
+    outputs
+        .iter()
+        .map(|o| {
+            let entry = resolved
+                .outputs
+                .iter()
+                .find(|r| r.registry_name == o.registry_name);
+            OutputReportRow {
+                registry_name: o.registry_name,
+                name: (!o.output_name.is_empty()).then(|| o.output_name.clone()),
+                quality: o.selector_quality,
+                resolution: entry.map_or_else(|| identity_step(o), |r| r.resolution),
+                selected: entry.is_some(),
+                mirror_of: o.mirror_of.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Which chain step answers for an output **on its own identity**, with no selector involved.
+///
+/// This is the non-selected half of the `resolved-by` column, and it follows the chain's own
+/// quality gate exactly ([`resolve_selector`]): an `Index` output may be matched only by its
+/// registry name, and a `Stable`/`BestEffort` output is tried by name first, then by
+/// description. A `BestEffort` output carrying neither string falls to `ByIndex`, which is the
+/// honest answer — there is nothing else it could answer to.
+fn identity_step(o: &OutputInfo) -> Resolution {
+    match o.selector_quality {
+        SelectorQuality::Index => Resolution::ByIndex,
+        SelectorQuality::Stable | SelectorQuality::BestEffort => {
+            if !o.output_name.is_empty() {
+                Resolution::ByName
+            } else if !o.description.is_empty() {
+                Resolution::ByDescription
+            } else {
+                Resolution::ByIndex
+            }
+        }
+    }
+}
+
+/// The display name: the `wl_output` v4 name, or `registry-N` when there is none.
+///
+/// 🔴 **THE FALLBACK IS A LABEL, NOT A NAME.** A below-v4 bind has no name event to receive, so
+/// `registry-N` says exactly which handle the output DOES have — its `wl_registry` global name,
+/// the one thing an `Index` output can be selected by. Printing anything that looks like a
+/// connector name here would be the fabrication `src/backend.rs` refuses.
+fn display_name(row: &OutputReportRow) -> String {
+    match &row.name {
+        Some(name) => name.clone(),
+        None => format!("registry-{}", row.registry_name),
+    }
+}
+
+/// The quality column's word — the enum's own spelling, as the plan's table has it.
+fn quality_word(q: SelectorQuality) -> &'static str {
+    match q {
+        SelectorQuality::Stable => "Stable",
+        SelectorQuality::BestEffort => "BestEffort",
+        SelectorQuality::Index => "Index",
+    }
+}
+
+/// The resolved-by column's word, shared by both renderers so the text and the JSON cannot
+/// disagree about a step. `clone-group` and not `byclonegroup`: the column names the STEP a
+/// reader recognises (`name`, `description`, `index`) and the two set-level answers (`all`,
+/// `clone-group`) in the same vocabulary the README uses.
+fn resolution_word(r: Resolution) -> &'static str {
+    match r {
+        Resolution::ByName => "name",
+        Resolution::ByDescription => "description",
+        Resolution::ByIndex => "index",
+        Resolution::All => "all",
+        Resolution::ByCloneGroup => "clone-group",
+    }
+}
+
+/// The JSON `quality` word: [`quality_word`]'s value lowercased, so a consumer keys on a fixed
+/// lowercase token rather than on a display string.
+fn quality_token(q: SelectorQuality) -> &'static str {
+    match q {
+        SelectorQuality::Stable => "stable",
+        SelectorQuality::BestEffort => "besteffort",
+        SelectorQuality::Index => "index",
+    }
+}
+
+/// Render the report as aligned columns: NAME, QUALITY, RESOLVED-BY, STATE, MIRROR.
+///
+/// The NAME column is `name_width.max(longest display name)` — the requested width is a FLOOR,
+/// so a long connector name widens the whole table instead of breaking the alignment or being
+/// truncated. The remaining columns are sized from their own widest possible value, header
+/// included (`BestEffort` → 10, `RESOLVED-BY`/`description`/`clone-group` → 11, `selected` → 8),
+/// so they never move when the data changes.
+///
+/// A host with no outputs renders one honest line rather than a header with nothing under it:
+/// an empty table reads like a bug, and "no outputs are connected" is a fact worth stating.
+pub fn render_report(rows: &[OutputReportRow], name_width: usize) -> String {
+    if rows.is_empty() {
+        return "meredian: no outputs are connected to this compositor\n".to_string();
+    }
+    let name_col = name_width.max(rows.iter().map(|r| display_name(r).len()).max().unwrap_or(0));
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<name_col$}  {:<10}  {:<11}  {:<8}  {}\n",
+        "NAME", "QUALITY", "RESOLVED-BY", "STATE", "MIRROR"
+    ));
+    for row in rows {
+        // Blank, never `none`: a monitor with no reported group says NOTHING here, because
+        // `None` means "not known to be mirrored" and a word would turn that into "not mirrored".
+        let mirror = row
+            .mirror_of
+            .as_deref()
+            .map(|g| format!("group={g}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{:<name_col$}  {:<10}  {:<11}  {:<8}  {mirror}\n",
+            display_name(row),
+            quality_word(row.quality),
+            resolution_word(row.resolution),
+            if row.selected { "selected" } else { "identity" },
+        ));
+    }
+    out
+}
+
+/// Render the same rows as one JSON array of objects.
+///
+/// The fields carry the columns' data: `name` (the `wl_output` v4 name, `null` when absent — the
+/// `registry-N` fallback is a TEXT rendering and deliberately not repeated here, so a consumer
+/// cannot mistake it for a connector name), `registry_name` (the handle an `Index` output is
+/// selected by), `quality` and `resolution` as lowercase strings, `selected`, and `mirror_of`.
+///
+/// `serde_json` is already a direct dependency (`status --json`, 04-05), and the derived struct
+/// fixes the field order to the declaration order rather than to a map's iteration order.
+pub fn render_report_json(rows: &[OutputReportRow]) -> String {
+    #[derive(serde::Serialize)]
+    struct RowJson<'a> {
+        name: Option<&'a str>,
+        registry_name: u32,
+        quality: &'static str,
+        resolution: &'static str,
+        selected: bool,
+        mirror_of: Option<&'a str>,
+    }
+    let document: Vec<RowJson> = rows
+        .iter()
+        .map(|row| RowJson {
+            name: row.name.as_deref(),
+            registry_name: row.registry_name,
+            quality: quality_token(row.quality),
+            resolution: resolution_word(row.resolution),
+            selected: row.selected,
+            mirror_of: row.mirror_of.as_deref(),
+        })
+        .collect();
+    serde_json::to_string(&document).unwrap_or_else(|_| String::from("[]"))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

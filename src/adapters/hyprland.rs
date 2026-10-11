@@ -57,7 +57,7 @@
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::globals::{Global, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
@@ -80,6 +80,24 @@ const MANAGER_INTERFACE: &str = "hyprland_ctm_control_manager_v1";
 /// `description` events were introduced. Asking for more **panics** rather than returning an
 /// error, so every bind clamps to this instead.
 const MAX_WL_OUTPUT_VERSION: u32 = 4;
+
+/// Bind every advertised `wl_output` into `state`, and nothing else.
+///
+/// 🔴 **THE ONE OUTPUT-ENUMERATION BODY.** `from_connection` calls this between its presence
+/// check and its manager bind; [`HyprlandBackend::enumerate_outputs`] calls it on a
+/// manager-free path for `meredian outputs` (OUTPUTS-6). Sharing the loop — and, below,
+/// `rebuild_info` — is what makes the report "the same live enumeration the daemon uses"
+/// rather than a second discovery path that could drift from it.
+fn bind_advertised_outputs(
+    globals: &GlobalList,
+    advertised: &[Global],
+    state: &mut State,
+    qh: &QueueHandle<State>,
+) {
+    for global in advertised.iter().filter(|g| g.interface == "wl_output") {
+        state.add_output(globals.registry(), global.name, global.version, qh);
+    }
+}
 
 /// What `blocked` actually told us, in the words a user can act on.
 ///
@@ -417,10 +435,11 @@ impl HyprlandBackend {
             })?;
 
         // Enumerate the outputs through the registry proxy, in ascending registry-name order.
+        // The loop itself lives in `bind_advertised_outputs` because the CTM-free report path
+        // (`enumerate_outputs`, OUTPUTS-6) performs the SAME enumeration — one body, so the two
+        // cannot drift.
         let qh = queue.handle();
-        for global in advertised.iter().filter(|g| g.interface == "wl_output") {
-            state.add_output(globals.registry(), global.name, global.version, &qh);
-        }
+        bind_advertised_outputs(&globals, &advertised, &mut state, &qh);
 
         // One round trip, so the v4 identity events the compositor already queued — and a
         // `blocked` event if we lost the race for the manager — have actually been dispatched
@@ -444,6 +463,51 @@ impl HyprlandBackend {
             marshal: S24_8,
             topology: Box::new(crate::topology::NoTopology),
         })
+    }
+
+    /// Enumerate the compositor's live outputs **without binding the CTM manager**.
+    ///
+    /// 🔴 **WHY A REPORT NEEDS ITS OWN ENTRY POINT, AND WHY IT IS NOT A SECOND DISCOVERY
+    /// PATH.** [`from_connection`](Self::from_connection) refuses when
+    /// `hyprland_ctm_control_manager_v1` is absent, because a backend that cannot write is
+    /// useless to the daemon. A *report* is the opposite case: `meredian outputs` (OUTPUTS-6)
+    /// answers "what are my outputs called, and how trustworthy is each name" on compositors
+    /// that cannot be tinted at all — this host's niri among them — and it must make **no CTM
+    /// request** to do it. So this function performs the same enumeration `from_connection`
+    /// performs — the same [`bind_advertised_outputs`] loop, the same single roundtrip, the same
+    /// `rebuild_info` derivation fed by the caller's topology source — and skips only the
+    /// manager presence check and the manager bind. There is no second parser and no second
+    /// identity rule, so the report cannot disagree with what the daemon would enumerate.
+    ///
+    /// The connection is a parameter (rather than connecting here) so tests can drive it over a
+    /// `FakeCompositor` socket, exactly as `from_connection` is driven.
+    pub fn enumerate_outputs(
+        conn: Connection,
+        topology: &dyn crate::topology::OutputTopology,
+    ) -> Result<Vec<OutputInfo>, AdapterError> {
+        let (events_tx, _events_rx) = channel();
+        let (globals, mut queue) = registry_queue_init::<State>(&conn)
+            .map_err(|e| AdapterError::Unavailable { detail: e.to_string() })?;
+        let mut state = State::new(events_tx);
+        let advertised = globals.contents().clone_list();
+        let qh = queue.handle();
+        bind_advertised_outputs(&globals, &advertised, &mut state, &qh);
+        queue.roundtrip(&mut state).map_err(|e| {
+            AdapterError::Unavailable { detail: format!("initial roundtrip failed: {e:?}") }
+        })?;
+        let mut info = Vec::new();
+        state.rebuild_info(topology, &mut info);
+        Ok(info)
+    }
+
+    /// `Connection::connect_to_env()` then [`enumerate_outputs`](Self::enumerate_outputs) — the
+    /// shape [`connect`](Self::connect) has for the write path.
+    pub fn enumerate_live_outputs(
+        topology: &dyn crate::topology::OutputTopology,
+    ) -> Result<Vec<OutputInfo>, AdapterError> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| AdapterError::Unavailable { detail: e.to_string() })?;
+        Self::enumerate_outputs(conn, topology)
     }
 
     /// The one and only capability this adapter can report.
@@ -944,6 +1008,158 @@ mod tests {
         assert!(!be.topology().availability().reported(), "the default, before injection");
         assert_eq!(be.topology().clone_group("DP-1"), None);
         fx.stop();
+    }
+
+    // ---------------------------------------------------------------------------
+    // 06-05 / OUTPUTS-6: the CTM-free enumeration `meredian outputs` is built on
+    // ---------------------------------------------------------------------------
+
+    /// 🔴 **THE SAME ENUMERATION, PROVEN AGAINST THE WRITE PATH'S OWN.** `from_connection` and
+    /// `enumerate_outputs` are driven over two identical fixtures, and the published
+    /// `OutputInfo` lists must be equal. That is the report's "cannot drift" claim as an
+    /// assertion: a later change that touches one body and not the other goes red here rather
+    /// than making the report quietly disagree with what the daemon enumerates.
+    #[test]
+    fn hyland_the_report_enumeration_matches_the_backend_over_one_fixture_shape() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
+        let from_backend = adapter_over(&fx).outputs().to_vec();
+        fx.stop();
+
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+        let from_report = HyprlandBackend::enumerate_outputs(conn, &crate::topology::NoTopology)
+            .expect("enumerate_outputs over the fake compositor");
+        fx.stop();
+
+        assert_eq!(
+            from_report, from_backend,
+            "the report path must publish exactly what the write path publishes — same binds, \
+             same roundtrip, same `rebuild_info` derivation"
+        );
+    }
+
+    /// 🔴 **"IT MAKES NO CTM REQUEST" IS THE POINT, SO IT IS WITNESSED ON THE WIRE.** The
+    /// fixture records `Recorded::ManagerBound` when a client binds the manager, so a CTM-free
+    /// enumeration must produce NONE — and the SAME fixture shape driven through
+    /// `from_connection` MUST produce one. The positive control is what stops the assertion
+    /// from passing for a fixture that simply records nothing.
+    #[test]
+    fn hyland_the_report_enumeration_binds_no_ctm_manager() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+        let _ = HyprlandBackend::enumerate_outputs(conn, &crate::topology::NoTopology)
+            .expect("enumerate_outputs over the fake compositor");
+        let recorded = fx.recorded();
+        assert!(
+            !recorded.iter().any(|r| matches!(r, Recorded::ManagerBound { .. })),
+            "the report path must bind no CTM manager, so it can never make a CTM request: \
+             {recorded:?}"
+        );
+        fx.stop();
+
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
+        let _be = adapter_over(&fx);
+        assert!(
+            fx.recorded().iter().any(|r| matches!(r, Recorded::ManagerBound { .. })),
+            "the positive control: the write path DOES bind the manager, so the fixture can see one"
+        );
+        fx.stop();
+    }
+
+    /// 🔴 **THE REPORT DRIVEN OVER A BELOW-v4 HARNESS SESSION — the Index column, end to end.**
+    /// Below v4 neither `name` nor `description` can arrive, so the production derivation
+    /// degrades to `SelectorQuality::Index` with empty strings, and the report must show the
+    /// honest pair: `registry-N` for the name and `index` for the step. This host cannot
+    /// produce the case live (niri advertises v4), which is why the harness session is the
+    /// witness — and it is driven through the CTM-free path, so the fixture advertises the
+    /// manager and the report never touches it.
+    #[test]
+    fn hyland_the_report_over_a_below_v4_session_shows_index_and_registry_names() {
+        use crate::config::SelectionSet;
+        use crate::outputs::{
+            OutputWarning, WarningTarget, render_report, report_rows, resolve_set,
+        };
+
+        let mut fx = FakeCompositor::start(2, 3, &["DP-1", "DP-2"]);
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+        let outputs = HyprlandBackend::enumerate_outputs(conn, &crate::topology::NoTopology)
+            .expect("enumerate_outputs over the below-v4 fixture");
+        fx.stop();
+
+        assert_eq!(outputs.len(), 2, "the fixture advertises two outputs");
+        for info in &outputs {
+            assert_eq!(
+                info.selector_quality,
+                SelectorQuality::Index,
+                "below v4 neither identity event exists: {info:?}"
+            );
+            assert!(info.output_name.is_empty(), "no name may be fabricated: {info:?}");
+        }
+
+        let resolved = resolve_set(
+            &SelectionSet::all(),
+            &outputs,
+            &mut OutputWarning::new(),
+            WarningTarget::Startup,
+        );
+        let text = render_report(
+            &report_rows(&resolved, &outputs),
+            crate::outputs::DEFAULT_NAME_WIDTH,
+        );
+        assert!(text.contains("Index"), "the quality column is honest: {text}");
+        assert!(
+            text.contains(&format!("registry-{}", outputs[0].registry_name)),
+            "the name column falls back to the registry handle, never a fabricated name: {text}"
+        );
+        assert!(
+            !text.contains("DP-1"),
+            "a below-v4 bind has no name event, so the fixture's output_names labels must not \
+             appear anywhere: {text}"
+        );
+    }
+
+    /// The v4 positive control for the test above: the same report over a v4 session shows
+    /// `Stable` names, the `name` step for a selector that answered by name, and `identity`
+    /// for an output no selector selected.
+    #[test]
+    fn hyland_the_report_over_a_v4_session_shows_stable_names_and_both_states() {
+        use crate::config::SelectionSet;
+        use crate::outputs::{
+            OutputWarning, WarningTarget, render_report, report_rows, resolve_set,
+        };
+
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
+        let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
+        let outputs = HyprlandBackend::enumerate_outputs(conn, &crate::topology::NoTopology)
+            .expect("enumerate_outputs over the fake compositor");
+        fx.stop();
+        assert_eq!(outputs.len(), 2);
+        for info in &outputs {
+            assert_eq!(info.selector_quality, SelectorQuality::Stable, "{info:?}");
+        }
+
+        // Select exactly ONE output, by its registry handle (the fixture names every output
+        // identically, so a name selector could not distinguish them).
+        let first = outputs[0].registry_name;
+        let selection = SelectionSet {
+            include: vec![first.to_string()],
+            exclude: Vec::new(),
+        };
+        let resolved = resolve_set(
+            &selection,
+            &outputs,
+            &mut OutputWarning::new(),
+            WarningTarget::Startup,
+        );
+        let text = render_report(
+            &report_rows(&resolved, &outputs),
+            crate::outputs::DEFAULT_NAME_WIDTH,
+        );
+        assert!(text.contains("Stable"), "{text}");
+        assert!(text.contains("selected"), "the named output is a tint target: {text}");
+        assert!(text.contains("identity"), "the other one is not: {text}");
+        assert!(text.contains("index"), "it entered by its registry handle: {text}");
+        assert!(text.contains("name"), "the unselected one resolves by its v4 name: {text}");
     }
 
     // ---------------------------------------------------------------------------
