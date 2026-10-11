@@ -45,6 +45,14 @@
 //! deliberately never spells the call's own argument: a grep that counts a literal is a grep that
 //! measures the documentation, a trap this repository has already recorded more than once.
 //!
+//! 06-07 extends the same machine to the chain's OWN degradation: a selector that resolved at a
+//! lower rung than the `wl_output` v4 name, or a live output whose identity is below `Stable`, is
+//! announced through [`ChainFallback`] on the same events — startup, a topology change, a report
+//! run — and latched on the whole observed state, so an identical repeat is silent and only a
+//! change re-fires. Both warning kinds reach stderr through ONE private emission point, so the
+//! repo-wide `meredian: ` prefix is spelled once and the module's source-shape witness still
+//! counts exactly one raw print call.
+//!
 //! Note the shape this produces: nothing here decides *what the daemon should do* with an
 //! unusable selector. [`resolve_set`] is the one that does — unknown selector → all outputs *with*
 //! the warning; empty selector → all outputs *silently* — and it is a pure function of a
@@ -318,6 +326,12 @@ pub fn resolve_set(
     target: WarningTarget,
 ) -> ResolvedSet {
     let total = outputs.len();
+    // 🔴 06-07: ONE RESOLVE EVENT'S chain-degradation evidence, collected here because this is the
+    // ONE funnel every path already runs through — the daemon (startup via `with_output_selection`
+    // / `new`, topology change via `tick` step 0, both through `AppState::reselect`) and
+    // `meredian outputs` (via `run_outputs`). Collected, then handed to the machine ONCE at the
+    // end: the notices describe the whole event, and the latch compares the whole state.
+    let mut fallbacks: Vec<ChainFallback> = Vec::new();
 
     // Steps 1 and 2 — an empty include is EVERY output, quietly; otherwise each entry goes
     // through the chain and the misses are COLLECTED rather than discarded.
@@ -332,6 +346,14 @@ pub fn resolve_set(
         for entry in &selection.include {
             match resolve_selector(entry, outputs) {
                 Some(r) => {
+                    // 🔴 06-07: a lower-rung match is ANNOUNCED, not merely reported. Recorded
+                    // BEFORE the dedup check, because the notice is about the SELECTOR event, not
+                    // about set membership: an aliased entry resolving to an already-selected
+                    // output still fell back a step, and dropping its notice would be the silence
+                    // this plan exists to close.
+                    if r.resolution != Resolution::ByName {
+                        fallbacks.push(step_fallback(entry, &r, outputs));
+                    }
                     let output: ResolvedOutput = r.into();
                     // Deduplicated by REGISTRY NAME, so two names for one monitor — or the same
                     // name twice — is one output rather than a doubled write.
@@ -356,6 +378,13 @@ pub fn resolve_set(
     // normal case for an exclude, and warning about it would be noise on every hotplug.
     for entry in &selection.exclude {
         if let Some(r) = resolve_selector(entry, outputs) {
+            // 🔴 06-07: a resolved exclude at a lower rung is the same fallback as an include at
+            // one — the user wrote a selector, and it did not answer by a name. An UNMATCHED
+            // exclude stays silent, exactly as before: a monitor that is not plugged in right
+            // now is the normal case for an exclude.
+            if r.resolution != Resolution::ByName {
+                fallbacks.push(step_fallback(entry, &r, outputs));
+            }
             selected.retain(|c| c.registry_name != r.registry_name);
         }
     }
@@ -385,17 +414,39 @@ pub fn resolve_set(
     // Step 6 — ascending registry name, the adapter's own order.
     selected.sort_unstable_by_key(|o| o.registry_name);
 
-    // The warning, last: it is about the set that is about to be applied, so `resolved` is the
-    // FINAL count — 0 on the fallback path, which is the arm that fires, and `total` on the quiet
-    // all-selection, which is the arm that stands down. The selector argument is the whole
-    // include list joined, so the machine's latch keys on EVERY name the user wrote: changing one
-    // of them is a new event even when the count did not move.
+    // 🔴 06-07: the sub-Stable identities, in the enumeration's own ascending registry-name
+    // order. These are not selector events — the output's IDENTITY itself is below `Stable`, so
+    // any selection on this host deserves to hear it once: a below-v4 bind can be selected only
+    // by its registry index, and a BestEffort match is a weaker claim. `Stable` is the only
+    // quality that needs no notice.
+    for o in outputs {
+        match o.selector_quality {
+            SelectorQuality::Stable => {}
+            SelectorQuality::Index => fallbacks.push(ChainFallback::Index {
+                label: output_label(o),
+                registry_name: o.registry_name,
+            }),
+            SelectorQuality::BestEffort => fallbacks.push(ChainFallback::BestEffort {
+                label: output_label(o),
+                registry_name: o.registry_name,
+            }),
+        }
+    }
+
+    // The warnings, last: the chain-degradation notes FIRST — the resolution detail precedes the
+    // set-level consequence — then the selector-level fallback, which is about the set that is
+    // about to be applied, so `resolved` is the FINAL count: 0 on the fallback path, which is the
+    // arm that fires, and `total` on the quiet all-selection, which is the arm that stands down.
+    // The selector argument is the whole include list joined, so the machine's latch keys on
+    // EVERY name the user wrote: changing one of them is a new event even when the count did not
+    // move. Each machine latches on its own state, so an identical event prints nothing.
     let selector: Option<String> = if selection.is_all() {
         None
     } else {
         Some(selection.include.join(", "))
     };
     let resolved_count = if fell_back_to_all { 0 } else { selected.len() };
+    warn.note_chain(target, &fallbacks);
     warn.note(target, selector.as_deref(), resolved_count, total);
 
     ResolvedSet {
@@ -403,6 +454,26 @@ pub fn resolve_set(
         fell_back_to_all,
         unmatched,
         clone_expanded,
+    }
+}
+
+/// The [`ChainFallback::Step`] for one lower-rung match: the selector as the user wrote it, the
+/// step that actually answered, and the matched output's label — [`output_label`]'s spelling, so
+/// the warning and the report row cannot name the output differently.
+///
+/// The lookup cannot fail in practice (`resolve_selector` returned a `registry_name` from this
+/// same slice), and the fallback still spells the output the one honest way rather than panicking
+/// on an invariant: `registry-N` is what an output with no name is called on every surface.
+fn step_fallback(selector: &str, r: &Resolved, outputs: &[OutputInfo]) -> ChainFallback {
+    let output = outputs
+        .iter()
+        .find(|o| o.registry_name == r.registry_name)
+        .map(output_label)
+        .unwrap_or_else(|| label(None, r.registry_name));
+    ChainFallback::Step {
+        selector: selector.to_string(),
+        step: r.resolution,
+        output,
     }
 }
 
@@ -516,11 +587,65 @@ pub enum WarningTarget {
     ResolvedSetChanged,
 }
 
+/// 🔴 **ONE RESOLVE EVENT'S CHAIN-DEGRADATION EVIDENCE — 06-07's gap-2 closure.**
+///
+/// OUTPUTS-2's words are "each fallback emits a loud, persistent warning", and the chain's lower
+/// rungs used to resolve silently: only the selector-level fallback (`resolved == 0`) warned,
+/// while a match by `description` or by registry `index`, and an output whose identity is below
+/// `Stable`, produced a report cell and nothing on stderr. This type is the notice for those
+/// events, and — like [`OutputWarning::note`] — it is about an EVENT (a resolve), never a frame.
+///
+/// The three variants exist for three different degradations, and each names what a user can
+/// check:
+///
+/// * [`ChainFallback::Step`] — the selector answered at a lower rung than the `wl_output` v4
+///   name, so the name the user wrote did not match as a name. `step` is the [`Resolution`] that
+///   did answer, spelled by the report's own `resolution_word` when the line is rendered, so a
+///   warning and a `RESOLVED-BY` cell cannot disagree.
+/// * [`ChainFallback::Index`] — a live output bound **below `wl_output` v4**, so no `name` or
+///   `description` event exists; it can be selected only by its registry index, and its label is
+///   `registry-N` rather than a fabricated name.
+/// * [`ChainFallback::BestEffort`] — a live output whose `name`/`description` pair did not both
+///   arrive, or disagreed; a match on it is a weaker claim, so the line says so.
+///
+/// `Eq` (not merely `PartialEq`) because the latch compares whole states: a repeated identical
+/// event must be recognisable as identical, which is what makes the warning event-driven.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainFallback {
+    /// A selector resolved at a lower rung than the `wl_output` v4 name.
+    Step {
+        /// The selector as the user wrote it.
+        selector: String,
+        /// The step that actually answered.
+        step: Resolution,
+        /// The label of the output it matched — [`output_label`]'s spelling.
+        output: String,
+    },
+    /// A live output bound below `wl_output` v4: no name or description event exists.
+    Index {
+        /// The output's label: `registry-N`, the same spelling the report prints.
+        label: String,
+        /// The `wl_registry` global name — the handle this output can be selected by.
+        registry_name: u32,
+    },
+    /// A live output whose name/description pair did not both arrive, or disagreed.
+    BestEffort {
+        /// The output's label: its `wl_output` v4 name, or `registry-N` when it has none.
+        label: String,
+        /// The `wl_registry` global name, for a reader cross-checking `meredian outputs`.
+        registry_name: u32,
+    },
+}
+
 /// The fallback-warning state: one latch, one remembered set.
 ///
 /// [`OutputWarning::note`] is called by 06-02's runtime on events, never per frame. The latching
 /// rule is D2's: fire at startup, fire again when the resolved set actually changes, and hold an
 /// active state until the selector resolves.
+///
+/// [`OutputWarning::note_chain`] is the same rule for the chain's degradation notes: one latch
+/// holding the whole observed [`ChainFallback`] state, so an identical event is silent and only a
+/// change re-fires.
 pub struct OutputWarning {
     /// Whether a "falling back to all outputs" warning is currently in effect.
     ///
@@ -536,12 +661,21 @@ pub struct OutputWarning {
     /// from a repeat. The latch-only version was written first and watched failing the requalifying
     /// test; this field is what closed it. Recorded as a measured amendment, not a preference.
     latched: Option<(Option<String>, usize, usize)>,
+    /// 🔴 **06-07: THE CHAIN-DEGRADATION LATCH — the whole state of the last chain event noted.**
+    ///
+    /// `None` means "the last event had no degradation" (an empty slice stands the chain warning
+    /// down); `Some(v)` is the exact vector the last event announced. The comparison is a whole
+    /// vector equality, so an identical repeat is silent and any change — a different selector, a
+    /// different step, an output that appeared or went `Stable` — re-fires. Never written on the
+    /// frame path: `note_chain` is called once per `resolve_set`, and `resolve_set` runs on
+    /// events (startup, a topology change, a report run).
+    chain_latched: Option<Vec<ChainFallback>>,
 }
 
 impl OutputWarning {
     /// A machine that has warned about nothing yet.
     pub fn new() -> Self {
-        Self { active: false, latched: None }
+        Self { active: false, latched: None, chain_latched: None }
     }
 
     /// Whether a fallback is currently in effect.
@@ -588,14 +722,74 @@ impl OutputWarning {
 
         self.active = true;
         self.latched = Some(state);
-        eprintln!("meredian: {}", message(target, selector, resolved, total));
+        emit(&message(target, selector, resolved, total));
         true
+    }
+
+    /// Note the degraded resolutions of ONE resolve event — the chain's lower-rung matches and
+    /// the live outputs whose identity is below `Stable` — and return `true` iff this call emitted
+    /// at least one line.
+    ///
+    /// The rules mirror [`OutputWarning::note`]'s, in the same order:
+    ///
+    /// * **An empty slice stands the chain warning down**: the latch is cleared and nothing is
+    ///   printed. An event with no degradation is the healthy case, and clearing (rather than
+    ///   merely bypassing) is what lets the same degradation warn again after a recovery.
+    /// * **The same state as last time**: return `false` and print nothing. This is the arm that
+    ///   makes the chain warning event-driven: a caller that repeated the event would still print
+    ///   exactly once per change.
+    /// * **Anything else**: store a clone of the slice, print one line per notice, return `true`.
+    ///   One line per notice and not one summary line, because each notice names a different
+    ///   thing a user can check (a selector, or an output's identity).
+    pub fn note_chain(&mut self, target: WarningTarget, fallbacks: &[ChainFallback]) -> bool {
+        if fallbacks.is_empty() {
+            self.chain_latched = None;
+            return false;
+        }
+        if self.chain_latched.as_deref() == Some(fallbacks) {
+            return false;
+        }
+        self.chain_latched = Some(fallbacks.to_vec());
+        for f in fallbacks {
+            emit(&chain_message(target, f));
+        }
+        true
+    }
+
+    /// The chain-degradation state currently announced — the same reason
+    /// [`OutputWarning::is_active`] exists: the decisions must be observable without scraping
+    /// stderr.
+    ///
+    /// Read by this plan's witnesses (which assert the exact content and use it to prove the latch
+    /// through [`OutputWarning::note_chain`]'s return value) and available to a future report that
+    /// wants to repeat what was announced. Empty when nothing is latched — the same value an empty
+    /// event produced, which is why a silence proof in the tests must assert non-emptiness FIRST:
+    /// `note_chain` on an empty slice clears the latch and returns `false`, so an empty state can
+    /// never be the sole witness of a latch.
+    pub fn chain_state(&self) -> &[ChainFallback] {
+        self.chain_latched.as_deref().unwrap_or(&[])
     }
 }
 
 impl Default for OutputWarning {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 🔴 **THE MODULE'S ONE EMISSION POINT.** Both warning kinds reach stderr through here, so the
+/// repo-wide `meredian: ` prefix is spelled once and the module's source-shape witness (which
+/// counts lines starting with the call) still finds exactly ONE raw line.
+fn emit(body: &str) {
+    eprintln!("meredian: {body}");
+}
+
+/// The opening words both warning kinds share, so they cannot drift apart: the same event means
+/// the same phrase whether it is the selector-level fallback or a chain-degradation note.
+fn when_word(target: WarningTarget) -> &'static str {
+    match target {
+        WarningTarget::Startup => "at startup",
+        WarningTarget::ResolvedSetChanged => "the live output set changed",
     }
 }
 
@@ -606,14 +800,38 @@ fn message(target: WarningTarget, selector: Option<&str>, resolved: usize, total
         Some(s) => format!("output selector '{s}'"),
         None => "no output selector".to_string(),
     };
-    let when = match target {
-        WarningTarget::Startup => "at startup",
-        WarningTarget::ResolvedSetChanged => "the live output set changed",
-    };
+    let when = when_word(target);
     format!(
         "{when}, {selector} matched {resolved} of {total} live outputs; \
          tinting ALL {total} outputs until the selector resolves"
     )
+}
+
+/// The exact line one [`ChainFallback`] prints — pure, like [`message`], so the wording is
+/// assertable exactly rather than by "contains".
+///
+/// A [`ChainFallback::Step`]'s `{step}` comes from the report's own `resolution_word`
+/// (`description` / `index`), so the warning and a `RESOLVED-BY` cell cannot spell the same step
+/// two ways. The two identity lines spell the output with [`output_label`] — the report's own
+/// spelling — so a below-v4 output reads `registry-N` on both surfaces.
+fn chain_message(target: WarningTarget, f: &ChainFallback) -> String {
+    let when = when_word(target);
+    match f {
+        ChainFallback::Step { selector, step, output } => format!(
+            "{when}, output selector '{selector}' resolved by {}, not by a wl_output v4 name, \
+             to '{output}'; the resolution chain fell back a step",
+            resolution_word(*step)
+        ),
+        ChainFallback::Index { label, registry_name } => format!(
+            "{when}, output '{label}' (registry {registry_name}) has Index identity — it bound \
+             below wl_output v4, so it can be selected only by its registry index"
+        ),
+        ChainFallback::BestEffort { label, registry_name } => format!(
+            "{when}, output '{label}' (registry {registry_name}) has BestEffort identity — only \
+             one of the wl_output v4 name/description events arrived, so a match on it is a \
+             weaker claim"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -716,17 +934,37 @@ fn identity_step(o: &OutputInfo) -> Resolution {
     }
 }
 
-/// The display name: the `wl_output` v4 name, or `registry-N` when there is none.
+/// The label rule, stated ONCE: a name if the output has one, `registry-N` if it does not.
+///
+/// 🔴 **THE ONE SPELLING OF AN UNNAMED OUTPUT.** Both surfaces that print an output — the chain
+/// warnings ([`output_label`]) and the report ([`display_name`]) — route through here, so a
+/// warning line and a report row can never spell a below-v4 output differently. Two spellings
+/// would read as two different monitors, which is the failure this exists to prevent.
+fn label(name: Option<&str>, registry_name: u32) -> String {
+    match name {
+        Some(name) => name.to_string(),
+        None => format!("registry-{registry_name}"),
+    }
+}
+
+/// The label for a live [`OutputInfo`], as the chain warnings spell it: the `wl_output` v4 name,
+/// or `registry-N` when there is none.
 ///
 /// 🔴 **THE FALLBACK IS A LABEL, NOT A NAME.** A below-v4 bind has no name event to receive, so
 /// `registry-N` says exactly which handle the output DOES have — its `wl_registry` global name,
 /// the one thing an `Index` output can be selected by. Printing anything that looks like a
 /// connector name here would be the fabrication `src/backend.rs` refuses.
+fn output_label(o: &OutputInfo) -> String {
+    label(
+        (!o.output_name.is_empty()).then_some(o.output_name.as_str()),
+        o.registry_name,
+    )
+}
+
+/// The report row's display name — [`label`], the same function [`output_label`] uses, so the
+/// two surfaces cannot drift.
 fn display_name(row: &OutputReportRow) -> String {
-    match &row.name {
-        Some(name) => name.clone(),
-        None => format!("registry-{}", row.registry_name),
-    }
+    label(row.name.as_deref(), row.registry_name)
 }
 
 /// The quality column's word — the enum's own spelling, as the plan's table has it.
@@ -1146,6 +1384,200 @@ mod tests {
             "the one line must carry the repo's stderr prefix, not bare text: {:?}",
             calls[0]
         );
+    }
+
+    // -- 06-07: the chain-step and sub-Stable warning -----------------------------
+
+    /// The four line shapes, asserted EXACTLY (the `message` precedent) — a "contains" check
+    /// would pass for any wording, including one that dropped the step or the output.
+    #[test]
+    fn chain_messages_are_asserted_exactly() {
+        assert_eq!(
+            chain_message(
+                WarningTarget::Startup,
+                &ChainFallback::Step {
+                    selector: "Dell U2723QE 27\"".to_string(),
+                    step: Resolution::ByDescription,
+                    output: "HDMI-A-1".to_string(),
+                },
+            ),
+            "at startup, output selector 'Dell U2723QE 27\"' resolved by description, not by a \
+             wl_output v4 name, to 'HDMI-A-1'; the resolution chain fell back a step"
+        );
+        assert_eq!(
+            chain_message(
+                WarningTarget::ResolvedSetChanged,
+                &ChainFallback::Step {
+                    selector: "3".to_string(),
+                    step: Resolution::ByIndex,
+                    output: "HDMI-A-1".to_string(),
+                },
+            ),
+            "the live output set changed, output selector '3' resolved by index, not by a \
+             wl_output v4 name, to 'HDMI-A-1'; the resolution chain fell back a step"
+        );
+        assert_eq!(
+            chain_message(
+                WarningTarget::Startup,
+                &ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 },
+            ),
+            "at startup, output 'registry-7' (registry 7) has Index identity — it bound below \
+             wl_output v4, so it can be selected only by its registry index"
+        );
+        assert_eq!(
+            chain_message(
+                WarningTarget::Startup,
+                &ChainFallback::BestEffort { label: "HDMI-A-1".to_string(), registry_name: 8 },
+            ),
+            "at startup, output 'HDMI-A-1' (registry 8) has BestEffort identity — only one of \
+             the wl_output v4 name/description events arrived, so a match on it is a weaker claim"
+        );
+    }
+
+    /// The machine's own rules: fire once, silent on the identical state, re-fire on a changed
+    /// state, stand down — and CLEAR the latch — on an empty slice, so a recovery does not make
+    /// the next identical degradation permanent silence.
+    #[test]
+    fn note_chain_fires_once_refires_on_change_and_stands_down_on_empty() {
+        let step = ChainFallback::Step {
+            selector: "Dell U2723QE 27\"".to_string(),
+            step: Resolution::ByDescription,
+            output: "HDMI-A-1".to_string(),
+        };
+        let mut warning = OutputWarning::new();
+        assert!(
+            warning.note_chain(WarningTarget::Startup, std::slice::from_ref(&step)),
+            "the first event must print"
+        );
+        assert_eq!(warning.chain_state(), std::slice::from_ref(&step));
+        assert!(
+            !warning.note_chain(WarningTarget::Startup, std::slice::from_ref(&step)),
+            "the identical state must be silent"
+        );
+        assert!(
+            !warning.note_chain(WarningTarget::ResolvedSetChanged, std::slice::from_ref(&step)),
+            "the latch is on the state, not on the target word"
+        );
+
+        let index = ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 };
+        assert!(
+            warning.note_chain(WarningTarget::ResolvedSetChanged, std::slice::from_ref(&index)),
+            "a changed state is a new event"
+        );
+        assert_eq!(warning.chain_state(), std::slice::from_ref(&index));
+
+        assert!(
+            !warning.note_chain(WarningTarget::ResolvedSetChanged, &[]),
+            "an empty event stands the chain warning down"
+        );
+        assert!(warning.chain_state().is_empty(), "…and clears the latch");
+        assert!(
+            warning.note_chain(WarningTarget::Startup, std::slice::from_ref(&index)),
+            "…so the same degradation can warn again after a recovery"
+        );
+    }
+
+    /// 🔴 **THE DESCRIPTION STEP IS ANNOUNCED, AND THE SECOND IDENTICAL RESOLVE IS SILENT.** The
+    /// silence is proved through the machine's return value — the only observable thing a stderr
+    /// line has — and the non-empty assertion FIRST carries the RED if `resolve_set` never
+    /// latched: `note_chain` on an empty slice stands down and returns `false`, so it must not be
+    /// the sole witness.
+    #[test]
+    fn resolve_set_records_a_description_step_and_the_identical_second_run_is_silent() {
+        let outputs = three_live_outputs();
+        let mut warning = OutputWarning::new();
+        resolve_set(
+            &selection(&["Dell U2723QE 27\""], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        let observed = warning.chain_state().to_vec();
+        assert!(
+            !observed.is_empty(),
+            "the lower-rung match must latch a notice — this assertion carries the RED if it did not"
+        );
+        assert_eq!(
+            observed,
+            vec![ChainFallback::Step {
+                selector: "Dell U2723QE 27\"".to_string(),
+                step: Resolution::ByDescription,
+                output: "HDMI-A-1".to_string(),
+            }],
+            "exactly one Step, naming the selector, the step and the matched output's label"
+        );
+
+        // A second identical resolve is the per-frame case. The latch must not move, and the
+        // machine must be silent on the state the first event left behind.
+        resolve_set(
+            &selection(&["Dell U2723QE 27\""], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::ResolvedSetChanged,
+        );
+        assert_eq!(
+            warning.chain_state().to_vec(),
+            observed,
+            "the identical event must not double the latch"
+        );
+        assert!(
+            !warning.note_chain(WarningTarget::ResolvedSetChanged, &observed),
+            "an identical state is not re-announced"
+        );
+    }
+
+    /// 🔴 **EVERY SUB-STABLE IDENTITY IS ANNOUNCED, ASCENDING BY REGISTRY NAME — AND A FULLY
+    /// STABLE SET RECORDS NOTHING.** The positive control lives in the same test, so the notices
+    /// are the DATA and not the shape of the fixture.
+    #[test]
+    fn resolve_set_records_sub_stable_qualities_ascending_and_none_for_an_all_stable_set() {
+        let mut warning = OutputWarning::new();
+        resolve_set(
+            &selection(&["eDP-1"], &[]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert!(
+            warning.chain_state().is_empty(),
+            "a Stable-by-name resolve is not a degradation"
+        );
+
+        let outputs = vec![
+            output(2, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Stable),
+            // A below-v4 bind: no name, no description, and its label must be `registry-7`.
+            output(7, "", "", SelectorQuality::Index),
+            // One of the two events arrived, so a match on it is a weaker claim.
+            output(8, "HDMI-A-1", "", SelectorQuality::BestEffort),
+        ];
+        let mut warning = OutputWarning::new();
+        resolve_set(
+            &selection(&["eDP-1"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(
+            warning.chain_state().to_vec(),
+            vec![
+                ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 },
+                ChainFallback::BestEffort { label: "HDMI-A-1".to_string(), registry_name: 8 },
+            ],
+            "one notice per sub-Stable output, in the enumeration's own ascending order"
+        );
+    }
+
+    /// The label rule, shared with the report: a nameless output is spelled `registry-N` on BOTH
+    /// surfaces — the same literal the report's below-v4 test pins.
+    #[test]
+    fn the_label_for_a_nameless_output_is_the_reports_own_registry_spelling() {
+        let nameless = output(6, "", "", SelectorQuality::Index);
+        assert_eq!(output_label(&nameless), "registry-6");
+        let named = output(2, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Stable);
+        assert_eq!(output_label(&named), "eDP-1");
+        // …and the report row spells it the same way, because both go through `label`.
+        let rows = report_rows(&ResolvedSet::default(), std::slice::from_ref(&nameless));
+        assert_eq!(display_name(&rows[0]), output_label(&nameless));
     }
 
     // -- resolve_set ------------------------------------------------------------

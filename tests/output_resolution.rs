@@ -18,7 +18,10 @@
 
 use meredian::adapters::fake::{FakeBackend, FakeOutput};
 use meredian::backend::{BackendEvent, CtmBackend, OutputInfo, SelectorQuality};
-use meredian::outputs::{resolve_selector, Resolution, OutputWarning, WarningTarget};
+use meredian::config::SelectionSet;
+use meredian::outputs::{
+    resolve_selector, resolve_set, ChainFallback, OutputWarning, Resolution, WarningTarget,
+};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -305,6 +308,98 @@ fn the_warning_is_silent_when_the_selector_resolved() {
     assert!(!warning.is_active());
     // And with no live outputs there is nothing to fall back TO.
     assert!(!warning.note(WarningTarget::Startup, Some("DP-1"), 0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// 06-07 — the chain's degradation notes, through the public API
+// ---------------------------------------------------------------------------
+
+/// One selection with an include list and no excludes: the shape every case below needs.
+fn selection(include: &[&str]) -> SelectionSet {
+    SelectionSet {
+        include: include.iter().map(|s| (*s).to_string()).collect(),
+        exclude: Vec::new(),
+    }
+}
+
+/// The chain's lower rung is ANNOUNCED, and the latch makes the identical second event silent.
+/// The silence is proved through `note_chain`'s return value — "the only observable thing a
+/// stderr line has" (this file's own precedent) — with the non-empty assertion FIRST carrying
+/// the RED if `resolve_set` never latched: `note_chain` on an empty slice stands down and
+/// returns `false`, so it must not be the sole witness.
+#[test]
+fn a_lower_rung_match_is_announced_and_latches() {
+    let outputs = three_live_outputs();
+    let mut warning = OutputWarning::new();
+    resolve_set(
+        &selection(&["Dell U2723QE 27\""]),
+        &outputs,
+        &mut warning,
+        WarningTarget::Startup,
+    );
+    let observed = warning.chain_state().to_vec();
+    assert!(
+        !observed.is_empty(),
+        "the description match must latch a Step notice"
+    );
+    assert_eq!(
+        observed,
+        vec![ChainFallback::Step {
+            selector: "Dell U2723QE 27\"".to_string(),
+            step: Resolution::ByDescription,
+            output: "HDMI-A-1".to_string(),
+        }],
+        "the notice names the selector, the step and the matched output's label"
+    );
+
+    // A second, identical resolve: silent, and the latch must not have moved.
+    resolve_set(
+        &selection(&["Dell U2723QE 27\""]),
+        &outputs,
+        &mut warning,
+        WarningTarget::ResolvedSetChanged,
+    );
+    assert_eq!(warning.chain_state().to_vec(), observed);
+    assert!(!warning.note_chain(WarningTarget::ResolvedSetChanged, &observed));
+
+    // A CHANGED state re-fires: the same call with a different notice returns `true`.
+    let index = ChainFallback::Step {
+        selector: "3".to_string(),
+        step: Resolution::ByIndex,
+        output: "HDMI-A-1".to_string(),
+    };
+    assert!(
+        warning.note_chain(WarningTarget::ResolvedSetChanged, std::slice::from_ref(&index)),
+        "a changed state is a new event"
+    );
+    assert_eq!(warning.chain_state(), std::slice::from_ref(&index));
+}
+
+/// Every sub-Stable identity is announced once, ascending by registry name, with the report's own
+/// `registry-N` spelling for a below-v4 bind — and a fully Stable set records nothing.
+#[test]
+fn a_below_v4_and_best_effort_identity_are_announced_by_their_labels() {
+    let outputs = vec![
+        output(2, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Stable),
+        output(7, "", "", SelectorQuality::Index),
+        output(8, "HDMI-A-1", "", SelectorQuality::BestEffort),
+    ];
+    let mut warning = OutputWarning::new();
+    resolve_set(&selection(&["eDP-1"]), &outputs, &mut warning, WarningTarget::Startup);
+    assert_eq!(
+        warning.chain_state().to_vec(),
+        vec![
+            ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 },
+            ChainFallback::BestEffort { label: "HDMI-A-1".to_string(), registry_name: 8 },
+        ],
+        "one notice per sub-Stable output, ascending by registry name"
+    );
+
+    // The positive control: the same selection over a fully Stable set records nothing, so the
+    // notices are the data and not the shape of the fixture.
+    let mut warning = OutputWarning::new();
+    resolve_set(&selection(&["eDP-1"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+    assert!(warning.chain_state().is_empty());
 }
 
 // ---------------------------------------------------------------------------
