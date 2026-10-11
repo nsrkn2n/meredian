@@ -402,6 +402,61 @@ fn a_below_v4_and_best_effort_identity_are_announced_by_their_labels() {
     assert!(warning.chain_state().is_empty());
 }
 
+/// 🔴 **OUTPUTS-3: THE DOCUMENTED CLAIM AND THE MACHINERY ARE PINNED TO EACH OTHER.**
+///
+/// Half 1 asserts the README's words verbatim — the best-effort statement and the `wl_output`
+/// name spec's two clauses ("not guaranteed to be persistent across sessions", "not necessarily
+/// a DRM connector name") — and half 2 asserts the behaviour those words promise, from the SAME
+/// literals: "a match at a lower step prints a warning naming the selector and the output it
+/// matched". A doc edit that survives must still be a true statement about the code, the same
+/// way 06-02's empty-include witness pins its README sentence against `resolve_set`'s behaviour
+/// (the 05-05 lesson: a heading once satisfied a scope assertion while the body sentence was
+/// corrupted, so this witness pins SENTENCES).
+#[test]
+fn the_docs_state_selectors_are_best_effort_and_quote_the_spec() {
+    // ---- Half 1: the sentences are in the shipped documentation, verbatim.
+    let readme = include_str!("../README.md");
+    for needle in [
+        "best-effort and never guaranteed",
+        "not guaranteed to be persistent across sessions",
+        "not necessarily a DRM connector name",
+    ] {
+        assert!(
+            readme.contains(needle),
+            "README.md must state {needle:?} — the Output Selection section's own words"
+        );
+    }
+
+    // ---- Half 2: the behaviour the sentences promise, from the SAME literals.
+    //
+    // "a match at a lower step prints a warning naming the selector and the output it matched" —
+    // the description-only selector is that lower-step match, and the machine must HOLD the
+    // notice. (The line itself goes to stderr; `chain_state` is the observable decision, exactly
+    // as `is_active` is for the selector-level warning.)
+    let outputs = three_live_outputs();
+    let mut warning = OutputWarning::new();
+    resolve_set(
+        &selection(&["Dell U2723QE 27\""]),
+        &outputs,
+        &mut warning,
+        WarningTarget::Startup,
+    );
+    let observed = warning.chain_state().to_vec();
+    assert!(
+        !observed.is_empty(),
+        "the README promises 'a match at a lower step prints a warning'; the machinery must hold one"
+    );
+    assert_eq!(
+        observed,
+        vec![ChainFallback::Step {
+            selector: "Dell U2723QE 27\"".to_string(),
+            step: Resolution::ByDescription,
+            output: "HDMI-A-1".to_string(),
+        }],
+        "…naming the selector and the output it matched"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The quality reaches a CONSUMER, not just this test's fixtures
 // ---------------------------------------------------------------------------

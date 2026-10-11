@@ -93,6 +93,13 @@ selector), and it latches until the selector resolves. A per-frame warning would
 meet journald's rate limiting and *disappear* — taking with it the one line that
 would have told you why nothing got tinted.
 
+**Selectors are best-effort and never guaranteed.** The `wl_output` v4 `name` event's own
+specification says these names are *not guaranteed to be persistent across sessions*, and they
+are *not necessarily a DRM connector name* — a compositor may report a different string after a
+reboot, and the string need not match any `/sys/class/drm` connector. A selector is therefore a
+request resolved against what the compositor reports *now*: the chain above is the fallback, and
+a match at a lower step prints a warning naming the selector and the output it matched.
+
 ## Selecting Outputs
 
 Which monitors get tinted is decided by the `[outputs]` table. It is optional, and
