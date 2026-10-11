@@ -46,10 +46,14 @@
 //! measures the documentation, a trap this repository has already recorded more than once.
 //!
 //! Note the shape this produces: nothing here decides *what the daemon should do* with an
-//! unusable selector. Plan 06-02 owns that (unknown selector → all outputs; empty selector → all
-//! outputs). This module only answers "which output, and did it resolve?", plus "say so, once".
+//! unusable selector. [`resolve_set`] is the one that does — unknown selector → all outputs *with*
+//! the warning; empty selector → all outputs *silently* — and it is a pure function of a
+//! [`SelectionSet`](crate::config::SelectionSet), a live output list and this module's warning
+//! machine. This module still answers only "which output, and did it resolve?", plus "say so,
+//! once".
 
 use crate::backend::{OutputInfo, SelectorQuality};
+use crate::config::SelectionSet;
 
 // ---------------------------------------------------------------------------
 // The chain
@@ -69,6 +73,16 @@ pub enum Resolution {
     ByDescription,
     /// The selector parsed as the registry global name of the output.
     ByIndex,
+    /// 🔴 **NO STEP ANSWERED — the output is in the set because the set is "everything".**
+    ///
+    /// 🔴 **THIS VARIANT WAS ADDED BY 06-02, AND IT IS A MEASURED AMENDMENT TO 06-01'S TYPE.**
+    /// `resolve_set` has to describe outputs that were never selected by anything: an empty
+    /// `include` means "tint every output" without any chain step running, and so does the
+    /// unknown-selector fallback. Reporting `ByName` for those would be a lie the `meredian
+    /// outputs` table would then print, and reporting `ByIndex` would be a different lie, so the
+    /// answer is a fourth value that says so. `ResolvedSet::fell_back_to_all` distinguishes the
+    /// two reasons from OUTSIDE; this value only says "not by a selector".
+    All,
 }
 
 /// One resolved selector, with the provenance of the answer.
@@ -159,6 +173,181 @@ pub fn resolve_selector(selector: &str, outputs: &[OutputInfo]) -> Option<Resolv
     }
 
     None
+}
+
+// ---------------------------------------------------------------------------
+// The set policy — include, then exclude, with an all-fallback that is never silent
+// ---------------------------------------------------------------------------
+
+/// One output that made it into the resolved set, with the provenance of how it got there.
+///
+/// The three fields are [`Resolved`]'s three fields, unchanged and in the same order, because one
+/// entry in a resolved set IS one resolved selector. There is no fourth thing to add: the set's
+/// own story (`fell_back_to_all`, `unmatched`) lives on [`ResolvedSet`], where it describes the
+/// whole set rather than one member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedOutput {
+    /// The `wl_registry` global name of the selected output.
+    pub registry_name: u32,
+    /// The quality of the identity that was matched — the SAME value the adapter published.
+    pub quality: SelectorQuality,
+    /// The step that produced this answer, or [`Resolution::All`] for the fallback.
+    pub resolution: Resolution,
+}
+
+impl From<Resolved> for ResolvedOutput {
+    fn from(r: Resolved) -> Self {
+        Self {
+            registry_name: r.registry_name,
+            quality: r.quality,
+            resolution: r.resolution,
+        }
+    }
+}
+
+/// What a selection resolved to, and what happened to the parts of it that did not resolve.
+///
+/// `outputs` is **ascending by registry name** — the adapter's own `BTreeMap` iteration order
+/// (`src/adapters/hyprland.rs:191-195`) — so two runs against the same topology produce identical
+/// vectors and a report is diffable. `unmatched` keeps the user's file order, because its job is
+/// to point at the line that was written; the resolved set's job is to be reproducible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedSet {
+    /// The selected outputs, ascending by registry name.
+    pub outputs: Vec<ResolvedOutput>,
+    /// `true` when nothing could be selected and **every** live output was returned instead.
+    ///
+    /// This is the "never silently tint nothing" flag, and it is `false` — not `true` — when the
+    /// host has no outputs at all: there is nothing to fall back TO, and a daemon that reported a
+    /// fallback on an empty topology would be describing a host with no monitors as an error.
+    pub fell_back_to_all: bool,
+    /// Every `include` entry that no step of the chain answered, in the order the user wrote them.
+    pub unmatched: Vec<String>,
+}
+
+/// Apply a [`SelectionSet`] to a live output list: **include, then exclude, with an all-fallback.**
+///
+/// # THE RULES, IN THE ORDER THEY APPLY
+///
+/// 1. **An empty `include` means EVERY output.** Not "no output". [`SelectionSet::is_all`] is the
+///    predicate, an absent `[outputs]` table produces it, and the output vector is every live
+///    output with [`Resolution::All`] — no chain step ran, so none is reported. This case is
+///    **silent**: the warning machine is called with `resolved == total`, which stands down.
+/// 2. **Every `include` entry is resolved through [`resolve_selector`]**, in the user's order.
+///    A hit is added once (a repeated or aliased entry is deduplicated by registry name, so two
+///    names for one monitor is one output). A miss is collected into [`ResolvedSet::unmatched`].
+/// 3. **`exclude` subtracts**, resolved by the same chain. An exclude entry that matches nothing
+///    is **ignored** — it is not an error and it does not warn, because a name that is not
+///    plugged in right now is the normal case for an exclude.
+/// 4. **If the result is empty and there is at least one live output, fall back to ALL** and set
+///    [`ResolvedSet::fell_back_to_all`]. That covers an unknown selector, an exclude that
+///    subtracted everything, and any future combination; the point is that "the selection
+///    resolved to nothing" and "there is a screen to tint" together can never produce a dark
+///    display.
+/// 5. **The result is sorted ascending by registry name**, so the vector is a function of the
+///    TOPOLOGY and not of the order the user wrote their selectors in.
+///
+/// # WHY `target` IS A PARAMETER
+///
+/// 🔴 **A MEASURED AMENDMENT TO THE PLANNED SIGNATURE.** The plan's sketch was
+/// `resolve_set(selection, outputs, warn)` with no target, and that cannot express D2: the
+/// warning's WORDING is "at startup" for the first event and "the live output set changed" for
+/// every later one, and a hard-coded target would print "at startup" after a hotplug — which
+/// takes the one line that tells a user WHY the screen changed and makes it a lie. The latch
+/// already prevents re-emission on identical state, so the target is the only thing left to get
+/// right, and only the caller knows it.
+///
+/// # WHAT THIS DOES NOT DO
+///
+/// It does not read a config file and it does not touch a compositor. `SelectionSet` is the only
+/// selector vocabulary it accepts, so a TOML shape can never reach the chain twice and be
+/// interpreted two ways.
+pub fn resolve_set(
+    selection: &SelectionSet,
+    outputs: &[OutputInfo],
+    warn: &mut OutputWarning,
+    target: WarningTarget,
+) -> ResolvedSet {
+    let total = outputs.len();
+
+    // Steps 1 and 2 — an empty include is EVERY output, quietly; otherwise each entry goes
+    // through the chain and the misses are COLLECTED rather than discarded.
+    let mut selected: Vec<ResolvedOutput>;
+    let mut unmatched: Vec<String>;
+    if selection.is_all() {
+        selected = outputs.iter().map(every).collect();
+        unmatched = Vec::new();
+    } else {
+        selected = Vec::with_capacity(selection.include.len());
+        unmatched = Vec::new();
+        for entry in &selection.include {
+            match resolve_selector(entry, outputs) {
+                Some(r) => {
+                    let output: ResolvedOutput = r.into();
+                    // Deduplicated by REGISTRY NAME, so two names for one monitor — or the same
+                    // name twice — is one output rather than a doubled write.
+                    if !selected.iter().any(|c| c.registry_name == output.registry_name) {
+                        selected.push(output);
+                    }
+                }
+                None => unmatched.push(entry.clone()),
+            }
+        }
+    }
+
+    // Step 3 — exclude subtracts, and it applies to the ALL-SELECTION TOO.
+    // 🔴 **OUTSIDE THE BRANCH ABOVE, AND THAT WAS A REAL BUG.** The first draft put this loop
+    // inside the `else`, on the reading that "exclude subtracts from what include selected" meant
+    // the all-selection skipped it — which would have made `include = []` with
+    // `exclude = ["HDMI-A-1"]` tint every output INCLUDING the one the user excluded. The test
+    // `set_exclude_subtracts_from_an_all_selection` is what caught it, and it is the ordinary
+    // real-world file (`exclude` is the documented way to name an output without selecting it).
+    //
+    // An entry that matches nothing is IGNORED: a monitor that is not plugged in right now is the
+    // normal case for an exclude, and warning about it would be noise on every hotplug.
+    for entry in &selection.exclude {
+        if let Some(r) = resolve_selector(entry, outputs) {
+            selected.retain(|c| c.registry_name != r.registry_name);
+        }
+    }
+
+    // Step 4 — the all-fallback. `false` on an empty topology: there is nothing to fall back TO,
+    // and reporting a fallback on a host with no monitors would be describing nothing as an error.
+    let fell_back_to_all = selected.is_empty() && total > 0;
+    if fell_back_to_all {
+        selected = outputs.iter().map(every).collect();
+    }
+
+    // Step 5 — ascending registry name, the adapter's own order.
+    selected.sort_unstable_by_key(|o| o.registry_name);
+
+    // The warning, last: it is about the set that is about to be applied, so `resolved` is the
+    // FINAL count — 0 on the fallback path, which is the arm that fires, and `total` on the quiet
+    // all-selection, which is the arm that stands down. The selector argument is the whole
+    // include list joined, so the machine's latch keys on EVERY name the user wrote: changing one
+    // of them is a new event even when the count did not move.
+    let selector: Option<String> = if selection.is_all() {
+        None
+    } else {
+        Some(selection.include.join(", "))
+    };
+    let resolved_count = if fell_back_to_all { 0 } else { selected.len() };
+    warn.note(target, selector.as_deref(), resolved_count, total);
+
+    ResolvedSet {
+        outputs: selected,
+        fell_back_to_all,
+        unmatched,
+    }
+}
+
+/// One output in an all-selection: no chain step ran, so [`Resolution::All`] is the honest answer.
+fn every(o: &OutputInfo) -> ResolvedOutput {
+    ResolvedOutput {
+        registry_name: o.registry_name,
+        quality: o.selector_quality,
+        resolution: Resolution::All,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +774,260 @@ mod tests {
             calls[0].starts_with("eprintln!(\"meredian: "),
             "the one line must carry the repo's stderr prefix, not bare text: {:?}",
             calls[0]
+        );
+    }
+
+    // -- resolve_set ------------------------------------------------------------
+
+    use crate::config::SelectionSet;
+
+    fn selection(include: &[&str], exclude: &[&str]) -> SelectionSet {
+        SelectionSet {
+            include: include.iter().map(|s| (*s).to_string()).collect(),
+            exclude: exclude.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn names(set: &ResolvedSet) -> Vec<u32> {
+        set.outputs.iter().map(|o| o.registry_name).collect()
+    }
+
+    /// 🔴 **THE EMPTY-INCLUDE RULE, AND THE PLAN'S OWN TRAP.** Every output, no warning, no
+    /// `fell_back_to_all` — and the resolution is [`Resolution::All`], because no chain step ran.
+    /// The reading where an empty list means *nothing* would leave every monitor neutral.
+    #[test]
+    fn set_an_empty_include_is_every_output_and_is_silent() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&[], &[]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![2, 3, 4]);
+        assert!(!set.fell_back_to_all, "an empty include is the DEFAULT, not a failure");
+        assert!(set.unmatched.is_empty());
+        assert!(
+            set.outputs.iter().all(|o| o.resolution == Resolution::All),
+            "no chain step ran, so no step is reported: {:?}",
+            set.outputs
+        );
+        assert!(
+            !warning.is_active(),
+            "the quiet case must not latch a fallback warning"
+        );
+        // …and the same with an exclude that subtracts nothing.
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&[], &["DP-99"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![2, 3, 4], "an exclude that matches nothing subtracts nothing");
+        assert!(!set.fell_back_to_all);
+        assert!(!warning.is_active());
+    }
+
+    #[test]
+    fn set_a_named_include_is_exactly_that_one_output() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&["HDMI-A-1"], &[]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![3]);
+        assert!(!set.fell_back_to_all);
+        assert!(set.unmatched.is_empty());
+        assert_eq!(set.outputs[0].resolution, Resolution::ByName);
+        assert_eq!(set.outputs[0].quality, SelectorQuality::Stable);
+        assert!(!warning.is_active());
+    }
+
+    /// 🔴 **THE UNKNOWN-SELECTOR FALLBACK, AND THE WARNING FIRING EXACTLY ONCE.** `note` is called
+    /// once per resolve, and the machine's latch is what makes the SECOND call silent — so this
+    /// asserts the count through the machine, which is the only observable thing here.
+    #[test]
+    fn set_an_unknown_include_name_warns_and_falls_back_to_every_output() {
+        let outputs = three_live_outputs();
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&["DP-99"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![2, 3, 4], "the fallback is every output");
+        assert!(set.fell_back_to_all, "…and it is REPORTED as a fallback");
+        assert_eq!(set.unmatched, vec!["DP-99".to_string()]);
+        assert!(warning.is_active(), "the fallback state is now active");
+        assert!(
+            set.outputs.iter().all(|o| o.resolution == Resolution::All),
+            "the fallback outputs were not selected by any step"
+        );
+        // A second resolve with the same selection is the per-frame case: same latch, no new line.
+        let again = resolve_set(&selection(&["DP-99"], &[]), &outputs, &mut warning, WarningTarget::ResolvedSetChanged);
+        assert_eq!(names(&again), vec![2, 3, 4]);
+        assert!(again.fell_back_to_all);
+        assert!(warning.is_active(), "still latched on the same selector and topology");
+    }
+
+    /// A partially-matching include is NOT a fallback: the hits are kept, the misses are named,
+    /// and nothing warns. "One of three names is wrong" is not a reason to tint the wrong screen.
+    #[test]
+    fn set_a_partially_matching_include_keeps_its_hits_and_names_its_misses() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["eDP-1", "DP-99"], &[]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![2], "only the name that resolved is selected");
+        assert!(!set.fell_back_to_all);
+        assert_eq!(set.unmatched, vec!["DP-99".to_string()]);
+        assert!(!warning.is_active(), "a partial hit is not a fallback, so nothing warns");
+    }
+
+    #[test]
+    fn set_exclude_subtracts_from_an_all_selection() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&[], &["HDMI-A-1"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![2, 4], "everything but the excluded one");
+        assert!(!set.fell_back_to_all);
+        assert!(set.unmatched.is_empty(), "an unmatched exclude is ignored, not collected");
+        assert!(!warning.is_active());
+        // And by DESCRIPTION, which is how a mirrored pair is named.
+        let set = resolve_set(&selection(&[], &["Dell U2723QE 27\""]), &three_live_outputs(), &mut warning, WarningTarget::ResolvedSetChanged);
+        assert_eq!(names(&set), vec![2, 4]);
+        // …and by INDEX, which is the only way an `Index`-quality output is reachable.
+        let set = resolve_set(&selection(&[], &["3"]), &three_live_outputs(), &mut warning, WarningTarget::ResolvedSetChanged);
+        assert_eq!(names(&set), vec![2, 4], "'3' is HDMI-A-1's registry name");
+    }
+
+    /// 🔴 **AN EXCLUDE THAT EMPTIES THE SET IS THE FALLBACK, NOT A DARK SCREEN.** A user who writes
+    /// `include = ["DP-1"]` and `exclude = ["DP-1"]` has cancelled themselves out, and the honest
+    /// answer is every output plus a warning about it — never zero outputs and silence.
+    #[test]
+    fn set_an_exclude_that_removes_everything_falls_back_to_all_with_a_warning() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&["DP-1"], &["DP-1"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![2, 3, 4]);
+        assert!(set.fell_back_to_all);
+        assert!(warning.is_active(), "the set emptied out, so this is a fallback and must say so");
+    }
+
+    /// Include and exclude together: two named in, one named out.
+    #[test]
+    fn set_include_then_exclude_interact() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["eDP-1", "HDMI-A-1"], &["HDMI-A-1"]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![2]);
+        assert!(!set.fell_back_to_all);
+        assert!(!warning.is_active());
+        // Two names for the SAME output, one of them its description: deduplicated by registry.
+        let set = resolve_set(
+            &selection(&["HDMI-A-1", "Dell U2723QE 27\""], &[]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::ResolvedSetChanged,
+        );
+        assert_eq!(names(&set), vec![3], "two selectors, one monitor");
+    }
+
+    /// Deduplication and ORDERING-INDEPENDENCE. The user's order is not the output order: what comes
+    /// out is ascending by registry name, so `["DP-1","eDP-1"]` and `["eDP-1","DP-1"]` are the same
+    /// vector, and two runs are byte-identical.
+    #[test]
+    fn set_duplicates_dedupe_and_the_order_is_independent_of_the_users_order() {
+        let outputs = three_live_outputs();
+        let mut warning = OutputWarning::new();
+        let forward = resolve_set(&selection(&["eDP-1", "DP-1", "eDP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let mut warning = OutputWarning::new();
+        let reversed = resolve_set(&selection(&["DP-1", "eDP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&forward), vec![2, 4]);
+        assert_eq!(names(&reversed), vec![2, 4], "the same set in the same order, whatever the user wrote");
+        assert_eq!(forward.outputs, reversed.outputs, "byte-identical, not merely equal as sets");
+        // A second run of the forward case is identical too — the function is pure.
+        let mut warning = OutputWarning::new();
+        let again = resolve_set(&selection(&["eDP-1", "DP-1", "eDP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(again.outputs, forward.outputs);
+    }
+
+    /// 🔴 **THE LOWER STEPS ARE VISIBLE IN THE SET.** A description-only match and an index-only
+    /// match must carry their [`Resolution`], because the plan's requirement is that a user can SEE
+    /// that a lower-quality match happened rather than having it laundered into `ByName`.
+    #[test]
+    fn set_a_description_match_and_an_index_match_report_their_lower_resolution() {
+        let outputs = vec![
+            output(2, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Stable),
+            // A below-v4 bind: no name, so its only route in is its registry name.
+            output(7, "", "", SelectorQuality::Index),
+        ];
+        let mut warning = OutputWarning::new();
+        let by_description = resolve_set(&selection(&["Chimei Innolux 0x14C3"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&by_description), vec![2]);
+        assert_eq!(by_description.outputs[0].resolution, Resolution::ByDescription);
+
+        let mut warning = OutputWarning::new();
+        let by_index = resolve_set(&selection(&["7"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&by_index), vec![7]);
+        assert_eq!(by_index.outputs[0].resolution, Resolution::ByIndex);
+        assert_eq!(by_index.outputs[0].quality, SelectorQuality::Index);
+        // …and it is reached ONLY by its exact registry name — a padded spelling is not one,
+        // because the comparison is exact and the chain refuses to guess.
+        let mut warning = OutputWarning::new();
+        let refused = resolve_set(&selection(&["7 ", " 7"], &[]), &outputs, &mut warning, WarningTarget::ResolvedSetChanged);
+        assert_eq!(
+            names(&refused),
+            vec![2, 7],
+            "neither padded spelling matched, so the whole live set is returned"
+        );
+        assert!(refused.fell_back_to_all);
+        assert_eq!(refused.unmatched, vec!["7 ".to_string(), " 7".to_string()]);
+    }
+
+    /// 🔴 **DEFENCE IN DEPTH, AND IT IS THE INVARIANT THE WHOLE MODULE EXISTS FOR.** An empty-string
+    /// entry is rejected by config validation, so a production selection can never contain one.
+    /// If one arrives anyway, the answer is still "every output, with a warning" — never zero
+    /// outputs and never silence. The chain refuses to invent a match, and the SET refuses to
+    /// become nothing.
+    #[test]
+    fn set_an_empty_string_entry_still_cannot_select_nothing() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&[""], &[]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![2, 3, 4], "an unusable selector must not tint nothing");
+        assert!(set.fell_back_to_all);
+        assert_eq!(set.unmatched, vec![String::new()]);
+        assert!(warning.is_active(), "and it must say so");
+    }
+
+    /// The empty topology. Nothing falls back to nothing, nothing warns, and nothing panics.
+    #[test]
+    fn set_an_empty_output_list_is_not_a_fallback() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&[], &[]), &[], &mut warning, WarningTarget::Startup);
+        assert!(set.outputs.is_empty());
+        assert!(!set.fell_back_to_all, "there is nothing to fall back TO");
+        assert!(!warning.is_active());
+
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&["DP-1"], &[]), &[], &mut warning, WarningTarget::Startup);
+        assert!(set.outputs.is_empty());
+        assert!(!set.fell_back_to_all, "a host with no monitors is not a fallback");
+        assert_eq!(set.unmatched, vec!["DP-1".to_string()], "but the miss is still recorded");
+        assert!(!warning.is_active(), "and 06-01's machine is silent on an empty topology");
+    }
+
+    /// The two wordings, asserted as different strings. A hard-coded target would print "at
+    /// startup" after a hotplug, which is the lie the 4th parameter exists to prevent.
+    #[test]
+    fn set_the_target_changes_the_warning_wording_between_the_first_event_and_a_later_one() {
+        let outputs = three_live_outputs();
+        let mut first = OutputWarning::new();
+        resolve_set(&selection(&["DP-99"], &[]), &outputs, &mut first, WarningTarget::Startup);
+        assert!(first.is_active());
+        // A later event on a NEW state re-fires, and the message is the changed-set one.
+        let outputs_now_two = outputs[..2].to_vec();
+        let fired = first.note(
+            WarningTarget::ResolvedSetChanged,
+            Some("DP-99"),
+            0,
+            outputs_now_two.len(),
+        );
+        assert!(fired, "a topology change is a new event");
+        // …and the two messages are different strings, which is what `target` buys.
+        assert_ne!(
+            message(WarningTarget::Startup, Some("DP-99"), 0, 3),
+            message(WarningTarget::ResolvedSetChanged, Some("DP-99"), 0, 3),
+            "the wording must distinguish the first report from a later one"
         );
     }
 }
