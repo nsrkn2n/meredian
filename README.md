@@ -191,6 +191,59 @@ new dependency for a path upstream itself points away from. `wl_output` v4 is
 therefore the authoritative connector-name source, and its `description` and the
 registry index are the whole fallback ladder.
 
+🔴 **The shipped chain labels are `name` / `description` / `index`** — three, not
+the four the original roadmap text listed. This is the measured Q-7 substitution
+(`06-RESEARCH.md`), and `meredian outputs` prints exactly these words in its
+`RESOLVED-BY` column.
+
+### Reading the report: `meredian outputs`
+
+`meredian outputs` lists **every live output** with the name it resolved by, its
+selector quality, and what the current selection does with it:
+
+```console
+$ meredian outputs            # with [outputs] include = ["DP-1"] on a DP-1/DP-2 mirror
+NAME                  QUALITY     RESOLVED-BY  STATE     MIRROR
+DP-1                  Stable      name         selected  group=DP-1
+DP-2                  Stable      clone-group  selected  group=DP-1
+HDMI-A-1              Stable      name         identity
+```
+
+- **`RESOLVED-BY`** names the chain step: `name`, `description` or `index` — the
+  shipped labels recorded in the amendment above. A **selected** row can also
+  read `all` (the selection is everything, so no chain step answered) or
+  `clone-group` (a mirror's other half joined the set), so a row never claims a
+  selector answered when none did.
+- **`STATE`** is `selected` (the row is a tint target) or `identity`.
+- **`MIRROR`** prints `group=<name>` when the compositor reports the output in a
+  clone group, and **nothing** otherwise — never `none`, because "not known to be
+  mirrored" is not the same claim as "not mirrored".
+- An output bound **below `wl_output` v4** has no name event to receive, so its
+  row reads `registry-N` — the `wl_registry` global name it *can* be selected by —
+  and never a fabricated connector name.
+
+The report is derived from the same live enumeration the daemon uses (the same
+`wl_output` binds and the same identity derivation), so it cannot disagree with
+what the daemon sees, and it makes **no CTM request** — it is a report, not a
+filter, and it works on compositors that cannot be tinted at all. It needs **no
+daemon**: the selection state is resolved from the default config path (the same
+file `meredian run` reads when no `--config` is given) against the live outputs.
+
+- `--json` prints the same rows as one JSON array of objects for scripts
+  (`name` is `null` for a below-v4 bind, with `registry_name` carrying the
+  handle; `quality` and `resolution` are lowercase strings).
+- `--width <n>` sets a **minimum** width for the name column; a longer name
+  widens the column rather than being truncated.
+
+Exit codes: **0** on a successful report; **2** when there is nothing to
+enumerate (no compositor reachable) or for a usage error. This command talks to
+the compositor, never to the daemon, so the thin-client codes (`69`/`70`/`71`/`75`
+— see `meredian status --json`) never apply to it.
+
+⚠️ **Cross-checking against real Hyprland is a human step.** This host runs niri,
+so the `meredian outputs` / `hyprctl monitors -j` agreement in the Phase 6 exit
+gate has not been observed here — see `.planning/gsd-autonomous-needs-human.md`.
+
 ## Status
 
 Work in progress — scaffold only.

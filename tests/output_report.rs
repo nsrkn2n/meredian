@@ -422,3 +422,293 @@ fn column_alignment_holds_when_the_longest_name_shortens_and_lengthens() {
     );
     assert!(long.contains(long_name), "the full name is never lost:\n{long}");
 }
+
+// ---------------------------------------------------------------------------
+// The process contract: flags, exit codes, and the live report
+// ---------------------------------------------------------------------------
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn bin() -> &'static str {
+    // Set only for integration tests, and spelled as the bin-target name exactly (`daemon_cli`'s
+    // helper records the same rule).
+    env!("CARGO_BIN_EXE_meredian")
+}
+
+/// Whether THIS test process can reach a compositor. The live tests below fail loudly when it
+/// cannot — the repo's policy (`tests/probe_cli.rs`, `gsd-autonomous-needs-human.md` §4): an
+/// assertion this host cannot make is a failure with a message, never a silent skip.
+fn wayland_env_present() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("XDG_RUNTIME_DIR").is_some()
+}
+
+/// A scratch `XDG_CONFIG_HOME` so every test owns the file the report resolves its selection
+/// from — the operator's real `~/.config/meredian/config.toml` is unreachable from here.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "meredian-output-report-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    /// Write the DEFAULT config path under this scratch home (`$XDG_CONFIG_HOME/meredian/`).
+    fn write_default_config(&self, body: &str) {
+        let dir = self.0.join("meredian");
+        std::fs::create_dir_all(&dir).expect("create scratch config dir");
+        std::fs::write(dir.join("config.toml"), body).expect("write scratch config");
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The ambient environment, with only the config home pointed at a scratch dir.
+fn run(args: &[&str], config_home: &Scratch) -> Output {
+    Command::new(bin())
+        .args(args)
+        .env("XDG_CONFIG_HOME", &config_home.0)
+        .output()
+        .expect("spawn meredian")
+}
+
+/// With every session signal removed — so "there is nothing to enumerate" is this helper's
+/// answer rather than a coincidence.
+fn run_without_wayland(args: &[&str], config_home: &Scratch) -> Output {
+    Command::new(bin())
+        .args(args)
+        .env("XDG_CONFIG_HOME", &config_home.0)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("NIRI_SOCKET")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .output()
+        .expect("spawn meredian")
+}
+
+fn stdout_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+/// The header and the data rows of a rendered report, with the trailing blanks trimmed.
+fn report_lines(text: &str) -> (String, Vec<String>) {
+    let mut lines = text.lines();
+    let header = lines.next().unwrap_or_default().to_string();
+    (header, lines.map(str::to_string).collect())
+}
+
+/// `--help` names BOTH read-only flags and documents the exit codes — the plan's flag contract,
+/// asserted from the surface a user actually reads.
+#[test]
+fn help_exits_zero_and_names_both_flags() {
+    let scratch = Scratch::new("help");
+    let out = run(&["outputs", "--help"], &scratch);
+    assert_eq!(out.status.code(), Some(0), "--help must exit 0");
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("usage: meredian outputs [--json] [--width <n>]"),
+        "the usage line names both flags: {text}"
+    );
+    assert!(text.contains("--json") && text.contains("--width"), "{text}");
+    assert!(
+        text.contains("0 = report printed") && text.contains("nothing to enumerate"),
+        "the exit codes are documented in the help: {text}"
+    );
+    assert!(
+        text.contains("needs no daemon"),
+        "and the daemonless contrast is stated rather than implied: {text}"
+    );
+}
+
+/// 🔴 **NO SELECTOR STRING IS ACCEPTED — it is a report, not a filter.** A bare positional or a
+/// flag-shaped selector is a USAGE error (2), never a silent filter that changes the rows.
+#[test]
+fn a_selector_argument_is_a_usage_error_never_a_filter() {
+    let scratch = Scratch::new("selector");
+    for args in [&["outputs", "DP-1"][..], &["outputs", "--selector", "DP-1"][..]] {
+        let out = run(args, &scratch);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must be refused as usage: {}",
+            stderr_of(&out)
+        );
+        assert!(
+            stderr_of(&out).contains("unknown flag"),
+            "{args:?} must say why: {}",
+            stderr_of(&out)
+        );
+        assert!(
+            !stdout_of(&out).contains("NAME"),
+            "{args:?} must not print a filtered report: {}",
+            stdout_of(&out)
+        );
+    }
+}
+
+/// `--width` takes a positive number; both spellings are parsed, and both bad forms are usage.
+#[test]
+fn width_rejects_zero_and_garbage_with_usage_two() {
+    let scratch = Scratch::new("width");
+    for args in [
+        &["outputs", "--width", "0"][..],
+        &["outputs", "--width", "abc"][..],
+        &["outputs", "--width=0"][..],
+        &["outputs", "--width=abc"][..],
+        &["outputs", "--width"][..],
+    ] {
+        let out = run(args, &scratch);
+        assert_eq!(out.status.code(), Some(2), "{args:?} is a usage error");
+        assert!(
+            stderr_of(&out).contains("--width"),
+            "{args:?} must name the flag it refused: {}",
+            stderr_of(&out)
+        );
+    }
+}
+
+/// 🔴 **THERE IS NOTHING TO ENUMERATE ⇒ EXIT 2.** With no session at all the report says so on
+/// stderr and never pretends to have a table.
+#[test]
+fn without_a_compositor_it_exits_two_and_says_so() {
+    let scratch = Scratch::new("nocompositor");
+    let out = run_without_wayland(&["outputs"], &scratch);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "no compositor is the exit-2 path: {}",
+        stderr_of(&out)
+    );
+    assert!(
+        stderr_of(&out).contains("nothing to enumerate"),
+        "and the reason is stated: {}",
+        stderr_of(&out)
+    );
+    assert!(stdout_of(&out).is_empty(), "no table without a compositor");
+}
+
+/// The default config path is read BEFORE the compositor is contacted, exactly as `meredian run`
+/// orders it: a broken default config exits 4 even when there is no session at all, which is
+/// what makes "the config is read first" a fact rather than a reading of control flow.
+#[test]
+fn a_broken_default_config_exits_four_before_any_compositor_contact() {
+    let scratch = Scratch::new("badcfg");
+    scratch.write_default_config("[tint]\ntemperatur = 4500\n");
+    let out = run_without_wayland(&["outputs"], &scratch);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "a bad config file is the existing config-error class: {}",
+        stderr_of(&out)
+    );
+    assert!(
+        stderr_of(&out).contains("invalid configuration"),
+        "and the message names the file's problem: {}",
+        stderr_of(&out)
+    );
+}
+
+/// **LIVE.** The report over this machine's real compositor: exit 0, a header, one honest row
+/// per live output, and a `--json` document that agrees with the text row-for-row. The column
+/// vocabularies are asserted from the report's own contract, so this test works against any
+/// topology without restating niri's.
+#[test]
+fn the_live_report_lists_every_output_with_honest_columns() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION: `meredian outputs` enumerates the real compositor, so \
+ there is nothing to assert without one. This test fails rather than skips, per \
+ gsd-autonomous-needs-human.md §4 — do NOT mark it passed without running it."
+    );
+
+    let scratch = Scratch::new("live");
+    let out = run(&["outputs"], &scratch);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a live session must produce a report: {}",
+        stderr_of(&out)
+    );
+
+    let (header, rows) = report_lines(&stdout_of(&out));
+    assert!(header.starts_with("NAME"), "the header names the first column: {header:?}");
+    assert!(!rows.is_empty(), "a live session must enumerate at least one output");
+    for row in &rows {
+        let tokens: Vec<&str> = row.split_whitespace().collect();
+        assert!(
+            tokens.len() >= 4,
+            "every row carries name, quality, step and state: {row:?}"
+        );
+        assert!(
+            ["Stable", "BestEffort", "Index"].contains(&tokens[1]),
+            "the quality column's vocabulary is closed: {row:?}"
+        );
+        assert!(
+            ["name", "description", "index", "all", "clone-group"].contains(&tokens[2]),
+            "the resolved-by column's vocabulary is closed: {row:?}"
+        );
+        assert!(
+            ["selected", "identity"].contains(&tokens[3]),
+            "the state column's vocabulary is closed: {row:?}"
+        );
+    }
+
+    let json_out = run(&["outputs", "--json"], &scratch);
+    assert_eq!(json_out.status.code(), Some(0));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout_of(&json_out)).expect("--json emits a parseable document");
+    let array = parsed.as_array().expect("an array of objects");
+    assert_eq!(
+        array.len(),
+        rows.len(),
+        "the two views describe the same live set:\n{}\n{}",
+        stdout_of(&out),
+        stdout_of(&json_out)
+    );
+}
+
+/// **LIVE.** An unknown selector is the daemon's own loud fallback (OUTPUTS-4), surfaced here
+/// because the report runs the SAME resolution: the warning goes to stderr, and every row says
+/// `all` — the set-entry provenance — rather than claiming a selector answered.
+#[test]
+fn the_live_report_surfaces_the_unknown_selector_fallback() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION — see the sibling test's note; this fails rather than skips."
+    );
+
+    let scratch = Scratch::new("bogus");
+    scratch.write_default_config("[outputs]\ninclude = [\"MEREDIAN-NO-SUCH-OUTPUT\"]\n");
+    let out = run(&["outputs"], &scratch);
+    assert_eq!(out.status.code(), Some(0), "the fallback is not an error: {}", stderr_of(&out));
+
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("MEREDIAN-NO-SUCH-OUTPUT") && err.contains("matched 0 of"),
+        "the daemon's own warning must fire, naming the selector: {err:?}"
+    );
+
+    let (_, rows) = report_lines(&stdout_of(&out));
+    assert!(!rows.is_empty());
+    for row in &rows {
+        let tokens: Vec<&str> = row.split_whitespace().collect();
+        assert_eq!(
+            tokens[2], "all",
+            "a fallback row reports `all`, never a fabricated selector step: {row:?}"
+        );
+        assert_eq!(tokens[3], "selected", "the fallback tints everything: {row:?}");
+    }
+}
