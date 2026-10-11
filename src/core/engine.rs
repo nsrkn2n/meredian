@@ -38,7 +38,7 @@ use crate::core::localtime::DstResolutionPolicy;
 use crate::core::mat3::{ColorDomain, Mat3};
 use crate::core::phase::Phase;
 use crate::core::schedule::{Schedule, ScheduleSnapshot};
-use crate::core::solar::Location;
+use crate::core::solar::{Location, SolarAngle};
 use crate::core::tint::TintSpec;
 use crate::core::{CoreConfig, ScheduleMode};
 
@@ -580,6 +580,21 @@ impl Engine {
             last_obs: None,
             notices,
         }
+    }
+
+    /// 🔴 **05-06 / LOCATION-9 — the engine's whole participation in the elevation re-plumb: ONE
+    /// delegation of six lines or fewer, and nothing else.**
+    ///
+    /// No new [`Input`] variant, no new or edited match arm (`Input::LocationAccepted`'s arm is
+    /// untouched and is NOT where this is called), no change to [`Engine::new`], `handle`,
+    /// `snapshot`, [`TimerGeneration`] or any fade behaviour. The angles are configuration: they are
+    /// installed once by `src/daemon.rs` at startup, before the first recompute, so the first armed
+    /// deadline already carries them.
+    ///
+    /// Like [`crate::core::schedule::Schedule::set_event_angles`], this is set-only — it does not
+    /// arm, does not emit a `Notice` and does not advance `generation`.
+    pub fn set_event_angles(&mut self, rise: SolarAngle, set: SolarAngle) {
+        self.schedule.set_event_angles(rise, set);
     }
 
     /// **THE ONLY** state-transition entry point.

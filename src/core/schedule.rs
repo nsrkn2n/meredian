@@ -33,7 +33,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
 use crate::core::engine::{Notice, RecomputeReason, TimerGeneration, TransitionTimer};
 use crate::core::localtime::{DstResolutionPolicy, resolve_local};
 use crate::core::phase::{Phase, phase_at};
-use crate::core::solar::{Location, SolarError, SunTimes, solar};
+use crate::core::solar::{Location, SolarAngle, SolarError, SunTimes, solar_at};
 
 /// How the schedule decides when to transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,16 @@ pub struct Schedule {
     kind: ScheduleKind,
     dst_policy: DstResolutionPolicy,
     location: Option<Location>,
+    /// 🔴 05-06 / LOCATION-9 — the depression each transition is computed at. PRIVATE, like every
+    /// other field here, and initialised to the default beside `location` in [`Schedule::unresolved`].
+    ///
+    /// ⚠️ **WHY A SETTER AND NOT A `ScheduleConfig` FIELD.** The alternative — a field on core's
+    /// config DTO — would make `src/core/mod.rs`'s own module-map promise ("no plan after this one
+    /// ever edits this file") false, so the permission this plan's RECORDED AMENDMENT grants is for
+    /// exactly these two fields, this setter and the one call site below. The value enters core
+    /// ONCE, from the daemon's startup seed, out of band with core's config DTO.
+    rise_angle: SolarAngle,
+    set_angle: SolarAngle,
     phase: Phase,
     /// CORE-11: solar times are computed once and held as `DateTime<Utc>`. They are
     /// NEVER re-shifted when the civil offset changes — a sunset instant is absolute.
@@ -97,6 +107,10 @@ impl Schedule {
             kind: ScheduleKind::Auto,
             dst_policy: DstResolutionPolicy::default(),
             location: None,
+            // 05-06 / LOCATION-9: the DEFAULT is the crate's own `Sunrise`/`Sunset` variants, which
+            // is what keeps every golden fixture byte-identical when nothing was configured.
+            rise_angle: SolarAngle::Upper,
+            set_angle: SolarAngle::Upper,
             phase: Phase::Night,
             solar_today: None,
             armed_from_local_date: None,
@@ -114,6 +128,24 @@ impl Schedule {
     /// with no `Notice::ScheduleRecomputed` to explain it.
     pub fn set_location(&mut self, location: Location) {
         self.location = Some(location);
+    }
+
+    /// 🔴 05-06 / LOCATION-9 — adopt the depressions the config's
+    /// `[location] elevation_high_deg` / `elevation_low_deg` name.
+    ///
+    /// ⚠️ **THIS DELIBERATELY DOES NOT ARM, exactly as [`Schedule::set_location`]'s doc says of
+    /// itself.** The caller (`src/daemon.rs`, in the 05-04 startup seed block) makes this ONE call
+    /// BEFORE the first recompute, so the very first arm already uses the configured angles and no
+    /// intermediate `Upper`-based deadline is ever published. Arming here would make this a hidden
+    /// state transition with no `Notice::ScheduleRecomputed` to explain it — the same reason
+    /// `set_location` does not arm.
+    ///
+    /// It also does not advance `generation` and emits no `Notice`: the angles are configuration,
+    /// not an event. A mid-run config change is not a thing — config is startup-loaded by design —
+    /// so there is no per-fix call anywhere in the daemon.
+    pub fn set_event_angles(&mut self, rise: SolarAngle, set: SolarAngle) {
+        self.rise_angle = rise;
+        self.set_angle = set;
     }
 
     /// Adopt manual wall-clock rules (G-5: `on`/`off` are the fade START).
@@ -218,7 +250,11 @@ impl Schedule {
                 };
                 let mut candidate: Option<DateTime<Utc>> = None;
                 for date in std::iter::once(local_date).chain(local_date.succ_opt()) {
-                    match solar(Some(loc), date) {
+                    // 05-06 / LOCATION-9: the ONE changed expression in this plan's `src/core/`
+                    // amendment — `solar_at` in place of `solar`, with the angles the daemon's
+                    // startup seed installed. With both at `SolarAngle::Upper` this IS the old
+                    // call, because `solar` delegates to it at exactly those angles.
+                    match solar_at(Some(loc), date, self.rise_angle, self.set_angle) {
                         Ok(Some(times @ SunTimes::Crossing { rise, set })) => {
                             if date == local_date {
                                 // ⚠️ **DEVIATION from the plan's `resolve_next`, and it

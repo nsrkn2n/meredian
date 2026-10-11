@@ -281,3 +281,129 @@ fn coordinates_and_thresholds_coexist_in_one_table() {
         0
     );
 }
+// ---------------------------------------------------------------------------
+// 05-06 / LOCATION-9 — the elevation overrides, through the REAL binary's exit code.
+//
+// `tests/location_elevation.rs` holds the library half (the mapper, the directionality, the polar
+// interplay). This is the OTHER half: the exit code a USER sees, which is what "rejected with a
+// specific message" means operationally — exit 4, never 0 and never a panic.
+// ---------------------------------------------------------------------------
+
+/// The legal set, as the user writes it: 4.5, 7.5, the two inclusive bounds, and a coordinate table
+/// beside them. All exit 0.
+#[test]
+fn arbitrary_elevation_degrees_are_accepted() {
+    for (key, value) in [
+        ("elevation_high_deg", "4.5"),
+        ("elevation_high_deg", "7.5"),
+        ("elevation_high_deg", "-1.0"),
+        ("elevation_high_deg", "18.0"),
+        ("elevation_low_deg", "4.5"),
+        ("elevation_low_deg", "-1.0"),
+        ("elevation_low_deg", "18.0"),
+    ] {
+        assert_eq!(
+            run_check_config(&format!("[location]\n{key} = {value}\n")),
+            0,
+            "{key} = {value} is inside the product bound and must load"
+        );
+    }
+}
+
+/// The default figure, written out, is the identity — it loads and behaves like omitting the key.
+#[test]
+fn the_default_elevation_figure_is_accepted_and_is_the_identity() {
+    assert_eq!(
+        run_check_config("[location]\nelevation_high_deg = 0.8333\nelevation_low_deg = 0.8333\n"),
+        0
+    );
+}
+
+/// …and so is the ABSENT key, which is the ordinary file and Phase 3's floor.
+#[test]
+fn absent_elevation_keys_stay_valid() {
+    assert_eq!(run_check_config("[location]\n"), 0);
+    assert_eq!(run_check_config(""), 0);
+}
+
+/// 🔴 **THE PLANNED CASES, THROUGH THE REAL BINARY: `18.001` and `-1.001` are exit 4.**
+///
+/// The plan's own list is "`-1.001`, `18.001`, `NaN`, `inf` rejected"; `NaN` and `inf` are library
+/// cases asserted in `tests/location_elevation.rs` because TOML spells them `nan`/`inf` and the
+/// subprocess path would need them written the same way — both halves are here rather than one.
+#[test]
+fn out_of_range_elevations_exit_4() {
+    for (key, value) in [
+        ("elevation_high_deg", "18.001"),
+        ("elevation_high_deg", "-1.001"),
+        ("elevation_high_deg", "90.0"),
+        ("elevation_low_deg", "18.001"),
+        ("elevation_low_deg", "-1.001"),
+        ("elevation_low_deg", "-90.0"),
+    ] {
+        assert_eq!(
+            run_check_config(&format!("[location]\n{key} = {value}\n")),
+            4,
+            "{key} = {value} is outside the bound and must be a LOAD-TIME error, not a clamp"
+        );
+    }
+}
+
+/// The non-finite spellings TOML accepts, through the same exit code.
+#[test]
+fn non_finite_elevations_exit_4() {
+    for (key, value) in [
+        ("elevation_high_deg", "nan"),
+        ("elevation_high_deg", "inf"),
+        ("elevation_high_deg", "-inf"),
+        ("elevation_low_deg", "nan"),
+        ("elevation_low_deg", "inf"),
+    ] {
+        assert_eq!(
+            run_check_config(&format!("[location]\n{key} = {value}\n")),
+            4,
+            "{key} = {value} is not finite and must be rejected — a range test alone would accept it"
+        );
+    }
+}
+
+/// 🔴 **THE MESSAGE, ASSERTED ON THE LIBRARY SURFACE SO THE TEXT IS COMPARABLE.**
+///
+/// An exit code cannot say WHAT was wrong; CORE-14's "specific message" is the text, and this is
+/// where it is pinned. The elevation keys must name the key, the value, the range, the default and
+/// the sign convention.
+#[test]
+fn the_elevation_error_names_the_key_value_range_default_and_sign() {
+    let err = meredian::config::parse_str(
+        "[location]\nelevation_high_deg = 20.0\n",
+        Path::new("<test>"),
+    )
+    .expect_err("20° is past astronomical twilight");
+    let msg = err.to_string();
+    for expected in [
+        "elevation_high_deg",
+        "20",
+        "[-1, 18]",
+        "0.8333",
+        "BELOW",
+        "ABOVE",
+    ] {
+        assert!(
+            msg.contains(expected),
+            "the rejection must name {expected:?}; got: {msg}"
+        );
+    }
+}
+
+/// An elevation override and the location thresholds and the coordinates all coexist: that is the
+/// ordinary real-world file, and one-sided tests must not have made it illegal.
+#[test]
+fn elevations_coexist_with_coordinates_and_thresholds() {
+    assert_eq!(
+        run_check_config(
+            "[location]\nlat = 51.5074\nlon = -0.1278\nmax_accuracy_m = 1500.0\n\
+             max_jump_m = 25000.0\nelevation_high_deg = 6.0\nelevation_low_deg = 6.0\n"
+        ),
+        0
+    );
+}

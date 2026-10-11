@@ -111,6 +111,19 @@ pub struct LocationSection {
     /// DEGREES. LOCATION-6 tier 1. Must accompany `lat`: both present or both absent.
     #[serde(default)]
     pub lon: Option<f64>,
+    /// 🔴 05-06 / LOCATION-9 — the EVENING transition's depression, as DEGREES OF DEPRESSION.
+    ///
+    /// Positive is below the horizon, so a larger number is a deeper depression and a LATER evening
+    /// transition; a small negative value is that many degrees above the horizon and therefore an
+    /// EARLIER one. Absent (or exactly [`crate::core::solar::UPPER_LIMB_DEG`]) means the default
+    /// upper-limb crossing, which is the crate's own `Sunrise`/`Sunset` variants rather than a
+    /// number re-derived from them — which is what keeps every golden fixture byte-identical.
+    #[serde(default)]
+    pub elevation_high_deg: Option<f64>,
+    /// 🔴 05-06 / LOCATION-9 — the MORNING transition's depression, same convention as
+    /// [`LocationSection::elevation_high_deg`]. Absent means the default upper-limb crossing.
+    #[serde(default)]
+    pub elevation_low_deg: Option<f64>,
 }
 
 impl LocationSection {
@@ -139,6 +152,32 @@ impl LocationSection {
             self.max_accuracy_m.unwrap_or(max_accuracy_m),
             self.max_jump_m.unwrap_or(max_jump_m),
         )
+    }
+
+    /// 🔴 05-06 / LOCATION-9 — THE TWO ELEVATION ANGLES, AS `(RISE, SET)`.
+    ///
+    /// A METHOD RATHER THAN A FIELD, for the same reason [`LocationSection::coordinates`] is one:
+    /// the bound check and the "which arm of the enum" decision both live here, so no caller can
+    /// read a raw figure and re-derive either. Absent maps to `SolarAngle::Upper`.
+    ///
+    /// ⚠️ **THE ORDER IS `(RISE, SET)` — THE ORDER `core::solar::solar_at` TAKES ITS TWO ARGUMENTS
+    /// IN — AND `high` IS THE EVENING ONE.** So the pair is `(elevation_low_deg,
+    /// elevation_high_deg)`: the MORNING angle first. Spelling it any other way swaps dawn and dusk
+    /// and puts the whole window in the wrong half of the day.
+    ///
+    /// This is `total` ONLY OVER A VALIDATED FILE — [`ConfigFile::validate`] has already rejected
+    /// every out-of-range and non-finite value through [`validate_elevations`], which is why the
+    /// `unwrap_or` below is the ABSENT case and never the rejected one.
+    pub fn event_angles(&self) -> (crate::core::solar::SolarAngle, crate::core::solar::SolarAngle) {
+        let rise = self
+            .elevation_low_deg
+            .and_then(crate::core::solar::solar_angle_from_degrees)
+            .unwrap_or(crate::core::solar::SolarAngle::Upper);
+        let set = self
+            .elevation_high_deg
+            .and_then(crate::core::solar::solar_angle_from_degrees)
+            .unwrap_or(crate::core::solar::SolarAngle::Upper);
+        (rise, set)
     }
 }
 
@@ -464,6 +503,16 @@ pub enum ConfigError {
     BadCoordinates {
         reason: String,
     },
+    /// 🔴 05-06 / LOCATION-9's rejection: an elevation override that is non-finite or outside
+    /// `-1.0..=18.0` degrees of depression. The message names the key, the value, the range, the
+    /// default and the sign convention — CORE-14's "rejected with a specific message".
+    BadElevation {
+        key: &'static str,
+        got: f64,
+        min: f64,
+        max: f64,
+        default: f64,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -520,6 +569,25 @@ impl std::fmt::Display for ConfigError {
             // "which key" half is only knowable there. It is rendered verbatim, so nothing here can
             // reword a message without the test that asserts on the wording noticing.
             Self::BadCoordinates { reason } => write!(f, "{reason}"),
+            // 🔴 The sign convention is spelled out because a DEPRESSION signed the other way is
+            // the one plausible misreading: a user who writes `-0.5` meaning "half a degree below"
+            // would get an event half a degree ABOVE the horizon. Naming it here is what makes the
+            // file's own numbers legible.
+            Self::BadElevation {
+                key,
+                got,
+                min,
+                max,
+                default,
+            } => write!(
+                f,
+                "[location] {key} = {got} is not a usable elevation: it must be a finite number of \
+                 degrees of depression within [{min}, {max}]. Positive is BELOW the horizon, so a \
+                 deeper number moves the evening transition later and the morning one earlier; a \
+                 negative value is that many degrees ABOVE the horizon and is allowed only down to \
+                 {min}. The default (and the meaning of omitting the key) is {default} — the \
+                 apparent upper-limb crossing."
+            ),
         }
     }
 }
@@ -583,6 +651,45 @@ fn validate_coordinates(location: &LocationSection) -> Result<(), ConfigError> {
                     "[location] {key} = {got} is not a coordinate on Earth: it must be a finite \
                      number of degrees within [-{limit}, {limit}]"
                 ),
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 05-06 / LOCATION-9 — the elevation overrides' bound.
+//
+// 🔴 **WHY THIS IS HERE AND NOT A `deserialize_with`.** The bound is the SAME one
+// `core::solar::solar_angle_from_degrees` applies, and the only way the two can never disagree is
+// for this rule to call that function — so "legal in config" and "maps to a `SolarAngle` here" are
+// one fact rather than two spellings. The rejection then carries that function's `None` as its
+// evidence, which is also why the message can state the range, the default and the sign convention
+// without this file restating any number of its own.
+//
+// ⚠️ **NOTHING HERE SAYS WHAT THE `sunrise` CRATE CAN OR CANNOT EXPRESS.** 05-06's own plan text
+// withdrew an earlier claim that "arbitrary depressions would need a second ephemeris": the crate
+// exposes a PUBLIC `SolarEvent::Elevation { elevation, morning }` variant taking any finite degree,
+// so a user asking for 4.5° gets 4.5°. The bound below is a PRODUCT decision — `-1.0` allows
+// starting the transition while the sun is still a degree up, `18.0` is astronomical twilight, past
+// which there is no usable darkness to fade toward — not a library limit.
+// ---------------------------------------------------------------------------
+
+/// Reject a non-finite or out-of-bound elevation figure, naming the key, the value, the range, the
+/// default and the sign convention.
+fn validate_elevations(location: &LocationSection) -> Result<(), ConfigError> {
+    for (key, got) in [
+        ("elevation_high_deg", location.elevation_high_deg),
+        ("elevation_low_deg", location.elevation_low_deg),
+    ] {
+        let Some(got) = got else { continue };
+        if crate::core::solar::solar_angle_from_degrees(got).is_none() {
+            return Err(ConfigError::BadElevation {
+                key,
+                got,
+                min: -1.0,
+                max: 18.0,
+                default: crate::core::solar::UPPER_LIMB_DEG,
             });
         }
     }
@@ -657,6 +764,12 @@ impl ConfigFile {
         //    only place that can see both fields — a `deserialize_with` runs per FIELD and can never
         //    know whether its sibling arrived.
         validate_coordinates(&self.location)?;
+
+        // 7. 05-06 / LOCATION-9: the two elevation angles. Sits beside the coordinate rule rather
+        //    than in a `deserialize_with` because the MESSAGE has to name the key, and the range
+        //    bound is shared with `core::solar::solar_angle_from_degrees` through
+        //    `validate_elevations`'s own use of it.
+        validate_elevations(&self.location)?;
 
         // 7. The single seam between the parse shape and the core shape. `Multipliers`
         //    and `CurveKind` are plain data with no serde (`src/core/mod.rs` is frozen

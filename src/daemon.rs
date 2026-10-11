@@ -1498,6 +1498,22 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // derivation of "now" beside it. Its only job is the cache's age: how stale the seed is, as
     // opposed to how old the fix inside it is.
     let startup_sample = sample_now(state.engine.snapshot().offset);
+    // 🔴 05-06 / LOCATION-9 — the ONE call site, at STARTUP only, and it sits BEFORE the seeds are
+    // posted so the very first recompute already carries the configured angles.
+    //
+    // ⚠️ **WHY IT IS NOT IN `Input::LocationAccepted`'s HANDLER AND NOT PER FIX.** The angles are
+    // configuration, and config is startup-loaded by design: a mid-run change is not a thing, so
+    // installing them at the top of `run_code` (beside the other startup decisions) is both the
+    // earliest legal moment and the only one that cannot arm an intermediate deadline at the
+    // default angle. The call is set-only — it does not arm and emits no `Notice` — so the first
+    // recompute's `Notice::ScheduleRecomputed { reason: Startup }` describes the angles it actually
+    // used.
+    //
+    // `SolarAngle` reaches this file by full module path, exactly as `core::solar::Location` does.
+    let (rise_angle, set_angle) = startup.event_angles;
+    state
+        .engine
+        .set_event_angles(rise_angle, set_angle);
     let plan = location::plan_startup(
         &startup.mode,
         startup.coords,

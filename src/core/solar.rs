@@ -92,17 +92,128 @@ pub enum SunTimes {
     Crossing { rise: DateTime<Utc>, set: DateTime<Utc> },
 }
 
-/// Core-10. Sun times for one local date at one location.
+/// 🔴 **05-06 / LOCATION-9 — THE DEPRESSION ONE TRANSITION IS COMPUTED AT.**
 ///
-/// * `Ok(Some(SunTimes::Crossing { .. }))` — the sun rises and sets.
-/// * `Ok(None)` — **no location available yet**. Never a polar outcome.
-/// * `Err(SolarError::PolarDay | SolarError::PolarNight)` — the sun does not
-///   cross the horizon on this date at this latitude. Categorical, never a
-///   timestamp.
+/// Two arms, and the reason there are exactly two is a product decision rather than a library one:
 ///
-/// The three outcomes are disjoint by construction, and `Ok(None)` is reachable
-/// only through the two guards below.
+/// * [`SolarAngle::Upper`] is the crate's own `SolarEvent::Sunrise` / `SolarEvent::Sunset`
+///   **variants**, whose 0.8333° angle is evaluated INSIDE the `sunrise` crate.
+/// * [`SolarAngle::Degrees`] is any other finite depression, handed to the crate's **public**
+///   `SolarEvent::Elevation { elevation: f64 /* RADIANS */, morning: bool }` variant.
+///
+/// ⚠️ **WHY THE DEFAULT IS A VARIANT AND NOT A NUMBER.** `Degrees(0.8333)` would not reproduce
+/// `Upper` bit-for-bit: `Sunrise`'s angle is `f64::to_radians(5.0) / 6.0` inside the crate, while
+/// `to_radians(0.8333)` differs from it in the ninth significant digit. Re-deriving the default as
+/// a number would move every golden instant by a fraction of a second and turn the frozen USNO
+/// fixtures into a comparison between two slightly different conventions. Keeping the variant is
+/// what makes "the absent case reproduces the goldens byte-for-byte" true rather than approximate.
+///
+/// `Degrees` stores the DEGREES the user wrote, not the radians the crate wants, so a `{:?}` print
+/// reads the way the file spelled it. The conversion happens once, in [`event_for`].
+///
+/// ⚠️ **`Eq` IS NOT DERIVED, AND THAT IS THE REPO'S OWN RATHER THAN AN OMISSION.** `Degrees` holds
+/// an `f64`, and `#[derive(Eq)]` over one is a HARD COMPILE ERROR — `src/core/engine.rs:103-106`
+/// spells the rule out ("only a type that provably holds no `f64` gets `Eq`"), which is why
+/// [`SunTimes`] and [`SolarError`] can have it and this type cannot. 05-06's plan text asked for
+/// `Eq` here; it cannot be honoured, and the alternative — a `nan`-free newtype in radians — would
+/// cost a second representation for no gain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SolarAngle {
+    /// The apparent upper-limb crossing — the crate's own `Sunrise` / `Sunset` variants, at
+    /// [`UPPER_LIMB_DEG`].
+    Upper,
+    /// An arbitrary depression in DEGREES. Positive is below the horizon (deeper = later evening,
+    /// earlier morning); a small negative value is above it.
+    Degrees(f64),
+}
+
+/// 🔴 **THE DEGREE FIGURE [`SolarAngle::Upper`] STANDS FOR**, shared by the config bound-check and
+/// by [`solar_angle_from_degrees`] so that "legal in config" and "maps to the `Upper` variant here"
+/// can never disagree. Two spellings of one number is the drift shape this codebase keeps catching.
+pub const UPPER_LIMB_DEG: f64 = 0.8333;
+
+/// 🔴 **05-06 / LOCATION-9's ONE MAPPER FROM A CONFIG FIGURE TO A [`SolarAngle`]`.**
+///
+/// The bound `-1.0..=18.0` is a PRODUCT decision, not a library limit — `Sunrise`/`Sunset` sit at
+/// 0.8333°, civil twilight at 6°, astronomical twilight at 18°. `-1.0` lets a user begin the
+/// transition while the sun is still a degree above the horizon; `18.0` is the point past which
+/// there is no usable darkness left to fade toward. The crate itself expresses any of them.
+///
+/// `deg == UPPER_LIMB_DEG` maps back to [`SolarAngle::Upper`] on EXACT stored-constant equality,
+/// which is the only spelling that guarantees the default keeps the crate's own variants.
+///
+/// Returns `None` for a non-finite value or a figure outside the bound — the caller
+/// (`src/config.rs`) turns that into a loud [`crate::config::ConfigError`] naming the key, the
+/// value, the range, the default and the sign convention.
+pub fn solar_angle_from_degrees(deg: f64) -> Option<SolarAngle> {
+    if !deg.is_finite() || !(-1.0..=18.0).contains(&deg) {
+        return None;
+    }
+    if deg == UPPER_LIMB_DEG {
+        Some(SolarAngle::Upper)
+    } else {
+        Some(SolarAngle::Degrees(deg))
+    }
+}
+
+/// The `SolarEvent` one side's angle selects.
+///
+/// ⚠️ **`morning` IS THE ONLY DIFFERENCE BETWEEN THE PAIR, AND GETTING IT BACKWARDS WOULD PUT THE
+/// WHOLE WINDOW IN THE AFTERNOON.** The crate reads it at `hourangle.rs:42` as the SIGN of the hour
+/// angle, so the two sides are the same angle with opposite signs. The directionality tests in
+/// `tests/location_elevation.rs` are what catch an inversion here.
+///
+/// RADIANS appear exactly once, in the `Degrees` arm, and only because
+/// `SolarEvent::Elevation::elevation` is documented as radians.
+fn event_for(angle: SolarAngle, morning: bool) -> SolarEvent {
+    match angle {
+        SolarAngle::Upper => {
+            if morning {
+                SolarEvent::Sunrise
+            } else {
+                SolarEvent::Sunset
+            }
+        }
+        SolarAngle::Degrees(deg) => SolarEvent::Elevation {
+            elevation: deg.to_radians(),
+            morning,
+        },
+    }
+}
+
+/// CORE-10, and the surface every pre-05-06 caller and every golden fixture uses.
+///
+/// 🔴 **A ONE-LINE DELEGATION TO [`solar_at`] AT THE DEFAULT ANGLES**, which is what makes the
+/// elevation re-plumb invisible to everything that already existed: no caller was edited, no golden
+/// was rewritten, and the default path is the crate's own `Sunrise`/`Sunset` variants rather than a
+/// number re-derived from them.
 pub fn solar(location: Option<Location>, date: NaiveDate) -> Result<Option<SunTimes>, SolarError> {
+    solar_at(location, date, SolarAngle::Upper, SolarAngle::Upper)
+}
+
+/// CORE-10. Sun times for one local date at one location, for the DEPRESSIONS given.
+///
+/// * `Ok(Some(SunTimes::Crossing { .. }))` — the sun crosses both horizons at the given angles.
+/// * `Ok(None)` — **no location available yet**. Never a polar outcome.
+/// * `Err(SolarError::PolarDay | SolarError::PolarNight)` — the sun does not cross the horizon on
+///   this date at this latitude. Categorical, never a timestamp.
+///
+/// The three outcomes are disjoint by construction, and `Ok(None)` is reachable only through the
+/// two guards below.
+///
+/// 🔴 **05-06 / LOCATION-9: THE ONE THING THAT IS NOT PARAMETERISED IS THE POLAR PROBE.** The
+/// angles below choose which depression the two TRANSITIONS use; the civil-twilight disambiguation
+/// that decides [`SolarError::PolarDay`] against [`SolarError::PolarNight`] stays on its FIXED
+/// civil probe, and this plan deliberately did not change that. Its ratio is strictly monotonic in
+/// depression angle, so a deeper transition angle would still be `None` on a polar day — but
+/// moving the probe would move every golden categorical assertion with it, for no gain in truth.
+/// See `solar_at`'s own note.
+pub fn solar_at(
+    location: Option<Location>,
+    date: NaiveDate,
+    rise: SolarAngle,
+    set: SolarAngle,
+) -> Result<Option<SunTimes>, SolarError> {
     let Some(loc) = location else {
         return Ok(None); // No location yet. Distinct from every polar outcome.
     };
@@ -121,8 +232,10 @@ pub fn solar(location: Option<Location>, date: NaiveDate) -> Result<Option<SunTi
     // probes below share this one value rather than rebuilding it.
     let day = SolarDay::new(coords, date);
 
-    let rise = day.event_time(SolarEvent::Sunrise);
-    let set = day.event_time(SolarEvent::Sunset);
+    // The two transitions, at the DEPRESSIONS the caller chose. The polar probe
+    // below is NOT among them — see `solar_at`'s doc.
+    let rise = day.event_time(event_for(rise, true));
+    let set = day.event_time(event_for(set, false));
 
     match (rise, set) {
         (Some(rise), Some(set)) => Ok(Some(SunTimes::Crossing { rise, set })),

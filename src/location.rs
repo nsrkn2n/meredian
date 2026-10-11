@@ -488,19 +488,33 @@ pub struct StartupInputs {
     pub coords: Option<(f64, f64)>,
     /// LOCATION-4's two thresholds, already resolved against the requirement's defaults.
     pub gate_config: (f64, f64),
+    /// 🔴 05-06 / LOCATION-9 — the two elevation angles, resolved from `[location]` at PARSE time
+    /// by [`LocationSection::event_angles`] and carried here as `core::solar::SolarAngle`s.
+    ///
+    /// Why the RESOLVED pair rather than the two `Option<f64>`s: `run_code` must hand core exactly
+    /// one value per side and never re-derive "absent means `Upper`". Two spellings of that rule —
+    /// one in `config.rs`, one in the daemon — is the drift shape this file keeps catching.
+    ///
+    /// ⚠️ **THE ORDER IS `(RISE, SET)`, WHICH IS `(elevation_low_deg, elevation_high_deg)`: the
+    /// MORNING angle first.** `high` is the EVENING transition. See
+    /// [`LocationSection::event_angles`].
+    pub event_angles: (crate::core::solar::SolarAngle, crate::core::solar::SolarAngle),
 }
 
 impl StartupInputs {
-    /// From a validated config file: the section's pair, the section's thresholds.
+    /// From a validated config file: the section's pair, the section's thresholds, the section's
+    /// elevation angles.
     pub fn from_loaded(config: &CoreConfig, location: &LocationSection) -> Self {
         Self {
             mode: config.schedule.mode,
             coords: location.coordinates(),
             gate_config: location.gate_config(),
+            event_angles: location.event_angles(),
         }
     }
 
-    /// From the built-in defaults: no coordinates, the requirement's own thresholds.
+    /// From the built-in defaults: no coordinates, the requirement's own thresholds, and the
+    /// default upper-limb angles.
     ///
     /// This is the shape of a machine with no config file at all, and it is deliberately identical
     /// to what an EMPTY `[location]` table produces — `an_absent_table_deserialises_exactly_like_an_
@@ -510,6 +524,9 @@ impl StartupInputs {
             mode: config.schedule.mode,
             coords: None,
             gate_config: default_gate_config(),
+            // 05-06 / LOCATION-9: no file, so no `[location]` table, so no elevations — the same
+            // pair an empty table produces.
+            event_angles: LocationSection::default().event_angles(),
         }
     }
 }
