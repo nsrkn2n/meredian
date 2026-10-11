@@ -111,6 +111,7 @@ use crate::control::{self, Override, Verb};
 use crate::location;
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
 use crate::core::fade::{Fade, FadeState};
+use crate::core::mat3::ColorDomain;
 use crate::core::solar::Location;
 use crate::reconcile::Reconciler;
 
@@ -841,7 +842,16 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     //    output (BACKEND-6). The position is a decision about where the consumer will be, not a
     //    property any test can currently see — so when the seam lands, this is where its witness
     //    belongs.
-    if state.outputs_changed() {
+    //
+    //    🔴 **06-04: THE GUARD'S ANSWER GAINED A CONSUMER — STEP 3b'S COMMIT.** `topology_changed`
+    //    is captured HERE, before `reselect` overwrites the snapshot it is computed from, and read
+    //    again at step 3b, where a silent engine's frame is replaced by the CURRENT matrix so a
+    //    newcomer is framed by THIS tick. That is also why the capture cannot simply move below the
+    //    reconcile: the flag has to be known before the commit runs, and moving the whole block
+    //    would put it after the step that reads it. ⚠️ What M24 recorded is unchanged:
+    //    `resolved_outputs` ITSELF is still read by nothing in `tick`; only the topology SIGNAL is.
+    let topology_changed = state.outputs_changed();
+    if topology_changed {
         state.reselect(WarningTarget::ResolvedSetChanged);
     }
 
@@ -871,6 +881,27 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
         None => out.frame,
     };
 
+    // 3b. 🔴 06-04 / OUTPUTS-7: A TOPOLOGY CHANGE FRAMES THE NEWCOMER **NOW**.
+    //
+    //     `Fade::poll` publishes only while something is moving. At rest — Night arrived, or Idle
+    //     — the engine emits `None` on every tick, so a monitor that plugs in at that moment would
+    //     keep whatever the compositor holds until the next state change, which is up to a whole
+    //     day away. When the live set changed THIS tick and nothing else had a frame, the CURRENT
+    //     matrix is committed instead.
+    //
+    //     ⚠️ THE SAME COMMIT PATH, NOT A SECOND ONE, and that is the load-bearing half: the frame
+    //     goes through [`commit_all`], which enumerates the adapter's live outputs at call time —
+    //     so the newcomer is written together with every existing output, and the protocol's
+    //     reset-to-identity can never be what decides a monitor's colour. When the engine DID have
+    //     a frame (a fade in flight), it is committed as usual: the reconciler sees the newcomer
+    //     unapplied and the write covers every live output in ONE commit — no double write, which
+    //     `tests/output_commit_all.rs` pins by count.
+    let frame = match frame {
+        Some(f) => Some(f),
+        None if topology_changed => Some(current_frame(state, sample.utc_now)),
+        None => None,
+    };
+
     // 4. Reconcile — through [`commit_all`], the one named commit path. An apply error must reach
     //    the caller and ONLY the caller can decide whether to retry. NEVER swallowed into
     //    "nothing changed".
@@ -887,6 +918,39 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     // nobody reads.
     publish_fade_boundary(state);
     TickOutcome { committed, shadow_dropped }
+}
+
+/// 🔴 **06-04 / OUTPUTS-7 — THE CURRENT MATRIX, AS A FRAME, WHEN NOTHING IS MOVING.**
+///
+/// [`Fade::poll`] returns `None` at rest (no anchor ⇒ no ramp ⇒ nothing to publish), so the
+/// engine cannot hand [`tick`] the value the screen currently holds. A hotplug still owes the
+/// newcomer that value, and this reads it from the same place `tick` reads a live frame from:
+///
+/// * while a startup shadow is live it OWNS the fade (`src/startup_fade.rs`), so the shadow's
+///   own `matrix_at`/`progress` are the current values;
+/// * otherwise the engine's [`Snapshot::current`](crate::core::engine::Snapshot) IS
+///   `Fade::matrix_at(last_utc)`, and the raw ramp parameter is curve-applied here exactly as
+///   `Fade::poll` applies it — `Frame.progress` is defined as the curve-applied value.
+///
+/// ⚠️ **NEVER STORED.** There is deliberately no "current frame" field on [`AppState`]: a stored
+/// copy would be the cached snapshot P-6 forbids, and it would go stale the moment a fade moved
+/// between writes. One read, one commit, dropped.
+fn current_frame(state: &AppState, at: DateTime<Utc>) -> Frame {
+    match state.shadow.as_ref() {
+        Some(shadow) => Frame {
+            matrix: shadow.matrix_at(at),
+            domain: ColorDomain::LinearLight,
+            progress: shadow.progress(at).clamp(0.0, 1.0),
+        },
+        None => {
+            let snap = state.engine.snapshot();
+            Frame {
+                matrix: snap.current,
+                domain: ColorDomain::LinearLight,
+                progress: snap.curve.apply(snap.progress).clamp(0.0, 1.0),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
