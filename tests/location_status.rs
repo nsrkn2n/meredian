@@ -482,7 +482,22 @@ fn stale_record_falls_to_auto_cached() {
         "🔴 144 000 s is past `LIVE_WINDOW_S`, so the via is `cached` and the age reads `40 h ago` — \
          the requirement's own stale example. Full report:\n{text}"
     );
-    assert_eq!(line(&text, "location age_s:"), "location age_s: 144000");
+    // 🔴 05-06 CORRECTION, AND IT IS A RANGE FOR THE SAME REASON THE LIVE CASE ABOVE IS ONE. This
+    // was `assert_eq!(.., "location age_s: 144000")`, and the age is the CHILD's clock minus the
+    // record's `timestamp_s` — so it is 144000 only to within the second that elapses between this
+    // test's `now` and the child's. Asserting the literal was a flake waiting for a slow box, and it
+    // fired once during 05-06's execution when this plan's new test targets widened the parallel load.
+    // Two seconds of tolerance keeps the assertion exact about what matters (the raw seconds, the
+    // `cached` arm, and the `40 h ago` grammar) while removing the dependency on process-spawn latency.
+    let stale_age: u64 = line(&text, "location age_s:")
+        .trim_start_matches("location age_s:")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("`location age_s:` did not carry a number: {text}"));
+    assert!(
+        (143_998..=144_002).contains(&stale_age),
+        "🔴 the RAW seconds are ~144000, not a humanised reading — got {stale_age}. Full report:\n{text}"
+    );
     // The planted positive: the LIVE arm's wording must be gone.
     assert!(
         !line(&text, "location:").contains("geoclue"),

@@ -5,15 +5,30 @@ displays by driving the compositor's **color matrix** (CTM) control surface —
 on a schedule, with smooth fades — on any window manager or desktop
 environment that supports the feature.
 
-## Planned Features
+## Features
 
-- **Automatic sunrise/sunset scheduling** — get your location from geoclue and compute
-  sunset/sunrise times automatically. No fixed times needed. Automatic location is
-  **advisory, never fatal**: geoclue being absent, denied, or returning nothing leaves the daemon
-  running on your manual times. Authorisation needs the shipped
-  `org.meredian.Meredian.desktop` file plus one of geoclue's three routes — see
-  [docs/geoclue-authorization.md](docs/geoclue-authorization.md), which also names the `whitelist=`
-  stanza that authorises *agents* and does nothing for applications.
+- **Automatic sunrise/sunset scheduling** — `mode = "auto"` resolves a location through a
+  four-tier chain and computes the transitions from real solar times:
+  1. `[location] lat` / `lon` in the config file — a place you named is a place you specified, so
+     geoclue is never contacted at all;
+  2. manual `[schedule]` on/off times — no location machinery wanted;
+  3. GeoClue2, when it is running and answering;
+  4. the cached last fix, at `~/.local/state/meredian/location.toml`.
+
+  Errors at every tier are **advisory, never fatal**: geoclue absent, denied, or returning nothing
+  leaves the daemon running and scheduling from whatever the chain resolved. `meredian status` names
+  the reason, with the retry count, rather than showing silence.
+  Authorisation needs the shipped `org.meredian.Meredian.desktop` file plus one of geoclue's three
+  routes — see [docs/geoclue-authorization.md](docs/geoclue-authorization.md), which also names the
+  `whitelist=` stanza that authorises *agents* and does nothing for applications.
+- **Elevation overrides** — `[location] elevation_high_deg` / `elevation_low_deg`. Any finite
+  degree of depression in `-1.0..=18.0` is honoured: deeper moves the evening transition later and
+  the morning one earlier, and a negative value starts it while the sun is still above the horizon.
+  Omit them for the apparent upper-limb crossing.
+- **The polar policy** — above the polar circle a day with no horizon crossing is treated as that
+  phase for the whole local day and re-evaluated at every midnight, so the sun's return gets a real
+  deadline. `meredian status` names the policy rather than leaving a screen that never tints. See
+  [docs/polar-policy.md](docs/polar-policy.md).
 - **Manual schedule override** — prefer explicit on/off times? Specify them yourself.
 - **Fade-in / fade-out** — configurable transition duration when the tint engages or
   releases (interpolates the 3x3 matrix coefficients over time).

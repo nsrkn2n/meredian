@@ -386,6 +386,14 @@ pub struct LocationStatus<'a> {
     pub accuracy_m: Option<f64>,
     /// SECONDS, saturating, computed at render time by the CLI — not carried through the channel.
     pub age_s: Option<u64>,
+    /// 🔴 05-06 / LOCATION-11 — the polar policy sentence, or `None`.
+    ///
+    /// Borrowed like `label`, and built by [`polar_solar_note`] in `main.rs`'s assembler — data
+    /// here, formatting there, the same division `label` uses. The line is OMITTED ENTIRELY when
+    /// this is `None`, which is the one place the location block drops a line: a `location solar:`
+    /// reading `none` would be a claim about every mid-latitude day, and the honest statement for a
+    /// non-polar site is silence.
+    pub solar_note: Option<&'a str>,
 }
 
 /// 🔴 **HOW OLD A FIX MAY BE AND STILL BE CALLED LIVE.** Default 900 s, and the comment is part of
@@ -446,6 +454,43 @@ fn or_na(v: Option<f64>) -> String {
     match v {
         Some(v) if v.is_finite() => format!("{v}"),
         _ => "n/a".to_owned(),
+    }
+}
+
+/// 🔴 **05-06 / LOCATION-11 — THE POLAR POLICY, AS ONE SENTENCE `status` CAN PRINT.**
+///
+/// The policy itself lives in `docs/polar-policy.md`; this is the line that surfaces it, so a user
+/// above the polar circle is never left with a screen that quietly never tints.
+///
+/// ⚠️ **PURE AND CLOCK-FREE.** `local_date` is the CALLER's local date — `src/main.rs` derives it
+/// from the config's own resolved offset, exactly as the location block's label is — so this
+/// function reads nothing and can be unit-tested at the exact fixture dates rather than at whatever
+/// day the test happens to run on.
+///
+/// ⚠️ **IT DESCRIBES THE DEFAULT (UPPER-LIMB) SCHEDULE, NOT A DEEPENED ONE.** It calls `solar`, which
+/// is `solar_at(.., Upper, Upper)`. That is right by default, and it is also the honest thing for a
+/// note that cannot see the user's `elevation_*_deg`: it reports the policy the DOCUMENT states.
+/// A user who deepened the angles past the polar horizon gets a real twilight crossing instead —
+/// `tests/location_elevation.rs` measures and pins that — and is then not a polar site for
+/// scheduling purposes at all.
+///
+/// `Ok(_)` → `None`, so a mid-latitude day never prints the line.
+pub fn polar_solar_note(lat: f64, lon: f64, local_date: chrono::NaiveDate) -> Option<String> {
+    use crate::core::solar::{Location, solar};
+
+    match solar(Some(Location { lat, lon }), local_date) {
+        Err(crate::core::solar::SolarError::PolarNight { .. }) => Some(
+            "polar night — the whole day is Night and no transition is armed (docs/polar-policy.md)"
+                .to_owned(),
+        ),
+        Err(crate::core::solar::SolarError::PolarDay { .. }) => Some(
+            "polar day — the whole day is Day and no transition is armed (docs/polar-policy.md)"
+                .to_owned(),
+        ),
+        // A crossing, and the "no location" answer. The latter cannot reach here in practice — the
+        // CLI only calls this with coordinates it has — but it is not a polar outcome either, so it
+        // must not be reported as one.
+        Ok(_) => None,
     }
 }
 
@@ -536,6 +581,15 @@ pub fn render(v: &StatusView<'_>) -> String {
             None => "n/a".to_owned(),
         }
     ));
+    // 🔴 05-06 / LOCATION-11: the polar policy sentence. OMITTED when absent — see the field's own
+    // doc for why `none` would be a lie about a non-polar day.
+    //
+    // ⚠️ **THIS IS THE ONLY PLACE A `location solar:` LINE IS FORMATTED**, exactly as the label and
+    // the five field lines above are each formatted in exactly one place. A second format string
+    // would be the "two renderers of one setting" divergence this file's doc rules out.
+    if let Some(note) = v.location.solar_note {
+        out.push_str(&format!("location solar: {note}\n"));
+    }
 
     // Exhaustive on purpose: a fifth evidence variant must be a COMPILE error here, not a silently
     // missing token in a report a user is reading.
@@ -704,6 +758,7 @@ mod tests {
         lon: None,
         accuracy_m: None,
         age_s: None,
+        solar_note: None,
     };
 
     // ── 05-05 / LOCATION-7: the location block ──────────────────────────────────
@@ -727,6 +782,7 @@ mod tests {
             lon: Some(-0.1278),
             accuracy_m: Some(3000.0),
             age_s: Some(120),
+            solar_note: None,
         };
         let d = detection(CompositorKind::Unknown, None);
         let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
@@ -775,6 +831,7 @@ mod tests {
             lon: None,
             accuracy_m: None,
             age_s: None,
+            solar_note: None,
         };
         let d = detection(CompositorKind::Unknown, None);
         let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
@@ -844,6 +901,7 @@ mod tests {
                 lon: Some(-0.1278),
                 accuracy_m: accuracy,
                 age_s: Some(120),
+                solar_note: None,
             };
             let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
             let line = text
@@ -877,6 +935,7 @@ mod tests {
             lon: Some(-0.1278),
             accuracy_m: Some(3000.0),
             age_s: Some(144_000),
+            solar_note: None,
         };
         let d = detection(CompositorKind::Unknown, None);
         let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {

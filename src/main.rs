@@ -1073,6 +1073,9 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
 
     // 1. Manual mode. `CoreConfig` carries the schedule mode, so this needs nothing from the file's
     // `[location]` section — and it answers before the section is looked at, which is the order.
+    // 🔴 05-06: the solar note is a FUNCTION OF COORDINATES, so it is `None` on every branch that
+    // has none. A manual schedule has no coordinates at all, so it also has no polar policy to name
+    // — which is correct: a user who set `on`/`off` by hand is not running a solar schedule.
     let manual = |label: &'static str| status::LocationStatus {
         label,
         source: "manual",
@@ -1080,6 +1083,7 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
         lon: None,
         accuracy_m: None,
         age_s: None,
+        solar_note: None,
     };
     let loaded = load_config_for_status(args);
     if loaded.config.schedule.mode != meredian::core::ScheduleMode::Auto {
@@ -1088,6 +1092,17 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
 
     // 2. Config coordinates.
     if let Some((lat, lon)) = loaded.location.coordinates() {
+        // 🔴 05-06 / LOCATION-11: the CLI's OWN local date, from the config's own resolved offset.
+        //
+        // Why the offset comes from here rather than from `chrono::Local`: this file already resolves
+        // a local date for the rest of the block, `timezone::resolve_local_offset` is the same call
+        // `meredian run` makes for its schedule, and `$TZ` is deliberately NOT consulted (P-14). A
+        // second derivation of "what day is it here" would be the shape that lets the note and the
+        // schedule disagree about which day they are talking about.
+        let local_date = status_local_date();
+        // The note is DATA, built here and rendered there, exactly like `label` — and it is leaked
+        // for the same reason and with the same bound: one CLI process builds one of these and exits.
+        let note = status::polar_solar_note(lat, lon, local_date);
         return status::LocationStatus {
             label: "manual (config [location] lat/lon)",
             source: "manual",
@@ -1097,6 +1112,9 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
             // the way in too — so the same absence is visible here rather than re-derived.
             accuracy_m: None,
             age_s: None,
+            solar_note: note
+                .as_deref()
+                .map(|n| Box::leak(n.to_owned().into_boxed_str()) as &str),
         };
     }
 
@@ -1123,6 +1141,9 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
             // process builds exactly one of these and exits, so the alternative — an owned label
             // with a lifetime parameter threaded through `StatusView` — would buy nothing and cost
             // a second type. Leaking a few bytes at process exit is the honest trade.
+            // 🔴 05-06: the coordinates the SCHEDULE is actually running on, so the note describes
+            // the day the daemon is actually scheduling — not a tier the daemon outranks.
+            let note = status::polar_solar_note(fix.lat(), fix.lon(), status_local_date());
             status::LocationStatus {
                 label: Box::leak(label.into_boxed_str()),
                 source: "auto",
@@ -1130,6 +1151,9 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
                 lon: Some(fix.lon()),
                 accuracy_m: Some(fix.accuracy_m()),
                 age_s: Some(age_s),
+                solar_note: note
+                    .as_deref()
+                    .map(|n| Box::leak(n.to_owned().into_boxed_str()) as &str),
             }
         }
         Some(meredian::privacy::location_cache::CacheRecord::Advisory { reason, .. }) => {
@@ -1141,6 +1165,11 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
                 lon: None,
                 accuracy_m: None,
                 age_s: None,
+                // 🔴 No coordinates reach `status` on this branch — the advisory record carries only
+                // the reason — so there is no place to ask the polar question of. Reporting the note
+                // from coordinates the daemon is provably NOT using would be the same lie in the
+                // opposite direction.
+                solar_note: None,
             }
         }
         // An unknown `kind` is classified and IGNORED by the reader's contract, so it reaches here
@@ -1153,6 +1182,7 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
             lon: None,
             accuracy_m: None,
             age_s: None,
+            solar_note: None,
         },
     }
 }
@@ -1205,6 +1235,36 @@ fn built_in_loaded() -> meredian::config::Loaded {
 /// One clock read, in the CLI process, to age a cached record.
 fn now_epoch_s() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// 🔴 **05-06 / LOCATION-11 — THE CLI'S OWN LOCAL DATE, FOR THE POLAR NOTE.**
+///
+/// The polar note asks "does the sun cross the horizon on THIS local day", so "this local day" has
+/// to be answered the way the daemon answers it: `timezone::resolve_local_offset` over
+/// `/etc/localtime`, never `chrono::Local` (03-CONTEXT records that `chrono::Local` follows `$TZ`
+/// and returns `+00:00` for an EMPTY `$TZ` on this machine, which would silently ask a Berlin user
+/// about a UTC day).
+///
+/// ⚠️ **ONE CLOCK READ**, sampled once and used for both the offset and the date — the offset is
+/// hour-granular so a second read microseconds later would be harmless, but there is no reason to
+/// take one.
+///
+/// ⚠️ **A FAILURE IS AN ADVISORY, NOT AN EXIT CODE, because `status` is a REPORTING surface.** This
+/// is the same posture `assemble_location`'s own `load_config_for_status` takes: a broken timezone
+/// resolution must not cost the user the capability report. The fallback is the UTC date, printed as
+/// a warning, and it is honest about being degraded.
+fn status_local_date() -> chrono::NaiveDate {
+    let now = chrono::Utc::now();
+    match meredian::timezone::resolve_local_offset(now) {
+        Ok(offset) => now.with_timezone(&offset).date_naive(),
+        Err(e) => {
+            eprintln!(
+                "meredian status: cannot resolve the timezone from /etc/localtime ({e}); the \
+                 location block's solar note is read against a UTC date"
+            );
+            now.date_naive()
+        }
+    }
 }
 
 /// Connect the Hyprland adapter, or `None` when the global is absent.
