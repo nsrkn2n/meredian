@@ -758,6 +758,53 @@ pub fn mirror_gate(
 }
 
 // ---------------------------------------------------------------------------
+// 06-04 / OUTPUTS-7 / P-6 — the commit path: one frame, every live output
+// ---------------------------------------------------------------------------
+
+/// 🔴 **06-04 / OUTPUTS-7 / P-6 — THE COMMIT PATH. A FRAME REACHES THE COMPOSITOR HERE, AND IT
+/// GOES TO EVERY LIVE OUTPUT THE ADAPTER REPORTS *AT THE MOMENT OF THE CALL*.**
+///
+/// # THE ENUMERATION, AND WHERE IT ACTUALLY LIVES
+///
+/// "Every commit enumerates all live outputs" is P-6's sentence, and the enumeration it names
+/// happens on the far side of [`Reconciler::reconcile`]: that function lists the adapter's live
+/// outputs on EVERY call to decide whether anything needs writing, and the adapter iterates the
+/// same live list to issue the writes. This function is therefore deliberately a thin
+/// pass-through — a NAMED seam, not a second enumeration — and the property to hold onto is
+/// NEGATIVE: nothing here may consult a CACHED output set. [`AppState::outputs_snapshot`] and
+/// [`AppState::resolved_outputs`] answer different questions ("did the topology change?" /
+/// "which outputs did the user select?"), and neither may ever decide what a commit writes. A
+/// stale set here is exactly how a hotplugged monitor is left neutral, or how an unplugged one
+/// is written forever.
+///
+/// # "ABSENT ⇒ IDENTITY" (P-6) — THE PROTOCOL'S RULE, AND WHY WE NEVER RELY ON IT
+///
+/// Hyprland's `commit` resets any output not set in that frame to an **identity** matrix
+/// (BACKEND-6, quoted in the adapter's `apply`). So an output "absent" from a commit does not
+/// keep a stale or arbitrary tint — it goes neutral, which is this phase's failure mode wearing
+/// a different name. The rule is therefore: write every live output, every commit; the "this
+/// output has nothing to say" case is spoken as a frame whose matrix IS identity — never as an
+/// omission. `tests/output_commit_all.rs` pins the per-frame count.
+///
+/// # THE ONE-MATRIX CONTRACT, AND THE TWO QUESTIONS THE CODE MUST KEEP APART
+///
+/// `CtmBackend::apply` carries a single [`Frame`] and writes it to every live output
+/// (BACKEND-6), so the SELECTION and the WRITE SET are two different questions and this file
+/// never conflates them:
+///
+/// * the RESOLVED SET (06-02/06-03) decides which outputs the selection *is about* — what the
+///   fallback warning reports, and what `meredian outputs` (06-05) marks `selected`;
+/// * the ENUMERATION (this function, and the live list beneath it) decides what a commit
+///   *writes* — every live output, unconditionally.
+///
+/// A per-output payload difference (the selection's complement receiving identity inside the
+/// same commit) is NOT expressible through this trait, and is recorded as an open Rule-4 item
+/// in `06-02-SUMMARY.md` §1 and `06-03-SUMMARY.md` §6 rather than faked here.
+pub fn commit_all(state: &mut AppState, frame: &Frame) -> Result<usize, AdapterError> {
+    state.reconciler.reconcile(&mut *state.backend, frame)
+}
+
+// ---------------------------------------------------------------------------
 // tick — the whole per-iteration logic, separated so it is testable without a loop
 // ---------------------------------------------------------------------------
 
@@ -824,10 +871,11 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
         None => out.frame,
     };
 
-    // 4. Reconcile. An apply error must reach the caller and ONLY the caller can decide whether to
-    //    retry. NEVER swallowed into "nothing changed".
+    // 4. Reconcile — through [`commit_all`], the one named commit path. An apply error must reach
+    //    the caller and ONLY the caller can decide whether to retry. NEVER swallowed into
+    //    "nothing changed".
     let committed = match frame {
-        Some(f) => state.reconciler.reconcile(&mut *state.backend, &f),
+        Some(f) => commit_all(state, &f),
         None => Ok(0),
     };
     // 🔴 04-06: the fade END boundary is only ever observable HERE, at the poll that follows
