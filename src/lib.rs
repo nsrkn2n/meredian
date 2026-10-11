@@ -88,3 +88,12 @@ pub mod control;
 // hand-off stay testable in the no-D-Bus closure that `tests/core_boundary.rs` guards, and
 // `--features backend-hyprland` without `dbus` still compiles.
 pub mod location;
+
+// ⚠️ `outputs` is a TENTH such departure (plan 06-01): OUTPUTS-2/3's pure selection chain — the
+// four-step name → description → registry-index resolution, the `SelectorQuality` gate that keeps a
+// below-v4 bind from silently claiming a name, and the event-driven fallback warning. A top-level
+// sibling of `core/`, NOT a member, and deliberately protocol-free so it compiles and is testable in
+// every feature combination: it reads `crate::backend::OutputInfo` and nothing else. The wire-level
+// behaviour it depends on (which outputs exist, what their quality is) is the adapter's job, and the
+// deliberate absence of the `zxdg_output_v1` step is recorded in the module's own doc.
+pub mod outputs;
