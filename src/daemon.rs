@@ -114,6 +114,24 @@ use crate::reconcile::Reconciler;
 /// The fade-tick period. `Input::FadeTick`'s doc calls for 20 Hz from an OUTER-OWNED periodic source.
 pub const FADE_TICK_PERIOD: StdDuration = StdDuration::from_millis(50);
 
+/// 🔴 **05-05 / LOCATION-8: THE MOVEMENT TRIGGER, IN METRES.**
+///
+/// The requirement reads "an accepted fix that moves the schedule by more than ~5 km re-computes and
+/// re-arms". `~5 km` rounds to **5000 m exactly**, and the exactness is documented here so the
+/// comparison's polarity is a DECISION rather than drift:
+///
+/// - **`>=`, not `>`.** A fix exactly at the threshold recomputes. "More than 5 km" and "5 km" are
+///   the same event at the precision a GPS fix carries, and picking the strict form would make the
+///   boundary a coin flip on a value that cannot be measured that finely anyway.
+/// - **The comparison is the DAEMON handler's, not core's.** Phase 1 wired recompute-on-every-
+///   `LocationAccepted` (CORE-12(a)) and `src/core/` is frozen; the ≥5 km decision belongs where the
+///   fix's PROVENANCE is visible, which is here — `quality.source` exists precisely so the loop can
+///   attribute a fix enough to gate it.
+///
+/// ⚠️ **AND IT GATES ON `great_circle_m`, WHICH IS WHY THE STORED STATE IS A COORDINATE PAIR AND NOT
+/// A `Fix`.** See [`AppState::location_last`].
+pub const MOVE_TRIGGER_M: f64 = 5_000.0;
+
 /// What one iteration did. Separate from `AppState` so a caller sees the outcome without reaching
 /// back into the state to reconstruct it.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +192,28 @@ pub struct AppState {
     pub watchdog: Option<(StdDuration, Ping)>,
     /// Set when a shutdown has been requested. The loop reads it and exits; nothing else may.
     pub stopping: bool,
+    /// 🔴 **05-05 / LOCATION-8: THE COORDINATES OF THE LAST FIX THAT WAS FORWARDED TO THE ENGINE.**
+    ///
+    /// `None` until the first one goes through. This is the ruler the movement gate measures
+    /// against, and three things about it are deliberate:
+    ///
+    /// ⚠️ **IT HOLDS ONLY WHAT WAS FORWARDED, NOT WHAT WAS HEARD.** A fix that arrives 100 m away is
+    /// NOT forwarded, so it must also not move this — otherwise the next fix would be judged against
+    /// a reference the schedule never used, and a slow drift of 99 m per fix would eventually
+    /// trigger a recompute the daemon had deliberately declined. The schedule's reference point is
+    /// what lives here, not the provider's latest word.
+    ///
+    /// ⚠️ **IT HOLDS A COORDINATE PAIR, NOT A [`crate::location::Fix`].** 05-04 made
+    /// `LocationQuality::accuracy_m` an `Option`, and the Config tier posts `None` — a user-typed
+    /// coordinate has no error estimate. So a `Fix` cannot be rebuilt from a Config post without
+    /// inventing a value to fill its `accuracy_m`, and the gate reads `great_circle_m` and nothing
+    /// else. A tuple of two `f64`s is therefore the WHOLE requirement, and it spells none of the
+    /// interior-mutability constructors `tests/daemon_lifecycle.rs` counts.
+    ///
+    /// ⚠️ **A PLAIN FIELD, ON A SINGLE-OWNER STRUCT.** One writer (the loop thread, in the
+    /// `LocationAccepted` handler) and one reader (the same thread, on the next message). That is not
+    /// shared state, so it needs no lock — and LIFECYCLE-1 forbids one.
+    pub location_last: Option<(f64, f64)>,
     /// How many times the shutdown path actually destroyed a manager. Observable so LIFECYCLE-4's
     /// "destroy the manager" can be asserted as a COUNT rather than as an exit code — an
     /// exit-code-only assertion passes a shutdown that returns 0 without resetting.
@@ -263,6 +303,10 @@ impl AppState {
             stopping: false,
             resets: 0,
             destroyer: None,
+            // 05-05 / LOCATION-8: nothing has been forwarded yet, so there is no reference point to
+            // measure the first fix against — and "no reference point" is exactly why the first fix
+            // always goes through.
+            location_last: None,
             // ⚠️ APPENDED, not interleaved, so this diff reads against the field
             // order above without anyone having to re-derive it.
             override_state: Override::None,
@@ -598,9 +642,12 @@ pub enum CoreMsg {
     /// `crate::location::LocationQuality`, and `src/core/` stays untouched — `Location` remains
     /// `{ lat, lon }`, because the solar maths needs nothing else.
     ///
-    /// ⚠️ **`quality` IS DELIBERATELY UNUSED BY THE HANDLER IN 05-02.** The engine arm takes
-    /// `Input::LocationAccepted { location, observed }` exactly as before; 05-05's movement gate is
-    /// `quality`'s first consumer.
+    /// ⚠️ **`quality` IS CONSUMED BY THE HANDLER, AND 05-05 IS WHY.** `quality.source` is what the
+    /// movement gate keys on: only a GeoClue fix is measured against the last forwarded one, because
+    /// a Config seed or a cache-sourced post is the tier chain's own decision and does not take
+    /// direction from a distance. Everything else in the payload (accuracy, timestamp) is D6's
+    /// provenance riding along for `status`, and the engine arm itself is exactly what it was in
+    /// Phase 1 — `Input::LocationAccepted { location, observed }`, with `src/core/` untouched.
     LocationAccepted {
         location: Location,
         observed: TimeSample,
@@ -700,11 +747,44 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         CoreMsg::OffsetChanged { observed } => {
             state.engine.handle(Input::OffsetChanged { observed });
         }
-        CoreMsg::LocationAccepted { location, observed, quality: _quality } => {
-            // ⚠️ 05-02's D6: `quality` rides along and is deliberately unread here. The engine arm
-            // is unchanged, `src/core/` is untouched, and 05-05's movement gate is its first
-            // consumer — see the variant's own doc.
-            state.engine.handle(Input::LocationAccepted { location, observed });
+        CoreMsg::LocationAccepted { location, observed, quality } => {
+            // 🔴 05-05 / LOCATION-8: THE MOVEMENT GATE, AND IT IS THIS HANDLER'S AND NOBODY ELSE'S.
+            //
+            // The comparison is `great_circle_m(prev, new) >= MOVE_TRIGGER_M`, evaluated only when a
+            // previous ACCEPTED fix exists AND the fix came from GeoClue. Everything else forwards
+            // unconditionally, and that asymmetry is the requirement:
+            //
+            //   * **First fix (`location_last == None`)** — there is no reference point, so there is
+            //     nothing to compare against and nothing to lose by recomputing. Forward.
+            //   * **A Config or Cache post** — 05-04's tier chain already decided this location is
+            //     the best available, and tier 1 replacing tier 4 "without argument" is the tier
+            //     order's own rule. A Config seed is also the startup case, where a stale cache
+            //     record must not be able to veto the user's own coordinates. Forward.
+            //   * **A GeoClue fix within 5 km of the last forwarded one** — the schedule's reference
+            //     point has effectively not moved, so recomputing would re-arm a timer that is
+            //     already correct. Do nothing.
+            //
+            // ⚠️ **AND WHAT "DO NOTHING" COSTS THE USER IS NOTHING.** The fix itself is not lost: the
+            // location thread's own cache write happened BEFORE the post (05-04's
+            // `accept_and_cache`), so `meredian status` reads the new coordinates and the new age
+            // regardless. LOCATION-7's age display updates on a small move BECAUSE the record was
+            // rewritten pre-handler — the gate is about the SCHEDULE, never about the record.
+            let moved = match (quality.source, state.location_last) {
+                (location::FixSource::Geoclue, Some((prev_lat, prev_lon))) => {
+                    location::great_circle_m(prev_lat, prev_lon, location.lat, location.lon)
+                        >= MOVE_TRIGGER_M
+                }
+                // First fix, or a Config/Cache post: both forward, for the two reasons above.
+                _ => true,
+            };
+            if moved {
+                // The core call is Phase 1's, unchanged: CORE-12(a) recomputes, re-arms and bumps
+                // the generation. `src/core/` is not touched by this plan.
+                state.engine.handle(Input::LocationAccepted { location, observed });
+                // 🔴 **STORED ONLY WHEN FORWARDED**, and that is the load-bearing half of the gate —
+                // see the field's own doc for what a "last heard" ruler would do to a slow drift.
+                state.location_last = Some((location.lat, location.lon));
+            }
         }
         CoreMsg::SetOverride { verb, arg, observed, reply } => {
             // 🔴 04-04. `apply` is 04-01's PURE function: no clock, no channel, no
