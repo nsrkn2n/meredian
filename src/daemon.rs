@@ -853,6 +853,17 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     let topology_changed = state.outputs_changed();
     if topology_changed {
         state.reselect(WarningTarget::ResolvedSetChanged);
+        // 🔴 **06-04: AND THE PER-OUTPUT APPLIED CACHE DROPS WITH THE SAME EVENT.** A monitor
+        // that unplugs and plugs back in can reuse its `wl_registry` global name — which is
+        // exactly the key [`Reconciler`] diffs by — so a surviving `applied` entry would make
+        // the returning monitor diff as "already applied" against its predecessor's payload,
+        // and the commit would SKIP it. That is the one outcome OUTPUTS-7 forbids: a newcomer
+        // "is treated as new ... never as a stale entry with the old CTM". `invalidate`'s own
+        // doc names this call site ("used on reconnect and on `BackendEvent::OutputsChanged`");
+        // this is the daemon-side half, wired to the daemon's own topology signal. The next
+        // commit therefore rewrites every live output with the current frame — which is also
+        // OUTPUTS-7's "after a hotplug every live output carries the current tint".
+        state.reconciler.invalidate();
     }
 
     // 1. Sample-driven notices first, so a wake skew or offset change is recorded before anything

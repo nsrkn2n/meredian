@@ -480,7 +480,9 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
 ///
 /// 1. the re-resolution follows the SHRUNKEN list (the resolved set no longer holds the
 ///    removed member, and `outputs_snapshot` the daemon compares against is the new list);
-/// 2. a pure removal is not a rewrite — the survivors already carry the current frame;
+/// 2. the same event drops the reconciler's per-output `applied` cache, so the removal tick
+///    RE-ASSERTS the current frame to exactly the survivors — every live output carries the
+///    current tint after a topology change (OUTPUTS-7), and the removed name is not among them;
 /// 3. the next REAL frame (a user override fading the tint out) writes exactly the survivors:
 ///    the removed registry name appears in no commit after the removal.
 #[test]
@@ -489,6 +491,7 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
     let (mut state, record) = state_with(mirrored_trio(), selection(&["DP-1"], &[]));
     drive_to_night_rest(&mut state, anchor);
     let after_rest = { record.lock().expect("unpoisoned").count() };
+    let warm = { record.lock().expect("unpoisoned").last_payload() };
 
     // The unplug: DP-2 (registry name 12) goes away.
     rewire(&mut state, vec![output(10, "DP-1", Some("DP-1")), output(11, "HDMI-A-1", None)], &record);
@@ -505,12 +508,26 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
             "and the daemon's comparison list is the NEW live list"
         );
     }
-    assert_eq!(
-        record.lock().expect("unpoisoned").count(),
-        after_rest,
-        "a pure removal is not a rewrite: both survivors already carry the current frame, so a \
-         commit here would be a redundant encoded update (BACKEND-14)"
-    );
+
+    // The removal tick re-asserts the survivors (the `applied` cache was dropped on the same
+    // event), and writes NOTHING to the removed output.
+    {
+        let record = record.lock().expect("unpoisoned");
+        assert_eq!(
+            record.count(),
+            after_rest + 1,
+            "the topology change must re-assert the current frame to the live outputs"
+        );
+        assert_eq!(
+            record.last().writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 11],
+            "and exactly the survivors — the removed registry name is not written"
+        );
+        assert_eq!(
+            record.last().writes[0].1, warm,
+            "with the CURRENT frame, unchanged: a topology change re-asserts, it does not retint"
+        );
+    }
 
     // Force a real frame AFTER the removal — a user override fading the tint out — and check
     // what the commit covers. (`CoreMsg::SetOverride` is the production path for `meredian
@@ -529,7 +546,7 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
     assert!(out.committed.is_ok(), "{out:?}");
 
     let record = record.lock().expect("unpoisoned");
-    assert!(record.count() > after_rest, "the fading override must commit something");
+    assert!(record.count() > after_rest + 1, "the fading override must commit something");
     assert_eq!(
         record.last().writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         vec![10, 11],
@@ -540,5 +557,67 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
         !record.ids_written_since(after_rest).contains(&12),
         "registry name 12 must appear in NO commit after the removal: {:?}",
         record.ids_written_since(after_rest)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Return: a monitor that comes back is NEW, never a stale entry with the old CTM
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE PLAN'S TRUTH-3 WITNESS: a monitor that returns — here with its registry name REUSED,
+/// the nasty case — is treated as new and framed immediately.**
+///
+/// `Reconciler::applied` is keyed by registry name, and a monitor that unplugs and plugs back in
+/// can be handed the SAME `wl_registry` global name. Without the topology change dropping that
+/// cache, the returning monitor would diff as "already applied" against its predecessor's
+/// payload and the commit would SKIP it — the monitor comes back neutral, which is the exact
+/// failure OUTPUTS-7 exists to prevent. The reuse is the point: registry name 12 is applied,
+/// removed, and then applied-to again under the same name, so a surviving `applied[12]` entry
+/// would be exactly the stale state the mutation below dies on.
+#[test]
+fn a_returning_monitor_is_framed_immediately_even_when_its_registry_name_is_reused() {
+    let anchor = anchor_utc();
+    let (mut state, record) = state_with(
+        vec![output(10, "DP-1", None), output(11, "HDMI-A-1", None), output(12, "DP-2", None)],
+        selection(&[], &[]),
+    );
+    drive_to_night_rest(&mut state, anchor);
+    let warm = { record.lock().expect("unpoisoned").last_payload() };
+    assert_ne!(warm, IDENTITY_WIRE, "positive control: the current frame is the warm target");
+
+    // Unplug DP-2 — registry name 12 goes away having been APPLIED, which is what makes its
+    // entry stale when the name comes back.
+    rewire(&mut state, two_outputs(), &record);
+    let removed_at = anchor + Duration::seconds(FADE_SECS + 3);
+    let out = daemon::tick(&mut state, sample(removed_at));
+    assert!(out.committed.is_ok(), "{out:?}");
+
+    // ...and plug it back in under the SAME registry name 12.
+    rewire(
+        &mut state,
+        vec![output(10, "DP-1", None), output(11, "HDMI-A-1", None), output(12, "DP-2", None)],
+        &record,
+    );
+    let before = { record.lock().expect("unpoisoned").count() };
+    let out = daemon::tick(&mut state, sample(removed_at + Duration::seconds(1)));
+    assert!(out.committed.is_ok(), "{out:?}");
+    assert_eq!(out.committed.clone().expect("no error"), 3, "all three live outputs are written");
+
+    let record = record.lock().expect("unpoisoned");
+    assert_eq!(
+        record.count(),
+        before + 1,
+        "the returning monitor MUST be framed by the very next commit — a skipped commit here is \
+         the stale-entry bug: `applied[12]` from its predecessor made the diff say 'already \
+         applied'"
+    );
+    assert_eq!(
+        record.last().writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![10, 11, 12],
+        "the re-added registry name is in the commit"
+    );
+    assert_eq!(
+        record.last().writes[2], (12, warm),
+        "and it carries the CURRENT frame, not its predecessor's stale value and not identity"
     );
 }
