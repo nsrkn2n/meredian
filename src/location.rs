@@ -1555,6 +1555,7 @@ fn park(stop_rx: &Receiver<String>) {
                         &mut warned,
                         &mut retries_silenced,
                         &format!("no usable GeoClue bus ({e})"),
+                        attempts,
                         delay,
                         schedule.cap,
                         &mut advisory,
@@ -1574,6 +1575,7 @@ fn park(stop_rx: &Receiver<String>) {
                         &mut warned,
                         &mut retries_silenced,
                         &format!("could not acquire a GeoClue2 client: {e:?}"),
+                        attempts,
                         delay,
                         schedule.cap,
                         &mut advisory,
@@ -1712,6 +1714,12 @@ fn park(stop_rx: &Receiver<String>) {
                                 // The return value is the "did it print" signal a witness asserts
                                 // on; production needs nothing from it because `cache_warned` was
                                 // advanced inside.
+                                // 05-06 / LOCATION-10: the live feed is now real, so from
+                                // here on an advisory IS allowed to overwrite the fix record —
+                                // losing a live provider is an honest `unavailable`, where a
+                                // tier-4 seed losing its provider is not. See
+                                // `AdvisoryRecord::write`.
+                                advisory.note_fix_accepted();
                                 let _ = accept_and_cache(
                                     &attempt_inward,
                                     fix,
@@ -1770,6 +1778,7 @@ fn park(stop_rx: &Receiver<String>) {
                         &mut warned,
                         &mut retries_silenced,
                         "the GeoClue bus went away mid-run",
+                        attempts,
                         delay,
                         schedule.cap,
                         &mut advisory,
@@ -1785,6 +1794,7 @@ fn park(stop_rx: &Receiver<String>) {
                         &mut warned,
                         &mut retries_silenced,
                         "started, but no fix arrived within the window",
+                        attempts,
                         delay,
                         schedule.cap,
                         &mut advisory,
@@ -1826,19 +1836,39 @@ fn park(stop_rx: &Receiver<String>) {
     /// a started-but-silent client — reaches the daemon's operator through THIS function. Handing the
     /// write to each of the four callers would be four chances to forget one, and the forgotten one
     /// would be the class whose reason nobody could read.
+    /// ⚠️ **EIGHT ARGUMENTS, AND THE COUNT IS THE POINT RATHER THAN AN OVERSIGHT.** This is the ONE
+    /// place every failure class D5 names funnels through, so each parameter is a distinct obligation
+    /// rather than a convenience: the log sink, the warn-once flag, the suppressed-retry counter, the
+    /// failure's own words, the attempt number, the delay it is about to sleep, the cap that delay
+    /// saturates at, and the record the reason is written to. Collapsing any pair into a tuple or a
+    /// small struct would hide one of those obligations inside a name, and the 05-06 attempt number
+    /// is exactly the kind of value that gets dropped that way.
+    #[allow(clippy::too_many_arguments)]
     fn report_failure(
         log: &dyn Fn(&str),
         warned: &mut bool,
         retries_silenced: &mut u32,
         detail: &str,
+        attempt: u32,
         retry_in: StdDuration,
         cap: StdDuration,
         record: &mut AdvisoryRecord<'_>,
     ) {
+        // 🔴 05-06 / LOCATION-10: ONE text for BOTH channels, and it carries the ATTEMPT NUMBER.
+        //
+        // The printed line and the recorded reason are the SAME string — "two spellings of one
+        // failure is how the diagnosis and the record start to diverge" was 05-05's own rationale
+        // for the record, and it holds a fortiori once the record has to prove retries happened.
+        // A reason that says `retry 3` is a witness that the loop is alive and backing off, which is
+        // what a user reading `unavailable (...)` on a machine with no geoclue needs to know: this
+        // is not a one-shot error that already gave up.
+        let text = format!(
+            "{detail}; retry {attempt}, retrying in {retry_in:?} (capped at {cap:?})"
+        );
         if *warned {
             *retries_silenced += 1;
         } else {
-            log(&format!("{detail}; retrying in {retry_in:?} (capped at {cap:?})"));
+            log(&text);
             *warned = true;
         }
         // 🔴 **THE RECORD IS WRITTEN ON EVERY FAILURE, NOT ONCE PER RUN — AND THAT IS DELIBERATE.**
@@ -1851,9 +1881,9 @@ fn park(stop_rx: &Receiver<String>) {
         // remedies, so the newest one is the one worth reading.
         //
         // The cost is one remove-and-rewrite per backoff delay, on a path that already opens a
-        // file — and `AdvisoryRecord::write` is where its own warn-once lives, so a read-only
-        // `$XDG_STATE_HOME` still produces exactly one line.
-        record.write(detail);
+        // file — and `AdvisoryRecord::write` is where its own warn-once AND 05-06's precedence
+        // exception live, so a read-only `$XDG_STATE_HOME` still produces exactly one line.
+        record.write(&text);
     }
 
     /// 🔴 **05-05's DAEMON → `status` CHANNEL, AS ONE VALUE ON THE THREAD'S STACK.**
@@ -1875,16 +1905,54 @@ fn park(stop_rx: &Receiver<String>) {
         path: &'a std::path::Path,
         offset: chrono::FixedOffset,
         warned: bool,
+        /// 🔴 05-06 / LOCATION-10 — whether THIS RUN has accepted a fix. The gate for the
+        /// precedence exception [`AdvisoryRecord::write`] applies, and the reason it is a RUN flag
+        /// rather than a per-write check is in that doc.
+        fix_accepted: bool,
     }
 
     impl AdvisoryRecord<'_> {
         fn new(path: &std::path::Path, offset: chrono::FixedOffset) -> AdvisoryRecord<'_> {
-            AdvisoryRecord { path, offset, warned: false }
+            AdvisoryRecord { path, offset, warned: false, fix_accepted: false }
+        }
+
+        /// Called from the accept arm, once per accepted fix, before any later failure could run.
+        fn note_fix_accepted(&mut self) {
+            self.fix_accepted = true;
         }
 
         /// Write `reason` as the newest advisory record. Warns once on failure, for the reason
         /// [`AdvisoryRecord`]'s own doc gives.
-        fn write(&mut self, reason: &str) {
+        ///
+        /// 🔴 **05-06 / LOCATION-10 — THE PRECEDENCE EXCEPTION, AND IT IS A DELIBERATE MIRROR OF
+        /// `plan_startup`'s OWN ORDER.**
+        ///
+        /// 05-05's rule is "newest record wins", and this is the ONE case where the newest record is
+        /// deliberately NOT written:
+        ///
+        /// - **The newest record is still a `fix`, and no fix has been accepted in THIS run.** The
+        ///   schedule is demonstrably NOT unavailable — it is running on tier 4, the cached last fix
+        ///   that `plan_startup` seeded before GeoClue was ever contacted. Overwriting that record
+        ///   with an advisory would make `status` report `unavailable (<reason>)` while the tint is
+        ///   in fact resolving from real coordinates, which is precisely the silent-lie shape this
+        ///   phase exists to prevent. So the fix record stands.
+        /// - **A fix HAS been accepted in this run.** From that moment the live feed is real, so
+        ///   losing it is an honest `unavailable`, and the advisory overwrites as 05-05 says.
+        ///
+        /// ⚠️ **WHY THE BOUND IS "THIS RUN" AND NOT "IS THERE A FIX ON DISK".** A `fix` written by a
+        /// PREVIOUS process is tier 4's seed and is what the schedule is already running on; a fix
+        /// accepted by THIS process is evidence the provider is live. The first is not lost by an
+        /// advisory, the second is — and the difference between them is exactly the flag.
+        fn write(&mut self, text: &str) {
+            if !self.fix_accepted {
+                // Read-only probe of what is currently on disk: a `fix` there is tier 4's seed.
+                if matches!(
+                    crate::privacy::location_cache::read_record_at(self.path),
+                    Some(crate::privacy::location_cache::CacheRecord::Fix(_))
+                ) {
+                    return;
+                }
+            }
             // 🔴 THE ONE CLOCK READ, and it is `daemon::sample_now` with the offset the loop
             // already sampled — never a second derivation of "now" on this thread. Read only when a
             // write is actually attempted, which is also the only branch that can fail.
@@ -1892,7 +1960,7 @@ fn park(stop_rx: &Receiver<String>) {
                 .utc_now
                 .timestamp()
                 .max(0) as u64;
-            if let Err(e) = crate::privacy::location_cache::write_advisory_to(self.path, reason, now_s)
+            if let Err(e) = crate::privacy::location_cache::write_advisory_to(self.path, text, now_s)
             {
                 if self.warned {
                     return;

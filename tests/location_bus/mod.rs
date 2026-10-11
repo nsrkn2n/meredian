@@ -121,6 +121,9 @@ pub fn scratch_cache() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 /// A private `dbus-daemon`, killed and reaped on `Drop`.
+///
+/// 🔴 05-06: held behind a `Mutex<Option<_>>` by [`Fixture`] so a witness can END A HEALTHY BUS ON
+/// PURPOSE. See [`Fixture::kill_bus`] for why that fixture is worth a mutex.
 pub struct PrivateBus {
     child: Child,
     address: String,
@@ -481,7 +484,23 @@ pub struct Fixture {
     // 🔴 HELD so the name stays owned for the whole test. Dropping it early would release
     // `org.freedesktop.GeoClue2` and every later assertion would fail for the wrong reason.
     _service: zbus::blocking::Connection,
-    bus: PrivateBus,
+    /// The bus's own address, kept as a `String` beside the handle so [`Fixture::address`] does not
+    /// have to borrow through the mutex that lets a witness kill it.
+    address: String,
+    /// 🔴 **05-06 — THE BUS, BEHIND A MUTEX, SO A WITNESS CAN END A HEALTHY CONNECTION ON PURPOSE.**
+    ///
+    /// Until this plan there was no way to do that: `Fixture` owned its `PrivateBus` by value and
+    /// `serve_in_background` holds an `Arc<Fixture>`, so no witness could drop the daemon under a
+    /// running thread. The consequence was a genuine witness GAP, recorded in `05-04-SUMMARY.md` as
+    /// its mutation row 3: **nothing could reach `WatchdogVerdict::StandDown`** — "the GeoClue bus
+    /// went away mid-run" — because every other route out of the pump is a stop (which returns
+    /// before any advisory) or a first-fix timeout (which cannot follow an accepted fix, since the
+    /// accepted fix stands the watchdog down). So the one failure class whose advisory is the
+    /// *post-acceptance* one was unreachable, and with it 05-06's precedence exception.
+    ///
+    /// `Option` because `kill_bus` takes it out and drops it, and `Mutex` because the witnesses hold
+    /// `&Arc<Fixture>`. `PrivateBus` is `Send` (`std::process::Child` is), so the mutex is shareable.
+    bus: std::sync::Mutex<Option<PrivateBus>>,
     pub sets: Sets,
     /// 🔴 05-02's ordering witness: how many `Start()` calls the fake has answered.
     starts: Arc<AtomicUsize>,
@@ -534,7 +553,15 @@ impl Fixture {
         }
 
         let service = builder.build().expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
-        Some(Self { _service: service, bus, sets, starts, reads, deny_until })
+        Some(Self {
+            _service: service,
+            address: bus.address.clone(),
+            bus: std::sync::Mutex::new(Some(bus)),
+            sets,
+            starts,
+            reads,
+            deny_until,
+        })
     }
 
     /// Deny the NEXT `Start()` the fake answers — the mid-run denial arm.
@@ -559,7 +586,7 @@ impl Fixture {
     /// than by setting `MEREDIAN_GEOCLUE_BUS_ADDRESS`, because this file must not mutate the
     /// environment (see the module doc).
     pub fn client(&self) -> zbus::blocking::Connection {
-        zbus::blocking::connection::Builder::address(self.bus.address.as_str())
+        zbus::blocking::connection::Builder::address(self.address.as_str())
             .expect("private bus address is well-formed")
             .build()
             .expect("the client connects to the private bus")
@@ -608,12 +635,41 @@ impl Fixture {
             .expect("private bus address is well-formed")
             .build()
             .expect("the empty-bus connection is established");
-        Some(Self { _service: service, bus, sets, starts, reads, deny_until })
+        Some(Self {
+            _service: service,
+            address: bus.address.clone(),
+            bus: std::sync::Mutex::new(Some(bus)),
+            sets,
+            starts,
+            reads,
+            deny_until,
+        })
     }
 
     /// The bus's own address, so a witness can name it in a diagnostic.
     pub fn address(&self) -> &str {
-        &self.bus.address
+        &self.address
+    }
+
+    /// 🔴 **05-06 — END A HEALTHY BUS ON PURPOSE, AND SEE WHAT THE DAEMON DOES.**
+    ///
+    /// Kills the `dbus-daemon` this fixture owns. Every connection on it — the fixture's own service,
+    /// the client's, and the production thread's — drops, which is the real shape of "the GeoClue bus
+    /// went away mid-run": not a stop message, not a denial, and not a first-fix timeout, but a bus
+    /// that was there a moment ago and is not there now.
+    ///
+    /// ⚠️ **WHY THIS IS THE ONLY WAY TO REACH `WatchdogVerdict::StandDown`.** `serve_with`'s pump
+    /// parks for the life of the connection once a fix has been accepted, because "later silence is
+    /// not a failure" is a deliberate decision. So an accepted fix makes the pump immortal, and the
+    /// only escape is the connection itself ending. Without this fixture, that whole code path — and
+    /// with it 05-06's precedence exception — had no observer.
+    ///
+    /// Idempotent: the second call is a no-op, so a witness cannot panic by killing twice.
+    pub fn kill_bus(&self) {
+        if let Ok(mut guard) = self.bus.lock() {
+            // `take()` leaves `None`, so `Fixture`'s drop does not try to reap it again.
+            let _ = guard.take();
+        }
     }
 }
 // ---------------------------------------------------------------------------

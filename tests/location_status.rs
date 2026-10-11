@@ -246,12 +246,25 @@ fn denied_start_records_the_reason() {
     );
     // And the advisory log and the advisory record agree on the words, because they are the same
     // string: two spellings of one failure is how the diagnosis and the record start to diverge.
+    //
+    // 🔴 05-06 WIDENED THIS ASSERTION, AND DELIBERATELY. It used to split the printed line on
+    // `"; retrying in"` and compare only the HEAD, because the record carried just the detail while
+    // the log line added the delay. Task 2 of 05-06 makes the RECORD carry the retry number too —
+    // `"...; retry 2, retrying in 20ms (capped at 160ms)"` — so the two are now the SAME string in
+    // full, and the split would have become unfalsifiable: a record that dropped the retry suffix
+    // would have made `head` equal the whole line and passed. Compared whole, it cannot.
     let printed = log.lines().join("\n");
-    let head = printed.split("; retrying in").next().unwrap_or_default();
     assert_eq!(
-        head, reason,
-        "🔴 the printed advisory and the recorded one are the SAME text, minus the retry delay the \
-         log line carries. Log: {printed:?}"
+        printed, reason,
+        "🔴 the printed advisory and the recorded one are the SAME text, retry number and all. \
+         Log: {printed:?}"
+    );
+    // …and the retry number is what makes the record proof that the daemon is still backing off
+    // rather than having given up after one error.
+    assert!(
+        reason.contains("retry 1,"),
+        "🔴 LOCATION-10: a record with no attempt number cannot tell a user whether the daemon is \
+         still retrying. Got: {reason:?}"
     );
 }
 
