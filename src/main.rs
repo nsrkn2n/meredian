@@ -924,16 +924,34 @@ fn status_rest(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
 fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
     // Reject unknown flags first, exactly as `run_probe` does — a bad `--flag` is a usage error
     // (2), never a config error (4).
-    let flags: Vec<String> = args.iter().filter_map(|a| a.to_str().map(str::to_string)).collect();
-    for flag in &flags {
-        if flag != "--help" && flag != "-h" && flag != "--json" {
-            eprintln!("meredian status: unknown flag `{flag}`");
+    //
+    // 🔴 05-05: A CONSUMING SCAN, NOT `for flag in &flags`. `run_daemon` records the identical trap:
+    // `--config` takes a VALUE, so a naive scan over every argv entry rejects `/tmp/x.toml` as an
+    // unknown flag and turns a valid config into exit 2. `config_arg` is reused verbatim, so this
+    // surface and `meredian run` cannot disagree about how `--config` is spelled.
+    let mut scan = args.iter();
+    let mut flags: Vec<String> = Vec::new();
+    while let Some(raw) = scan.next() {
+        let Some(a) = raw.to_str() else { continue };
+        if a == "--config" {
+            let _ = scan.next(); // the VALUE belongs to the flag, not to the flag set
+            continue;
+        }
+        if a.starts_with("--config=") {
+            continue;
+        }
+        let Some(s) = raw.to_str() else { continue };
+        if s != "--help" && s != "-h" && s != "--json" {
+            eprintln!("meredian status: unknown flag `{s}`");
             eprint!("{USAGE}");
             return ExitCode::from(2);
         }
+        flags.push(s.to_owned());
     }
     if flags.iter().any(|f| f == "--help" || f == "-h") {
-        println!("usage: meredian status [--json]");
+        // ⚠️ The `[--json]` prefix is kept VERBATIM: `tests/control_client.rs` asserts this line
+        // contains it, and 05-05 appends rather than rewrites it.
+        println!("usage: meredian status [--json] [--config <path>]");
         return ExitCode::SUCCESS;
     }
 
@@ -979,6 +997,13 @@ fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
     };
     let signal_lines = status::signal_lines(signals);
 
+    // 🔴 05-05 / LOCATION-7: the location block, assembled BEFORE the print. Every input is LOCAL —
+    // the config file the CLI was pointed at, the last-fix/advisory cache, and one clock read here.
+    // There is deliberately no channel to the running daemon: `meredian status` is a reporting
+    // surface, not a control-plane client, and this half of it must work on a box with no daemon
+    // at all. The daemon → status channel is the cache FILE, which is why the advisory record exists.
+    let location = assemble_location(args);
+
     // `XDG_CURRENT_DESKTOP` raw, so the report shows the difference between what the session CLAIMS
     // and what meredian DECIDED — on niri those are `niri` and `unknown`, and collapsing them to
     // one word would hide the distinction BACKEND-12 exists to preserve.
@@ -994,12 +1019,192 @@ fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
             settings_line: &settings_line,
             verify: report.verify.as_ref(),
             evidence_lines: &signal_lines,
+            location: &location,
         })
     );
     for note in &report.notes {
         eprintln!("meredian: note: {note}");
     }
     exit_for(&report, conflict)
+}
+
+/// 🔴 **05-05's `status` ASSEMBLER — the one place the location block's DATA comes from.**
+///
+/// `src/status.rs` renders; this decides. The split is the same one `settings_line` already uses, and
+/// for the same reason: a label built here and formatted again there is two format strings for one
+/// value, which is how a `0`/`unknown` divergence starts.
+///
+/// ## THE DECISION ORDER, AND IT IS LOCATION-6's OWN ORDER
+///
+/// `location::plan_startup`'s match-arm order IS the four-tier order, so the CLI follows it rather
+/// than restating it — a second spelling of the rule is the shape that lets them drift. The
+/// difference is that the CLI has no thread to skip, so it reads `mode` and `[location]` from the
+/// FILE rather than from a running decision:
+///
+/// 1. **manual mode** → `manual (on/off times)`, all four values `n/a`. A manual schedule is a
+///    decision not to use location at all (05-04's tier 2), and it outranks config coordinates
+///    precisely so that coordinates cannot resurrect a schedule the user switched off.
+/// 2. **config `[location] lat/lon`** → `manual (config [location] lat/lon)`, the coords in
+///    lat/lon, `n/a` accuracy and age. **The user-specified place labels `manual` because a place
+///    the user typed is a place the user specified.**
+/// 3. **a fix record, fresh** (`age_s <= LIVE_WINDOW_S`) → `auto (geoclue, 3.0 km, 2 m ago)`.
+/// 4. **a fix record, stale** → `auto (cached, 3.0 km, 40 h ago)`.
+/// 5. **an advisory record** → `unavailable (<reason>)`, the reason being the failure's OWN words.
+/// 6. **nothing at all** → `unavailable (no location source)`.
+///
+/// 🔴 **THE `Option` CONVERSION IS EXPLICIT AND IT HAPPENS HERE.** The cache record holds a plain
+/// `f64` accuracy, which is wrapped into `Some(v)` and handed to the renderer; the config and
+/// manual branches hand it `None`. That is exactly what `location::LocationQuality::accuracy_m`
+/// carries across the loop's channel (05-04), so the absence survives the whole chain instead of
+/// arriving as a sentinel — and nothing downstream ever sees an infinity.
+///
+/// 🔴 **NO FILE IS OPENED HERE.** Every read goes through `config::load_full` and
+/// `privacy::location_cache::read_record`, so `src/config.rs` stays the crate's only filesystem
+/// reader and `tests/daemon_cli.rs::the_default_config_path_is_xdg_based_and_config_is_the_only_reader`
+/// keeps counting zero direct reads in this file. A cache read spelled inline would also be a second
+/// tolerance policy beside the one that already classifies an unknown `kind`.
+///
+/// ⚠️ **A CLOCK IS READ HERE, AND ONLY HERE.** This is the CLI process reading a clock to age a
+/// cached record — not the daemon's event loop acquiring a second one. `sample_now` exists for the
+/// loop; this is a separate process with nothing to own, and the age it prints is the age of the
+/// CACHE, which is what a stale record means.
+fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'static> {
+    let now_s = now_epoch_s();
+
+    // 1. Manual mode. `CoreConfig` carries the schedule mode, so this needs nothing from the file's
+    // `[location]` section — and it answers before the section is looked at, which is the order.
+    let manual = |label: &'static str| status::LocationStatus {
+        label,
+        source: "manual",
+        lat: None,
+        lon: None,
+        accuracy_m: None,
+        age_s: None,
+    };
+    let loaded = load_config_for_status(args);
+    if loaded.config.schedule.mode != meredian::core::ScheduleMode::Auto {
+        return manual("manual (on/off times)");
+    }
+
+    // 2. Config coordinates.
+    if let Some((lat, lon)) = loaded.location.coordinates() {
+        return status::LocationStatus {
+            label: "manual (config [location] lat/lon)",
+            source: "manual",
+            lat: Some(lat),
+            lon: Some(lon),
+            // No measurement exists for a typed coordinate, and 05-04 encodes that as `None` on
+            // the way in too — so the same absence is visible here rather than re-derived.
+            accuracy_m: None,
+            age_s: None,
+        };
+    }
+
+    // 3-6. The cache, which is the daemon → status channel.
+    match meredian::privacy::location_cache::read_record() {
+        Some(meredian::privacy::location_cache::CacheRecord::Fix(fix)) => {
+            // `timestamp_s` is the MEASUREMENT's clock and `updated_s` the write's — so an age
+            // computed from `timestamp_s` is how old the FIX is, which is the one `status` can
+            // explain. Saturating, because a hand-edited or clock-skewed file can name a future
+            // timestamp and a wrapping subtraction would render an absurd age.
+            let age_s = now_s.saturating_sub(fix.timestamp_s);
+            let (label, via) = if age_s <= status::LIVE_WINDOW_S {
+                ("geoclue", "auto")
+            } else {
+                ("cached", "auto")
+            };
+            let label = format!(
+                "{via} ({label}, {}, {})",
+                status::location_km(fix.accuracy_m()),
+                status::location_age(age_s)
+            );
+            // 🔴 **THE `String` IS LEAKED ON PURPOSE, AND IT IS THE ONE BORROW IN THIS FILE.**
+            // `LocationStatus.label` is `&'a str` so the renderer formats nothing twice. A CLI
+            // process builds exactly one of these and exits, so the alternative — an owned label
+            // with a lifetime parameter threaded through `StatusView` — would buy nothing and cost
+            // a second type. Leaking a few bytes at process exit is the honest trade.
+            status::LocationStatus {
+                label: Box::leak(label.into_boxed_str()),
+                source: "auto",
+                lat: Some(fix.lat()),
+                lon: Some(fix.lon()),
+                accuracy_m: Some(fix.accuracy_m()),
+                age_s: Some(age_s),
+            }
+        }
+        Some(meredian::privacy::location_cache::CacheRecord::Advisory { reason, .. }) => {
+            let label = format!("unavailable ({reason})");
+            status::LocationStatus {
+                label: Box::leak(label.into_boxed_str()),
+                source: "unavailable",
+                lat: None,
+                lon: None,
+                accuracy_m: None,
+                age_s: None,
+            }
+        }
+        // An unknown `kind` is classified and IGNORED by the reader's contract, so it reaches here
+        // as a value this assembler has no label for. Treating it as "no location" is the safe
+        // reading: a record this build does not understand is not evidence of anything.
+        Some(meredian::privacy::location_cache::CacheRecord::Unknown { .. }) | None => status::LocationStatus {
+            label: "unavailable (no location source)",
+            source: "unavailable",
+            lat: None,
+            lon: None,
+            accuracy_m: None,
+            age_s: None,
+        },
+    }
+}
+
+/// The config `status` reads, resolved the SAME way `meredian run` resolves it.
+///
+/// `config_arg` and `default_config_path` are reused verbatim — one parser for `--config`, so a path
+/// that works for `run` works for `status` and the two surfaces cannot disagree about it.
+///
+/// ⚠️ **A BAD CONFIG IS AN ADVISORY, NEVER AN EXIT CODE.** `status` is a REPORTING surface: a
+/// malformed file is `run`'s exit-4 problem, and refusing to report the capability the session DOES
+/// have would hide it behind a config error. So the failure prints on stderr and the assembler
+/// carries on with the built-in defaults — which is also exactly what the daemon itself does when no
+/// default file exists.
+///
+/// ⚠️ And `config::load_full`, not `load`: the `[location]` section is the frozen `CoreConfig`'s
+/// missing half, and reading the file twice to get it would be a second chance for two reads to
+/// disagree — the same reason `run_daemon` takes `Loaded`.
+fn load_config_for_status(
+    args: &[std::ffi::OsString],
+) -> meredian::config::Loaded {
+    let load = |path: &std::path::Path| match config::load_full(path) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!(
+                "meredian status: could not read the configuration at {} ({e}); reporting the \
+                 location block from what is available",
+                path.display()
+            );
+            built_in_loaded()
+        }
+    };
+    match config_arg(args) {
+        ConfigArg::Explicit(path) => load(&path),
+        ConfigArg::Default => match default_config_path() {
+            Some(p) if p.exists() => load(&p),
+            _ => built_in_loaded(),
+        },
+    }
+}
+
+/// The absent-file case: the built-in `CoreConfig`, and no `[location]` section at all.
+fn built_in_loaded() -> meredian::config::Loaded {
+    meredian::config::Loaded {
+        config: built_in_config(),
+        location: meredian::config::LocationSection::default(),
+    }
+}
+
+/// One clock read, in the CLI process, to age a cached record.
+fn now_epoch_s() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
 }
 
 /// Connect the Hyprland adapter, or `None` when the global is absent.

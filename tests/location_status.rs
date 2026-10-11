@@ -29,6 +29,7 @@ mod bus;
 
 use bus::*;
 
+use std::process::{Command, Output};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -320,4 +321,414 @@ fn no_geoclue_name_on_the_bus_records_service_unknown() {
         "🔴 and it must NOT claim a denial that never happened — the two conditions have different \
          remedies, and conflating them is the failure F4 exists to prevent. Got: {reason:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 3. The CLI witnesses — every label, read from the real binary
+// ---------------------------------------------------------------------------
+
+/// Spawn the binary with the environment a witness controls and nothing else it did not ask for.
+///
+/// 🔴 **PER-PROCESS ENVIRONMENT, ALWAYS.** `XDG_STATE_HOME` points at the tempdir this test owns, so
+/// the cache the CLI reads is the one this test wrote. `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` are set so
+/// the location block is reached at all — the no-Wayland exit-4 gate is a separate, unchanged
+/// behaviour (`tests/status_cli.rs`). `XDG_CONFIG_HOME` is pointed at an EMPTY directory so a real
+/// user config on the test host cannot decide what this witness is supposed to be deciding.
+fn run_status(args: &[&str], xdg_state: &std::path::Path, config: &std::path::Path) -> Output {
+    let mut cmd = Command::new(bus_bin());
+    cmd.args(args)
+        .env("XDG_STATE_HOME", xdg_state)
+        .env("XDG_CONFIG_HOME", config)
+        .env("WAYLAND_DISPLAY", "wayland-location-status-test")
+        .env("XDG_RUNTIME_DIR", "/run/user/0")
+        .env_remove("DISPLAY")
+        .env_remove("TZ");
+    cmd.output().expect("spawn meredian status")
+}
+
+fn bus_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_meredian")
+}
+
+fn out_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn exit_code(out: &Output) -> i32 {
+    out.status.code().expect("the binary exited via a code, not a signal")
+}
+
+/// One line from a report, by its exact prefix.
+fn line<'a>(text: &'a str, prefix: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no line starting with `{prefix}` in:\n{text}"))
+}
+
+/// A tempdir for `XDG_STATE_HOME` and a separate, EMPTY one for `XDG_CONFIG_HOME`.
+///
+/// 🔴 **TWO DIRECTORIES, NOT ONE, and the reason is the planted positive this file depends on.**
+/// A config left behind by a previous test — or by a real user on the host running the suite — would
+/// make `config_coords_label_manual` pass or fail for the wrong reason. An empty `XDG_CONFIG_HOME`
+/// makes "no config" a fact the test controls.
+fn env_scratch() -> (tempfile::TempDir, tempfile::TempDir) {
+    (
+        tempfile::tempdir().expect("a temp dir for XDG_STATE_HOME"),
+        tempfile::tempdir().expect("a separate temp dir for XDG_CONFIG_HOME"),
+    )
+}
+
+/// The cache path inside an `XDG_STATE_HOME` tempdir — `privacy::location_cache::cache_path_from`'s
+/// own spelling, recomputed here so the witness plants a file where the CLI will actually look.
+fn cache_in(state: &std::path::Path) -> std::path::PathBuf {
+    state.join("meredian").join("location.toml")
+}
+
+/// 🔴 **THE REQUIREMENT'S OWN EXAMPLE, AS A TESTED OUTPUT.**
+///
+/// REQUIREMENTS.md:645 says status reads `auto (geoclue, 3 km, 2 m ago)` with `Accuracy 3000.0` at
+/// `T−2`. This plants EXACTLY that record — the numbers the RESEARCH Q-E row measured — and asserts
+/// the exact label. The `3 km` in the requirement is illustrative prose; the pinned one-decimal
+/// `3.0 km` is the decision, and the requirement's example is therefore a tested output rather than a
+/// claim in a document.
+///
+/// `timestamp_s = now − 120` is RECOMPUTED INSIDE THE TEST, so the age is a fact about the clock at
+/// the moment of the run rather than a literal that ages into a different label.
+#[test]
+fn fresh_fix_record_labels_auto_geoclue_3km_2m_ago() {
+    let (state, cfg) = env_scratch();
+    let path = cache_in(state.path());
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the cache dir");
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    std::fs::write(
+        &path,
+        format!(
+            "kind = \"fix\"\nsource = \"geoclue\"\nlat = 51.5074\nlon = -0.1278\n\
+             accuracy_m = 3000.0\ntimestamp_s = {}\nupdated_s = {}\n",
+            now - 120,
+            now - 120
+        ),
+    )
+    .expect("plant the 05-04 fix record");
+
+    let out = run_status(&["status"], state.path(), cfg.path());
+    let text = out_text(&out);
+    let label = line(&text, "location:");
+
+    assert_eq!(
+        label, "location: auto (geoclue, 3.0 km, 2 m ago)",
+        "🔴 the requirement's example, verbatim and to one decimal. Full report:\n{text}"
+    );
+    assert_eq!(line(&text, "location source:"), "location source: auto");
+    assert_eq!(line(&text, "location accuracy_m:"), "location accuracy_m: 3000");
+    // 🔴 PARSED, NOT SPELLED, because the CLI reads its OWN clock: the age is 120 s only to within
+    // the second that elapses between this test's `now` and the child's. Asserting the literal 120
+    // would be a flake waiting for a slow box, and asserting a RANGE that includes 0 would pass on a
+    // renderer that printed nothing at all.
+    let age: u64 = line(&text, "location age_s:")
+        .trim_start_matches("location age_s:")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("`location age_s:` did not carry a number: {text}"));
+    assert!(
+        (118..=130).contains(&age),
+        "🔴 the RAW seconds are ~120, not a humanised reading — got {age}. Full report:\n{text}"
+    );
+    // The planted positive on the OTHER arms: a renderer stuck on one branch fails here.
+    assert!(
+        !label.contains("cached"),
+        "🔴 PLANTED POSITIVE: a fix 120 s old is LIVE, not cached. Got {label:?}"
+    );
+    assert!(!label.contains("unavailable"), "and not unavailable: {label:?}");
+    assert!(!label.contains("manual"), "and not manual: {label:?}");
+}
+
+/// A fix past the live window labels `cached` with the same five fields.
+#[test]
+fn stale_record_falls_to_auto_cached() {
+    let (state, cfg) = env_scratch();
+    let path = cache_in(state.path());
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the cache dir");
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    std::fs::write(
+        &path,
+        format!(
+            "kind = \"fix\"\nsource = \"geoclue\"\nlat = 51.5074\nlon = -0.1278\n\
+             accuracy_m = 3000.0\ntimestamp_s = {}\nupdated_s = {}\n",
+            now - 144_000,
+            now - 144_000
+        ),
+    )
+    .expect("plant a 40-hour-old record");
+
+    let out = run_status(&["status"], state.path(), cfg.path());
+    let text = out_text(&out);
+    assert_eq!(
+        line(&text, "location:"),
+        "location: auto (cached, 3.0 km, 40 h ago)",
+        "🔴 144 000 s is past `LIVE_WINDOW_S`, so the via is `cached` and the age reads `40 h ago` — \
+         the requirement's own stale example. Full report:\n{text}"
+    );
+    assert_eq!(line(&text, "location age_s:"), "location age_s: 144000");
+    // The planted positive: the LIVE arm's wording must be gone.
+    assert!(
+        !line(&text, "location:").contains("geoclue"),
+        "🔴 PLANTED POSITIVE: a stale record must NOT claim a live geoclue feed"
+    );
+}
+
+/// 🔴 **THE ROADMAP GATE'S `.location.source == "manual"` CASE, AS GREPPABLE LINES.**
+///
+/// ROADMAP gate step 1 runs `meredian status --json | jq '.location.source'` against a config with
+/// lat/lon and expects `"manual"`. Phase 5 has no `--json` (it landed in Phase 4/04-05 for the
+/// control state, not for the location block), so the same expectation is met here as the lines the
+/// JSON would have to be built from — and `inf` appearing nowhere pins 05-04's `None` as TEXT rather
+/// than as a sentinel that survived into the report.
+#[test]
+fn config_coords_label_manual() {
+    let (state, cfg) = env_scratch();
+    std::fs::write(cfg.path().join("config.toml"), "[schedule]\nmode = \"auto\"\n[location]\nlat = 51.5074\nlon = -0.1278\n")
+        .expect("write the tier-1 config");
+
+    let out = run_status(&["status", "--config", cfg.path().join("config.toml").to_str().expect("utf8 path")], state.path(), cfg.path());
+    let text = out_text(&out);
+
+    assert_eq!(
+        line(&text, "location:"),
+        "location: manual (config [location] lat/lon)",
+        "a user-specified place is manually specified, full stop. Full report:\n{text}"
+    );
+    assert_eq!(line(&text, "location source:"), "location source: manual");
+    assert_eq!(line(&text, "location lat:"), "location lat: 51.5074");
+    assert_eq!(line(&text, "location lon:"), "location lon: -0.1278");
+    assert_eq!(
+        line(&text, "location accuracy_m:"),
+        "location accuracy_m: n/a",
+        "🔴 05-04's `None`, rendered as the literal `n/a` — the sentinel-free chain's last link"
+    );
+    assert_eq!(line(&text, "location age_s:"), "location age_s: n/a");
+    assert!(
+        !text.contains("inf"),
+        "🔴 the token `inf` must appear NOWHERE in the report: an infinity sentinel reaching the \
+         text is exactly what 05-04's `Option<f64>` was changed to prevent. Full report:\n{text}"
+    );
+    // The planted positive: this is not the other manual shape, and it is not `auto`.
+    assert!(
+        !line(&text, "location:").contains("on/off times"),
+        "🔴 PLANTED POSITIVE: config coordinates are a different label from a manual schedule"
+    );
+    assert!(!line(&text, "location:").contains("auto"), "and not an auto label");
+}
+
+/// An advisory record reaches the label, words and all.
+///
+/// 🔴 **THE PLANTED STRING IS THE DENIAL ITSELF** — 05-01's example, which GeoClue2's
+/// `AccessDenied` carries and which is the only place that explanation exists (F4). `status` prints
+/// the record verbatim, so this is the assertion that the words survive the whole trip from the
+/// daemon's advisory to a second process's report.
+#[test]
+fn advisory_record_names_the_reason() {
+    let (state, cfg) = env_scratch();
+    let path = cache_in(state.path());
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the cache dir");
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    write_advisory_to(&path, DENIAL_EXAMPLE, now).expect("plant the advisory record");
+
+    let out = run_status(&["status"], state.path(), cfg.path());
+    let text = out_text(&out);
+
+    assert_eq!(
+        line(&text, "location:"),
+        "location: unavailable ('meredian' disallowed, no agent for UID 1001)",
+        "🔴 F4: the reason text round-trips into the label. Full report:\n{text}"
+    );
+    assert_eq!(line(&text, "location source:"), "location source: unavailable");
+    for prefix in ["location lat:", "location lon:", "location accuracy_m:", "location age_s:"] {
+        assert_eq!(
+            line(&text, prefix),
+            format!("{prefix} n/a"),
+            "an unavailable location still prints all four fields, as `n/a`"
+        );
+    }
+    // The planted positive: not an auto label, and not the no-source fallback.
+    assert!(!line(&text, "location:").contains("auto ("));
+    assert!(
+        !line(&text, "location:").contains("no location source"),
+        "🔴 PLANTED POSITIVE: there IS a reason, so the generic fallback must not appear"
+    );
+}
+
+/// No record and no config coords: the generic fallback, with a reason a user can act on.
+#[test]
+fn no_record_no_config_labels_unavailable_no_source() {
+    let (state, cfg) = env_scratch();
+    // Nothing planted anywhere: no cache file, no config, and an empty XDG_CONFIG_HOME so a real
+    // user config on the test host cannot answer instead.
+    let out = run_status(&["status"], state.path(), cfg.path());
+    let text = out_text(&out);
+
+    assert_eq!(
+        line(&text, "location:"),
+        "location: unavailable (no location source)",
+        "Full report:\n{text}"
+    );
+    assert_eq!(line(&text, "location source:"), "location source: unavailable");
+    // The planted positive against the advisory case: no reason was recorded, so none is claimed.
+    assert!(!line(&text, "location:").contains("disallowed"));
+    assert!(!line(&text, "location:").contains("auto ("));
+    assert!(!line(&text, "location:").contains("manual"));
+}
+
+/// A manual schedule labels `on/off times` and renders `n/a` on all four values.
+#[test]
+fn manual_schedule_labels_on_off_times_with_four_na() {
+    let (state, cfg) = env_scratch();
+    std::fs::write(cfg.path().join("config.toml"), "[schedule]\nmode = \"manual\"\non = \"18:00\"\noff = \"06:00\"\n[location]\nlat = 51.5074\nlon = -0.1278\n")
+        .expect("write a manual config that ALSO carries coordinates");
+
+    let out = run_status(
+        &["status", "--config", cfg.path().join("config.toml").to_str().expect("utf8 path")],
+        state.path(),
+        cfg.path(),
+    );
+    let text = out_text(&out);
+
+    // 🔴 **COORDINATES ARE PRESENT IN THE FILE AND STILL DO NOT APPEAR.** That is 05-04's tier
+    // order in code: `mode = "auto"` is the opt-in, and a manual schedule outranks config
+    // coordinates precisely so they cannot resurrect a schedule the user switched off.
+    assert_eq!(
+        line(&text, "location:"),
+        "location: manual (on/off times)",
+        "a manual schedule is a decision not to use location at all. Full report:\n{text}"
+    );
+    for prefix in ["location lat:", "location lon:", "location accuracy_m:", "location age_s:"] {
+        assert_eq!(line(&text, prefix), format!("{prefix} n/a"));
+    }
+    assert!(!text.contains("51.5074"), "🔴 the coordinates must not leak into the report");
+}
+
+/// `--help` still names `--json`, and 05-05 appends `--config` rather than rewriting the line.
+///
+/// `tests/control_client.rs` asserts the `[--json]` substring; this witness asserts the arm still
+/// works at all, and that the appended text does not break it.
+#[test]
+fn status_help_still_names_json_and_now_names_config() {
+    let (state, cfg) = env_scratch();
+    let out = run_status(&["status", "--help"], state.path(), cfg.path());
+    assert_eq!(exit_code(&out), 0, "the help arm exits 0");
+    let text = out_text(&out);
+    assert!(text.contains("usage: meredian status [--json]"), "{text}");
+    assert!(text.contains("--config"), "and it names the flag 05-05 added: {text}");
+}
+
+/// The no-Wayland gate is UNCHANGED: `status` still refuses where it refused, with the same exit 4.
+///
+/// The block is not an excuse to report a location on a host with no session — the capability
+/// report still owns that gate, and 05-05 adds nothing to it.
+#[test]
+fn status_without_a_wayland_environment_still_exits_four() {
+    let (state, cfg) = env_scratch();
+    let mut cmd = Command::new(bus_bin());
+    let out = cmd
+        .arg("status")
+        .env("XDG_STATE_HOME", state.path())
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("TZ")
+        .output()
+        .expect("spawn meredian status with no Wayland session");
+    assert_eq!(exit_code(&out), 4, "the gate is unchanged: {out:?}");
+}
+
+/// 🔴 **THE ONLY TZ-TOUCHING TEST IN THIS SUITE, AND IT IS IN A CHILD PROCESS.**
+///
+/// `tests/notify_cli.rs:109-110` records why: Rust 2024 made `set_var` unsafe, and this binary runs
+/// bus tests on threads — a process-global variable would let one test's timezone become another's.
+/// A TZ-dependent process path must be observed in its own process, and one child process costs
+/// nothing. 05-06's harnesses follow the same pattern.
+#[test]
+fn status_under_berlin_timezone_still_prints_the_block() {
+    let (state, cfg) = env_scratch();
+    let path = cache_in(state.path());
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the cache dir");
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    std::fs::write(
+        &path,
+        format!(
+            "kind = \"fix\"\nsource = \"geoclue\"\nlat = 52.52\nlon = 13.40\n\
+             accuracy_m = 3000.0\ntimestamp_s = {}\nupdated_s = {}\n",
+            now - 120,
+            now - 120
+        ),
+    )
+    .expect("plant a Berlin fix");
+
+    let mut cmd = Command::new(bus_bin());
+    let out = cmd
+        .arg("status")
+        .env("XDG_STATE_HOME", state.path())
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .env("WAYLAND_DISPLAY", "wayland-location-status-test")
+        .env("XDG_RUNTIME_DIR", "/run/user/0")
+        .env_remove("DISPLAY")
+        .env("TZ", "Europe/Berlin")
+        .output()
+        .expect("spawn meredian status under TZ=Europe/Berlin");
+
+    let text = out_text(&out);
+    assert_eq!(
+        line(&text, "location source:"),
+        "location source: auto",
+        "the block renders identically under a different TZ, because the age clock is UTC. Full \
+         report:\n{text}"
+    );
+    assert_eq!(
+        line(&text, "location:"),
+        "location: auto (geoclue, 3.0 km, 2 m ago)",
+        "and the label is unaffected: `age_s` is `now - timestamp_s` in UTC, never a local rendering"
+    );
+}
+
+/// 🔴 **"ONE RENDERER PER LINE", MADE A CHECKABLE FACT RATHER THAN A CONVENTION.**
+///
+/// The plan's done criterion is that no `location:` format string exists twice. That is a claim
+/// about the source, so it is asserted against the source — and the needle is ASSEMBLED AT RUNTIME
+/// from pieces, because `src/main.rs`'s own self-reading witness records what happens when a
+/// witness spells its own needle: the comment beside the assertion satisfies the grep meant to
+/// measure the code, and the check passes while measuring nothing. Neither file spells it.
+#[test]
+fn the_location_block_has_exactly_one_renderer() {
+    let status_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/status.rs"));
+    let main_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+    // The label line's format string: `"location: {}"`, built so the literal exists nowhere.
+    let needle = format!("location: {}{{}}", "");
+    assert_eq!(
+        status_src.matches(&needle).count(),
+        1,
+        "`src/status.rs` must hold EXACTLY ONE label-line format string. Two of them is the \
+         \"two renderers of one setting\" divergence `settings_line` exists to prevent."
+    );
+    assert_eq!(
+        main_src.matches(&needle).count(),
+        0,
+        "and `src/main.rs` must hold NONE: it assembles the label as DATA and hands it over, which \
+         is the division that keeps a formatting change a decision instead of drift."
+    );
+    // The five field lines are the same shape, and the same rule applies to them.
+    for field in ["source", "lat", "lon", "accuracy_m", "age_s"] {
+        let field_needle = format!("location {field}: {{}}");
+        assert_eq!(
+            status_src.matches(&field_needle).count(),
+            1,
+            "`location {field}:` must be formatted in exactly one place, found {}",
+            status_src.matches(&field_needle).count()
+        );
+        assert_eq!(
+            main_src.matches(&field_needle).count(),
+            0,
+            "and not in the assembler"
+        );
+    }
 }

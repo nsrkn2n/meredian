@@ -357,10 +357,101 @@ pub fn capability_line(c: &ChosenCapability) -> String {
     format!("capability: {:?}", c.tint)
 }
 
+/// 🔴 **05-05 / LOCATION-7: the location block's DATA, and this file formats it and nothing else.**
+///
+/// The five fields are the requirement's own — `source`, `lat`, `lon`, `accuracy_m`, `age_s` — and
+/// the `Option`s are load-bearing rather than convenient: a manual schedule has no coordinates, a
+/// config coordinate has no measurement and an unavailable location has nothing at all, and every
+/// one of those states must render, never a blank.
+///
+/// ⚠️ **`accuracy_m` IS `Option<f64>` ALL THE WAY TO THE TEXT, WITH NO SENTINEL ANYWHERE.** 05-04
+/// changed `location::LocationQuality::accuracy_m` to this type precisely so an absence could be
+/// encoded honestly, and the chain is completed here: `None` renders the literal `n/a` and
+/// `Some(v)` renders `{v}`. An `f64::INFINITY` sentinel could become `"inf m"` in a renderer or an
+/// inf-valued minimum in arithmetic, which is the failure the change was made to prevent.
+///
+/// ⚠️ **`label` IS BORROWED, NOT BUILT.** The label strings are assembled in `main.rs`'s assembler
+/// (data) and rendered here (formatting) — the same division `settings_line` already uses, and for
+/// the same reason: two format strings for one setting is how a `0`/`unknown` divergence starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocationStatus<'a> {
+    /// The whole human line: `auto (geoclue, 3.0 km, 2 m ago)`, `manual (config [location] lat/lon)`,
+    /// `unavailable (<reason>)`, …
+    pub label: &'a str,
+    /// The one-word source: `auto` / `manual` / `unavailable`. Deliberately NOT an enum — this is
+    /// the rendered token a test greps for, so widening it is a text decision, not a type change.
+    pub source: &'static str,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub accuracy_m: Option<f64>,
+    /// SECONDS, saturating, computed at render time by the CLI — not carried through the channel.
+    pub age_s: Option<u64>,
+}
+
+/// 🔴 **HOW OLD A FIX MAY BE AND STILL BE CALLED LIVE.** Default 900 s, and the comment is part of
+/// the decision: ~10 × `location::FIRST_FIX_TIMEOUT`, because "a fix this old is a memory, not a live
+/// feed" — the boundary between `auto (geoclue, …)` and `auto (cached, …)`.
+pub const LIVE_WINDOW_S: u64 = 900;
+
+/// 🔴 **THE ONE PLACE A DISTANCE IS TURNED INTO THE LABEL'S "3.0 km".**
+///
+/// Metres in, one decimal place out. The REQUIREMENTS.md:645 example says "3 km" — that is
+/// illustrative prose, and this one-decimal format is the decision, pinned by
+/// `location_km_is_one_decimal_place`. A "prettier" formatting change is therefore a decision
+/// somebody has to make, not drift.
+pub fn location_km(accuracy_m: f64) -> String {
+    format!("{:.1} km", accuracy_m / 1000.0)
+}
+
+/// 🔴 **THE ONE PLACE AN AGE IS TURNED INTO "2 m ago" / "40 h ago" / "3 d ago".**
+///
+/// Whole units, largest first, and the unit letters are the ones the requirement's own example uses
+/// (`2 m ago`, `40 h ago`). Sub-minute ages are still minutes rather than seconds, because the age
+/// line beside the label carries the raw figure and the label is the human reading of it.
+///
+/// ⚠️ **HOURS SURVIVE PAST A FULL DAY, DELIBERATELY.** The requirement's stale example is
+/// `auto (cached, 3.0 km, 40 h ago)`, so a grammar that switched to days at 24 h could not print it.
+/// Days therefore begin at **48 h**, which is also where hours stop being easier to read than days
+/// (`50 h ago` is worse than `2 d ago`, and `40 h ago` is the shape a user is shown).
+pub fn location_age(age_s: u64) -> String {
+    const MIN: u64 = 60;
+    const HOUR: u64 = 60 * MIN;
+    /// Two days: the point at which this stops saying hours. See the doc comment.
+    const TWO_DAYS: u64 = 48 * HOUR;
+    let (n, unit) = if age_s < MIN {
+        (age_s, "m")
+    } else if age_s < HOUR {
+        (age_s / MIN, "m")
+    } else if age_s < TWO_DAYS {
+        (age_s / HOUR, "h")
+    } else {
+        (age_s / (24 * HOUR), "d")
+    };
+    format!("{n} {unit} ago")
+}
+
+/// The value-or-`n/a` rule, in one place so it cannot be spelled twice.
+///
+/// 🔴 **`n/a` IS A VALUE, NOT AN OMISSION.** LOCATION-7's "never a blank field" is honoured by the
+/// literal text on a printed line, never by leaving the line out — a reader scanning for five fields
+/// must find five fields, and a missing line is indistinguishable from a renderer that broke.
+///
+/// 🔴 **AND A NON-FINITE VALUE IS `n/a` TOO, NOT `inf`.** 05-04 made `accuracy_m` an `Option`
+/// precisely so an absence could be encoded without a sentinel, and the whole chain is only worth
+/// something if the last link cannot turn one back into text. A caller should never produce a
+/// non-finite measurement — the cache reader re-validates every number it reads — but this is the
+/// function that would print it, so it is the function that refuses. `inf m` is not a value a user
+/// can act on, and printing it as though it were one is the lie this guard exists to prevent.
+fn or_na(v: Option<f64>) -> String {
+    match v {
+        Some(v) if v.is_finite() => format!("{v}"),
+        _ => "n/a".to_owned(),
+    }
+}
+
 /// Everything `render` needs. Borrowed, not owned, so a caller builds the probe report once and
 /// hands out references — there is no second copy of any of this to drift.
-pub struct StatusView<'a> {
-    /// The raw `XDG_CURRENT_DESKTOP` value, or a placeholder when it is unset. Shown alongside
+pub struct StatusView<'a> {    /// The raw `XDG_CURRENT_DESKTOP` value, or a placeholder when it is unset. Shown alongside
     /// the *decided* kind so a user can see the difference between "niri" (raw) and `unknown`
     /// (decided) instead of only one of the two.
     pub session: &'a str,
@@ -375,6 +466,9 @@ pub struct StatusView<'a> {
     pub settings_line: &'a str,
     pub verify: Option<&'a VerifyOutcome>,
     pub evidence_lines: &'a [String],
+    /// 05-05 / LOCATION-7: the location block. Borrowed like everything else here, so `main.rs`
+    /// builds it once and hands out a reference.
+    pub location: &'a LocationStatus<'a>,
 }
 
 /// The status report.
@@ -417,6 +511,31 @@ pub fn render(v: &StatusView<'_>) -> String {
     }
 
     out.push_str(&format!("settings: {}\n", v.settings_line));
+
+    // 🔴 05-05 / LOCATION-7's block, appended after the `settings:` line in the same shape as
+    // everything above it: one label line, then one line per field, each with exactly one space
+    // after its colon.
+    //
+    // ⚠️ **THIS IS THE ONLY PLACE A `location:` LINE IS FORMATTED.** The labels are built in
+    // `main.rs`'s assembler and handed over as data, exactly like `settings_line` — so a second
+    // format string here would be the "two renderers of one setting" divergence this file's own
+    // doc rules out. `tests/location_status.rs::the_location_block_has_exactly_one_renderer`
+    // counts the format strings in this file, which is what makes that a checkable fact rather
+    // than a convention. (The needle is assembled at RUNTIME in that test and deliberately not
+    // spelled in either file, exactly as `src/main.rs`'s own self-reading witness records: a
+    // literal in a comment satisfies the grep meant to measure the code.)
+    out.push_str(&format!("location: {}\n", v.location.label));
+    out.push_str(&format!("location source: {}\n", v.location.source));
+    out.push_str(&format!("location lat: {}\n", or_na(v.location.lat)));
+    out.push_str(&format!("location lon: {}\n", or_na(v.location.lon)));
+    out.push_str(&format!("location accuracy_m: {}\n", or_na(v.location.accuracy_m)));
+    out.push_str(&format!(
+        "location age_s: {}\n",
+        match v.location.age_s {
+            Some(s) => s.to_string(),
+            None => "n/a".to_owned(),
+        }
+    ));
 
     // Exhaustive on purpose: a fifth evidence variant must be a COMPILE error here, not a silently
     // missing token in a report a user is reading.
@@ -470,9 +589,10 @@ fn ctm_word(r: &ProbeResult) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        capability_line, chosen_capability, notes_for, render, signal_lines, temperature_for,
-        CapabilityEvidence, ChosenCapability, FamilySignals, Signal, StatusView, WritePath,
-        KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE,
+        LIVE_WINDOW_S, LocationStatus, capability_line, chosen_capability, location_age, location_km,
+        notes_for, render, signal_lines, temperature_for, CapabilityEvidence, ChosenCapability,
+        FamilySignals, Signal, StatusView, WritePath, KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP,
+        NO_SURFACE,
     };
     use crate::backend::{ProbeResult, TintCapability};
     use crate::detect::{CompositorKind, DetectError, Detection, NameSource, ProcessTree};
@@ -557,6 +677,7 @@ mod tests {
         d: &'a Detection,
         c: &'a ChosenCapability,
         ctm: &'a ProbeResult,
+        loc: &'a LocationStatus<'a>,
     ) -> StatusView<'a> {
         StatusView {
             session: "session",
@@ -566,7 +687,264 @@ mod tests {
             settings_line: "render:non_shader_cm=unknown (reported, never set)",
             verify: None,
             evidence_lines: &[],
+            location: loc,
         }
+    }
+
+    /// A stand-in for "the location block an assembler with nothing to report hands over".
+    ///
+    /// 🔴 **EVERY CAPABILITY TEST IN THIS FILE PASSES THIS, AND THAT IS DELIBERATE.** Those tests
+    /// predate 05-05 and assert on lines the location block does not touch; handing them a fixed
+    /// fixture keeps them about capability rather than turning them into location tests by accident.
+    /// The location block's own shapes are pinned below, one test per label.
+    const NO_LOC: LocationStatus<'static> = LocationStatus {
+        label: "unavailable (no location source)",
+        source: "unavailable",
+        lat: None,
+        lon: None,
+        accuracy_m: None,
+        age_s: None,
+    };
+
+    // ── 05-05 / LOCATION-7: the location block ──────────────────────────────────
+
+    /// 🔴 **THE REQUIREMENT'S OWN EXAMPLE, AS A PINNED RENDERED STRING.**
+    ///
+    /// REQUIREMENTS.md:645 says status reads `auto (geoclue, 3 km, 2 m ago)`. The `3 km` there is
+    /// illustrative prose; the pinned format is one decimal place (`3.0 km`) and these are the
+    /// RESEARCH Q-E row's numbers — `Accuracy 3000.0` at `T−2` — so the requirement's example is a
+    /// TESTED OUTPUT rather than a claim in a document.
+    ///
+    /// ⚠️ The whole line is compared, not a substring. An assertion that only checked `contains("3.0
+    /// km")` would pass on a renderer that dropped the age, and the five field lines below are what
+    /// catch that.
+    #[test]
+    fn location_block_renders_the_requirements_own_example_verbatim() {
+        let loc = LocationStatus {
+            label: "auto (geoclue, 3.0 km, 2 m ago)",
+            source: "auto",
+            lat: Some(51.5074),
+            lon: Some(-0.1278),
+            accuracy_m: Some(3000.0),
+            age_s: Some(120),
+        };
+        let d = detection(CompositorKind::Unknown, None);
+        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
+            gnome_shell: Signal::Absent,
+            kwin_bus_name: Signal::Absent,
+        });
+        let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
+
+        // 🔴 THE BLOCK'S POSITION: after `settings:`, and before `evidence:`, in the order the
+        // renderer appends. A renderer that moved the block would otherwise be invisible here.
+        let settings_at = text.find("settings: ").expect("the settings line renders");
+        let location_at = text.find("location: ").expect("the location block renders");
+        let evidence_at = text.find("evidence: ").expect("the evidence line renders");
+        assert!(
+            settings_at < location_at && location_at < evidence_at,
+            "the block belongs between `settings:` and `evidence:`; got settings@{settings_at}, \
+             location@{location_at}, evidence@{evidence_at}"
+        );
+
+        assert!(
+            text.contains("location: auto (geoclue, 3.0 km, 2 m ago)\n"),
+            "the human label is one line with exactly one space after the colon: {text}"
+        );
+        for line in [
+            "location source: auto",
+            "location lat: 51.5074",
+            "location lon: -0.1278",
+            "location accuracy_m: 3000",
+            "location age_s: 120",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "expected `{line}` in:\n{text}");
+        }
+    }
+
+    /// 🔴 **EVERY ABSENT VALUE IS THE LITERAL `n/a`, AND THE LINE IS STILL THERE.**
+    ///
+    /// LOCATION-7's "never a blank field" is honoured by text on a printed line, never by omitting
+    /// the line — a reader scanning for five fields must find five fields. `manual (on/off times)`
+    /// is the case where all four are absent, which is the maximum the rule can be held to.
+    #[test]
+    fn location_block_never_omits_a_field_and_never_prints_a_blank() {
+        let loc = LocationStatus {
+            label: "manual (on/off times)",
+            source: "manual",
+            lat: None,
+            lon: None,
+            accuracy_m: None,
+            age_s: None,
+        };
+        let d = detection(CompositorKind::Unknown, None);
+        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
+            gnome_shell: Signal::Absent,
+            kwin_bus_name: Signal::Absent,
+        });
+        let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
+
+        for line in [
+            "location: manual (on/off times)",
+            "location source: manual",
+            "location lat: n/a",
+            "location lon: n/a",
+            "location accuracy_m: n/a",
+            "location age_s: n/a",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "expected `{line}` in:\n{text}");
+        }
+        // And the whole-line count, so a duplicated or dropped field line is visible.
+        //
+        // 🔴 `starts_with("location")` AND NOT `"location "`, because the LABEL line is
+        // `location: …` with a colon directly after the word. A prefix with a trailing space matches
+        // the five field lines and silently misses the one line the requirement names first — the
+        // exact class of off-by-one that leaves a witness passing on a block that lost its headline.
+        let block: Vec<&str> = text.lines().filter(|l| l.starts_with("location")).collect();
+        assert_eq!(
+            block,
+            vec![
+                "location: manual (on/off times)",
+                "location source: manual",
+                "location lat: n/a",
+                "location lon: n/a",
+                "location accuracy_m: n/a",
+                "location age_s: n/a",
+            ],
+            "the block is one label line plus five field lines, IN THIS ORDER, and nothing else in \
+             the report starts with `location`"
+        );
+    }
+
+    /// 🔴 **PLANNER DECISION 6, PINNED AT THE RENDER: THE TOKEN `inf` NEVER APPEARS.**
+    ///
+    /// 05-04 changed `LocationQuality::accuracy_m` to `Option<f64>` so the Config tier's absence
+    /// could be encoded honestly. That change is worth nothing if a renderer could still turn an
+    /// absent measurement into `inf m`, so the forbidden token is asserted against the REAL renderer
+    /// over the value that used to be used as a sentinel — and the guard that refuses it lives in
+    /// [`or_na`], one function below, which is the only place a measurement becomes text.
+    ///
+    /// ⚠️ **THE VALUES ARE RENDERED, NOT RE-FORMATTED.** An earlier version of this test spelled
+    /// `format!("{v}")` next to the renderer and compared it to `"inf"` — which passed by
+    /// reimplementing the formatter and proved nothing about the one that ships. Driving `render`
+    /// is the only version of this test that can fail.
+    #[test]
+    fn location_accuracy_never_renders_inf() {
+        let d = detection(CompositorKind::Unknown, None);
+        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
+            gnome_shell: Signal::Absent,
+            kwin_bus_name: Signal::Absent,
+        });
+        // The Config-coords shape is the one whose accuracy is genuinely ABSENT, and the one the
+        // requirement's gate expects to read `n/a` — so it is the case that must not leak.
+        for accuracy in [None, Some(3000.0), Some(0.0), Some(f64::INFINITY), Some(f64::NAN)] {
+            let loc = LocationStatus {
+                label: "auto (geoclue, 3.0 km, 2 m ago)",
+                source: "auto",
+                lat: Some(51.5074),
+                lon: Some(-0.1278),
+                accuracy_m: accuracy,
+                age_s: Some(120),
+            };
+            let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("location accuracy_m:"))
+                .expect("the accuracy line always renders");
+            let value = line.trim_start_matches("location accuracy_m:").trim();
+            assert_ne!(
+                value, "inf",
+                "🔴 an infinity must never reach the text: accuracy={accuracy:?} rendered {value}"
+            );
+            assert_ne!(value, "NaN", "🔴 and neither must a not-a-number: {accuracy:?}");
+            assert_ne!(value, "", "🔴 and never a blank: {accuracy:?}");
+            if accuracy.filter(|v| v.is_finite()).is_some() {
+                assert_eq!(value, format!("{}", accuracy.unwrap()));
+            } else {
+                assert_eq!(value, "n/a", "absence and non-finite both read `n/a`: {accuracy:?}");
+            }
+        }
+    }
+
+    /// 🔴 **THE STALE ARM, AND THE LABEL GRAMMAR'S OTHER SHAPE.** A fix older than
+    /// [`LIVE_WINDOW_S`] labels `cached`; the same five fields still render, and the age is the raw
+    /// seconds beside the human `40 h ago`.
+    #[test]
+    fn a_stale_fix_labels_cached_and_still_renders_five_fields() {
+        let loc = LocationStatus {
+            label: "auto (cached, 3.0 km, 40 h ago)",
+            source: "auto",
+            lat: Some(51.5074),
+            lon: Some(-0.1278),
+            accuracy_m: Some(3000.0),
+            age_s: Some(144_000),
+        };
+        let d = detection(CompositorKind::Unknown, None);
+        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
+            gnome_shell: Signal::Absent,
+            kwin_bus_name: Signal::Absent,
+        });
+        let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
+        assert!(
+            text.contains("location: auto (cached, 3.0 km, 40 h ago)\n"),
+            "{text}"
+        );
+        assert!(text.contains("location age_s: 144000\n"), "{text}");
+        assert_eq!(location_age(144_000), "40 h ago", "the human reading of 144 000 s");
+    }
+
+    /// 🔴 **THE LIVE WINDOW'S OWN VALUE IS THE DECISION, SO IT IS ASSERTED rather than left as a
+    /// magic number in the assembler's comparison.**
+    ///
+    /// ⚠️ **AND THE PLAN'S ARITHMETIC IS WRONG, MEASURED.** The plan specifies 900 s and describes it
+    /// as "~10× `FIRST_FIX_TIMEOUT`"; `FIRST_FIX_TIMEOUT` is 60 s, so 900 s is **15×**. The number is
+    /// the plan's locked default and is kept; the multiple is stated here as measured, and the
+    /// relationship that actually matters is asserted instead — the live window must comfortably
+    /// outlast a first-fix wait, or a fix accepted at the edge of the watchdog would be labelled
+    /// `cached` the moment it landed.
+    #[test]
+    fn the_live_window_outlasts_a_first_fix_wait() {
+        let first_fix = crate::location::FIRST_FIX_TIMEOUT.as_secs();
+        assert_eq!(LIVE_WINDOW_S, 900, "the documented default, and the plan's locked number");
+        assert!(
+            LIVE_WINDOW_S >= 3 * first_fix,
+            "a live window shorter than a few first-fix waits would label a freshly accepted fix \
+             `cached`. measured: window {LIVE_WINDOW_S} s, first-fix {first_fix} s ({}x)",
+            LIVE_WINDOW_S / first_fix
+        );
+    }
+
+    /// 🔴 **THE TWO LABEL HELPERS, PINNED SO A FORMATTING CHANGE IS A DECISION.**
+    ///
+    /// The planted positive is a value a reader would eyeball: 3000 m is "3.0 km", and 30000 m would
+    /// be "30.0 km" — a formatter that switched to `.0f`/`{}` or to kilometres by default would move
+    /// one of these, and the requirement's own example is what it would move.
+    #[test]
+    fn location_km_is_one_decimal_place() {
+        assert_eq!(location_km(3000.0), "3.0 km", "the REQUIREMENTS.md:645 example");
+        assert_eq!(location_km(30000.0), "30.0 km", "and not `30` — the decimal is the format");
+        assert_eq!(location_km(500.0), "0.5 km", "sub-kilometre is still one decimal");
+        assert_eq!(location_km(0.0), "0.0 km");
+    }
+
+    /// The age grammar: whole units, largest first, the letters the requirement's example uses.
+    ///
+    /// 🔴 **HOURS SURVIVE PAST A FULL DAY, AND THAT IS NOT AN OVERSIGHT.** The plan's own example is
+    /// `auto (cached, 3.0 km, 40 h ago)`, so a grammar that switched to days at 24 h could not print
+    /// it. Days therefore start at **48 h**: past two days, `50 h ago` reads worse than `2 d ago`,
+    /// while `40 h ago` — the example the requirement puts in front of a user — must stay hours.
+    #[test]
+    fn location_age_uses_the_requirements_unit_letters() {
+        assert_eq!(location_age(120), "2 m ago", "the example's `2 m ago`");
+        assert_eq!(location_age(59), "59 m ago", "sub-minute is still minutes, not seconds");
+        assert_eq!(location_age(60), "1 m ago", "…and 60 s IS a minute");
+        assert_eq!(location_age(3_600), "1 h ago");
+        assert_eq!(location_age(144_000), "40 h ago", "the example's `40 h ago` — past a full day");
+        assert_eq!(location_age(172_800), "2 d ago", "…but two days is days");
+        assert_eq!(location_age(3 * 86_400), "3 d ago");
+        assert_eq!(location_age(47 * 3_600), "47 h ago", "just under the day boundary");
+        // 🔴 THE PLANTED POSITIVE: an age nobody would hand-write, so the arithmetic is what is
+        // being measured and not the table above.
+        assert_eq!(location_age(7_500), "2 h ago", "7500 s truncates to 2 h, never 2.08");
     }
 
     // ── capability mapping ─────────────────────────────────────────────────────
@@ -892,7 +1270,7 @@ mod tests {
         );
         let ctm = ProbeResult::Present;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
-        let text = render(&view(&d, &c, &ctm));
+        let text = render(&view(&d, &c, &ctm, &NO_LOC));
         assert!(text.contains("capability: Temperature"), "{text}");
         assert!(text.contains("ctm: "), "{text}");
         assert!(text.contains("ctm: Present"), "{text}");
@@ -907,7 +1285,7 @@ mod tests {
             });
             let ctm = ProbeResult::Absent;
             let d = detection(kind, None);
-            let text = render(&view(&d, &c, &ctm));
+            let text = render(&view(&d, &c, &ctm, &NO_LOC));
             assert!(
                 text.contains(&capability_line(&c)),
                 "render must embed capability_line verbatim so the two surfaces cannot drift: \
@@ -926,7 +1304,7 @@ mod tests {
         );
         let ctm = ProbeResult::Absent;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
-        let text = render(&view(&d, &c, &ctm));
+        let text = render(&view(&d, &c, &ctm, &NO_LOC));
         assert!(text.contains("evidence: unconfirmed"), "{text}");
         // ⚠️ On the FULL token, because `unconfirmed` CONTAINS `confirmed`.
         assert!(!text.contains("evidence: confirmed"), "{text}");
@@ -1015,7 +1393,7 @@ mod tests {
         let c = chosen_from(desktop_hint_only_evidence());
         let ctm = ProbeResult::Absent;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
-        let text = render(&view(&d, &c, &ctm));
+        let text = render(&view(&d, &c, &ctm, &NO_LOC));
         let notes = notes_block(&text);
 
         assert!(
@@ -1051,8 +1429,8 @@ mod tests {
         ]));
         let ctm = ProbeResult::Absent;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
-        let un_text = render(&view(&d, &unconfirmed, &ctm));
-        let cf_text = render(&view(&d, &confirmed, &ctm));
+        let un_text = render(&view(&d, &unconfirmed, &ctm, &NO_LOC));
+        let cf_text = render(&view(&d, &confirmed, &ctm, &NO_LOC));
 
         // (1) The machine-readable label. This is the half a substring test over the prose misses:
         // every note string can stay byte-identical while this says `confirmed`.
@@ -1113,7 +1491,7 @@ mod tests {
         for (c, reason) in cases {
             let ctm = ProbeResult::Absent;
             let d = detection(c.kind, None);
-            let text = render(&view(&d, &c, &ctm));
+            let text = render(&view(&d, &c, &ctm, &NO_LOC));
             assert!(text.contains("write path: probe only"), "{text}");
             assert!(text.contains(reason), "the reason must be printed verbatim; {text}");
         }
