@@ -695,8 +695,7 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     //
     //    A hotplug changes which outputs exist, so the selection that was right 50 ms ago may now
     //    resolve to nothing — and a selection that resolves to nothing must fall back to ALL with
-    //    a warning rather than leave the new monitor neutral. That is why this is STEP ZERO and
-    //    not an afterthought: the resolved set is an input to everything below.
+    //    a warning rather than leave the new monitor neutral.
     //
     //    ⚠️ GUARDED, NOT UNCONDITIONAL. `reselect` is called only when the live set actually
     //    differs, because the fallback warning is EVENT-DRIVEN (06-CONTEXT D2). The guard also
@@ -705,6 +704,16 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     //    ⚠️ IT READS NO CLOCK. `daemon_lifecycle` asserts `tick` contains no clock read at all,
     //    and this step reads only the backend's own output list — which is precisely the "enumerate
     //    every frame, cache nothing" rule that makes the comparison possible.
+    //
+    //    🔴 **AND ITS POSITION IS *NOT* WITNESSED, WHICH IS RECORDED RATHER THAN GLOSSED.** Step 0
+    //    rather than an afterthought because the resolved set is meant to be an INPUT to the work
+    //    below — but nothing in `tick` reads it yet, so mutation M24 (moving this block to the tail
+    //    of `tick`, after the reconcile) left the whole suite GREEN. The reason is the same one
+    //    recorded on `AppState::resolved_outputs`: restricting which outputs a frame is written to
+    //    needs a per-output seam on `CtmBackend::apply`, which takes one matrix for every live
+    //    output (BACKEND-6). The position is a decision about where the consumer will be, not a
+    //    property any test can currently see — so when the seam lands, this is where its witness
+    //    belongs.
     if state.outputs_changed() {
         state.reselect(WarningTarget::ResolvedSetChanged);
     }

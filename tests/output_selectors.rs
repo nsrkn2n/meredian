@@ -762,3 +762,32 @@ fn the_default_selection_is_every_output_and_is_quiet() {
     assert!(!state.resolved_outputs.fell_back_to_all);
     assert!(!state.output_warning.is_active(), "nothing went wrong, so nothing is said");
 }
+
+/// 🔴 **THE CONSTRUCTOR RESOLVES, AND THIS TEST IS WHY THAT IS TRUE RATHER THAN MERELY COMMENTED.**
+///
+/// Both `with_output_selection` and the first `tick` re-resolve, so a constructor that left the set
+/// empty would be REPAIRED by either one — and the claim above ("the state is never in a
+/// not-resolved-yet lie") would then have no observer at all. That is not hypothetical: **mutation
+/// M17 replaced the constructor's resolution with `ResolvedSet::default()` and the whole suite
+/// stayed GREEN.** This witness reads the state directly out of `new()`, before any re-resolution
+/// can heal it, so the constructor's own resolution is load-bearing rather than decorative.
+#[test]
+fn app_state_new_resolves_the_default_selection_before_anything_reads_it() {
+    let state = state_with(three_live_outputs());
+    assert_eq!(
+        state.resolved_outputs.outputs.len(),
+        3,
+        "the default selection resolves to EVERY live output at construction, not to an empty set"
+    );
+    assert_eq!(
+        state.outputs_snapshot,
+        vec![2, 3, 4],
+        "and the snapshot it was computed against is the live list"
+    );
+    assert!(!state.resolved_outputs.fell_back_to_all);
+    assert!(!state.output_warning.is_active());
+    assert!(
+        !state.outputs_changed(),
+        "so the first tick does not re-resolve for no reason at all"
+    );
+}
