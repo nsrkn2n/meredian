@@ -407,3 +407,143 @@ fn elevations_coexist_with_coordinates_and_thresholds() {
         0
     );
 }
+// ---------------------------------------------------------------------------
+// OUTPUTS-1 — the `[outputs]` include/exclude vocabulary, through the REAL binary's exit code.
+//
+// The library half (trim, dedup, first-seen order, the empty-string asymmetry) is in
+// `src/config.rs`'s own test module. This is the OTHER half: the exit code a USER sees, which is
+// what "validated in the existing error class" means operationally — exit 4, never 0 and never a
+// panic, and always BEFORE any compositor contact (`src/main.rs`'s static error path).
+// ---------------------------------------------------------------------------
+
+/// 🔴 **PLANTED POSITIVE, and it carries the requirement's own headline.** A named `include` and
+/// a named `exclude` both load, so every rejection below is measured against a validator that
+/// accepts. Without it, a validator that refused every `[outputs]` document would pass them all.
+#[test]
+fn a_named_include_and_exclude_are_a_valid_configuration() {
+    assert_eq!(
+        run_check_config("[outputs]\ninclude = [\"eDP-1\", \"DP-1\"]\nexclude = [\"HDMI-A-1\"]\n"),
+        0,
+        "a well-formed selection is a valid configuration"
+    );
+    assert_eq!(
+        run_check_config("[outputs]\ninclude = [\" DP-1 \", \"DP-1\"]\n"),
+        0,
+        "a padded entry is trimmed and a duplicate is deduplicated — neither is an error"
+    );
+}
+
+/// 🔴 **THE EMPTY-INCLUDE RULE, AS AN EXIT CODE.** An absent `[outputs]` table, an empty table and
+/// `include = []` are the SAME value, and all three mean "every output". The reading where an
+/// empty list means *nothing* is the footgun the requirement names: it would leave every monitor
+/// neutral with no error at all.
+#[test]
+fn an_empty_include_selects_every_output_and_is_not_an_error() {
+    for doc in [
+        "",
+        "[outputs]\n",
+        "[outputs]\ninclude = []\n",
+        "[outputs]\nexclude = []\n",
+        "[outputs]\ninclude = []\nexclude = [\"HDMI-A-1\"]\n",
+    ] {
+        assert_eq!(
+            run_check_config(doc),
+            0,
+            "{doc:?} must be a valid configuration whose empty include means EVERY output"
+        );
+    }
+}
+
+/// An unknown key inside `[outputs]` is exit 4, and the message names the key — the SAME loud
+/// static error class a misspelled `[tint]` key gets, not a new mechanism.
+#[test]
+fn an_unknown_outputs_key_is_a_config_error() {
+    let err = meredian::config::parse_str(
+        "[outputs]\ninclde = [\"DP-1\"]\n",
+        Path::new("<test>"),
+    )
+    .expect_err("a misspelled key must be rejected");
+    assert!(
+        matches!(err, meredian::config::ConfigError::Parse { .. }),
+        "the existing Parse class, not a new one: {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unknown field"),
+        "the message must classify the failure: {msg}"
+    );
+    assert!(
+        msg.contains("`inclde`"),
+        "the message must name the offending key: {msg}"
+    );
+    assert_eq!(
+        run_check_config("[outputs]\ninclde = [\"DP-1\"]\n"),
+        4,
+        "and the exit code a user sees is the configuration one"
+    );
+}
+
+/// A non-string entry is the same class: serde's type error, rendered with the file named.
+/// `include = "DP-1"` (a bare string instead of an array) is the likeliest form of this mistake.
+#[test]
+fn a_non_string_entry_is_a_config_error() {
+    for doc in [
+        "[outputs]\ninclude = \"DP-1\"\n",
+        "[outputs]\ninclude = [1]\n",
+        "[outputs]\ninclude = [true]\n",
+        "[outputs]\nexclude = [1.5]\n",
+    ] {
+        assert_eq!(
+            run_check_config(doc),
+            4,
+            "{doc:?} must be rejected at load, never silently dropped"
+        );
+        let err = meredian::config::parse_str(doc, Path::new("<test>"))
+            .expect_err("a non-string entry must be rejected");
+        assert!(
+            matches!(err, meredian::config::ConfigError::Parse { .. }),
+            "{doc:?} must be the existing Parse class: {err:?}"
+        );
+    }
+}
+
+/// 🔴 **THE ASYMMETRY, AS AN EXIT CODE: an empty LIST is the default and an empty STRING is
+/// rejected.** Asserted for BOTH keys — a rule implemented on `include` alone would leave
+/// `exclude` quietly accepting a name that can match nothing.
+#[test]
+fn an_empty_string_entry_is_a_config_error_while_an_empty_list_is_the_default() {
+    for doc in [
+        "[outputs]\ninclude = [\"\"]\n",
+        "[outputs]\ninclude = [\"   \"]\n",
+        "[outputs]\ninclude = [\"DP-1\", \"\"]\n",
+        "[outputs]\nexclude = [\"\"]\n",
+        "[outputs]\nexclude = [\" \"]\n",
+    ] {
+        assert_eq!(
+            run_check_config(doc),
+            4,
+            "an empty entry is a mistake the user must hear about: {doc:?}"
+        );
+    }
+    // …while the same lists WITHOUT the empty entry are the default, and load.
+    assert_eq!(run_check_config("[outputs]\ninclude = []\n"), 0);
+    assert_eq!(run_check_config("[outputs]\nexclude = []\n"), 0);
+}
+
+/// The vocabulary reaches a caller that is NOT `check-config`: `parse_str_full` keeps it, because
+/// `meredian run` needs it and `CoreConfig` is frozen and carries no such section.
+#[test]
+fn the_selection_survives_into_the_loaded_shape() {
+    let loaded =
+        meredian::config::parse_str_full("[outputs]\ninclude = [\"eDP-1\"]\n", Path::new("<test>"))
+            .expect("a named include loads");
+    assert!(!loaded.outputs.is_all(), "a named include is not the all-selection");
+    assert_eq!(loaded.outputs.include, vec!["eDP-1"]);
+
+    let defaults = meredian::config::parse_str_full("", Path::new("<test>"))
+        .expect("no [outputs] table is valid");
+    assert!(
+        defaults.outputs.is_all(),
+        "an absent table selects every output — the default, not an empty selection"
+    );
+}

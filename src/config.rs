@@ -223,6 +223,94 @@ pub struct OutputsSection {
     pub exclude: Vec<String>,
 }
 
+/// 🔴 **OUTPUTS-1's WHOLE VOCABULARY, AND THE ONLY THING A SELECTOR MAY BE WRITTEN AS.**
+///
+/// Two lists of names, each entry already trimmed and deduplicated by
+/// [`OutputsSection::selection`]. Nothing downstream re-parses a TOML document: the resolution
+/// chain in `src/outputs.rs` takes `&SelectionSet` and never learns that a config file exists.
+/// That is the point of the type — a second parser would be a second chance for the two to
+/// disagree about what `" DP-1 "` means.
+///
+/// ⚠️ **AN EMPTY `include` MEANS *EVERY* OUTPUT, AND THAT IS THE DEFAULT BECAUSE THE SECTION
+/// ITSELF IS OPTIONAL.** A file with no `[outputs]` table, a file with an empty `[outputs]`, and
+/// a file with `include = []` all produce this same value, and all three mean "tint everything".
+/// The footgun this refuses is the reading where an empty list means *nothing* — which would
+/// leave every monitor neutral with no error and no warning, exactly the silent no-op
+/// OUTPUTS-4 exists to prevent. [`SelectionSet::is_all`] is the predicate that says so, and
+/// `tests/output_selectors.rs` pins the WORDED claim in the README against the behaviour here.
+///
+/// `exclude` is the only way to name an output *without* selecting it: it subtracts from
+/// whatever `include` selected, so `include = []` with `exclude = ["HDMI-A-1"]` selects every
+/// output but that one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelectionSet {
+    /// Names to select. **Empty means every output.**
+    pub include: Vec<String>,
+    /// Names to subtract from the selected set. An entry that matches nothing is ignored.
+    pub exclude: Vec<String>,
+}
+
+impl SelectionSet {
+    /// No selectors at all: the DEFAULT, and the state of a config file with no `[outputs]`.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Whether this selection means "every output".
+    ///
+    /// 🔴 **THE ONE PLACE THE EMPTY-INCLUDE RULE IS STATED IN CODE.** `true` here is what makes
+    /// an absent table, an empty table and `include = []` the same value rather than three
+    /// spellings of one rule.
+    pub fn is_all(&self) -> bool {
+        self.include.is_empty()
+    }
+}
+
+impl OutputsSection {
+    /// Turn the parsed table into the validated vocabulary, applying the three entry rules.
+    ///
+    /// 1. **TRIM.** `" DP-1 "` is the name `DP-1`. Surrounding whitespace is not part of a
+    ///    connector name, and honouring it would make a stray space an unmatched selector — which
+    ///    would then fall back to ALL outputs *with a warning*, for a typo the user cannot see.
+    /// 2. **DEDUPLICATE, FIRST-SEEN ORDER.** `["DP-1", "DP-1"]` is one selector. A repeated entry
+    ///    is a harmless mistake, not a second monitor.
+    /// 3. **REJECT AN ENTRY THAT IS EMPTY AFTER TRIMMING.** ⚠️ AN EMPTY *LIST* IS MEANINGFUL AND
+    ///    AN EMPTY *STRING* IS NOT — the asymmetry is the whole rule. `include = []` means every
+    ///    output; `include = [""]` is a name that can match nothing, and the only honest thing to
+    ///    do with it is refuse the file so the user hears about it. See [`ConfigError::
+    ///    EmptySelectorEntry`].
+    ///
+    /// A `deserialize_with` cannot do this: it runs per FIELD and cannot see that its sibling
+    /// arrived, and it has no way to reject a *value inside* an array on the grounds that the
+    /// array itself is allowed to be empty. So this is a free function over the whole section,
+    /// called from [`ConfigFile::validate`] and again from [`parse_str_full`] to obtain the value.
+    pub fn selection(&self) -> Result<SelectionSet, ConfigError> {
+        Ok(SelectionSet {
+            include: normalise_selectors(&self.include, "include", "every output is selected")?,
+            exclude: normalise_selectors(&self.exclude, "exclude", "nothing is subtracted")?,
+        })
+    }
+}
+
+/// [`OutputsSection::selection`]'s per-key body, so the two keys cannot drift apart.
+fn normalise_selectors(
+    entries: &[String],
+    key: &'static str,
+    empty_list_means: &'static str,
+) -> Result<Vec<String>, ConfigError> {
+    let mut out: Vec<String> = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::EmptySelectorEntry { key, empty_list_means });
+        }
+        if !out.iter().any(|seen| seen == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
 /// PARSE-ONLY DTO — not a core type; mapped into core types inside `validate()`.
 /// `core::Multipliers` is plain data by design (core has no serde dependency, and
 /// `src/core/mod.rs` is frozen), so it cannot derive `Deserialize`. This struct is
@@ -513,6 +601,21 @@ pub enum ConfigError {
         max: f64,
         default: f64,
     },
+    /// 🔴 OUTPUTS-1's one NEW rejection: an entry in `[outputs]` that is empty after trimming.
+    ///
+    /// ⚠️ **THE ASYMMETRY THIS VARIANT EXISTS TO PROTECT.** An empty `include` LIST means every
+    /// output, so the list itself may never be rejected — `include = []` is the DEFAULT. An empty
+    /// STRING inside the list is a different thing entirely: it is a name that cannot match
+    /// anything, and accepting it would put the daemon on the unknown-selector path (warn, fall
+    /// back to all) for a typo the user cannot see in their own file. The message therefore
+    /// states BOTH halves — what the empty list means and why the empty string is different — so
+    /// the fix is obvious without reading the source.
+    EmptySelectorEntry {
+        /// `include` or `exclude`.
+        key: &'static str,
+        /// What an empty LIST for this key means, carried so the contrast is in the message.
+        empty_list_means: &'static str,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -587,6 +690,17 @@ impl std::fmt::Display for ConfigError {
                  negative value is that many degrees ABOVE the horizon and is allowed only down to \
                  {min}. The default (and the meaning of omitting the key) is {default} — the \
                  apparent upper-limb crossing."
+            ),
+            // Both halves of the asymmetry, in one message: the empty LIST is legal and means
+            // `empty_list_means`; the empty STRING is the mistake. Naming the contrast is what
+            // makes the rejection actionable rather than merely fatal.
+            Self::EmptySelectorEntry { key, empty_list_means } => write!(
+                f,
+                "[outputs] {key} contains an entry that is empty after trimming. An empty {key} \
+                 LIST means {empty_list_means}, and that is the default — but an empty STRING \
+                 inside the list is a name that matches no output, and the daemon would then fall \
+                 back to tinting everything with a warning about a typo you cannot see. Delete the \
+                 empty entry"
             ),
         }
     }
@@ -771,6 +885,14 @@ impl ConfigFile {
         //    `validate_elevations`'s own use of it.
         validate_elevations(&self.location)?;
 
+        // 8. OUTPUTS-1: the `[outputs]` entry rules (trim, dedup, reject an empty string). The
+        //    result is DISCARDED here and rebuilt by `parse_str_full`, which is deliberate: the
+        //    rule lives in ONE function (`OutputsSection::selection`) and this call makes
+        //    `validate` total over the whole document, so a future caller that validates without
+        //    going through `parse_str_full` cannot skip it. Because the function is pure, the
+        //    second call cannot disagree with the first.
+        self.outputs.selection()?;
+
         // 7. The single seam between the parse shape and the core shape. `Multipliers`
         //    and `CurveKind` are plain data with no serde (`src/core/mod.rs` is frozen
         //    and core has no serde dependency), so the TOML DTOs are mapped here and
@@ -865,6 +987,13 @@ pub struct Loaded {
     pub config: CoreConfig,
     /// The `[location]` section, validated. `coordinates()` is its tier-1 pair.
     pub location: LocationSection,
+    /// 🔴 OUTPUTS-1's `[outputs]` section, turned into the validated vocabulary by
+    /// [`OutputsSection::selection`] — trimmed, deduplicated, and free of empty entries.
+    ///
+    /// It travels beside `config` for the same reason `location` does: `CoreConfig` is frozen and
+    /// has no `[outputs]` section, and `meredian run` needs the selection to decide which outputs
+    /// the daemon tints.
+    pub outputs: SelectionSet,
 }
 
 /// Parse a TOML document from memory and validate it, keeping the `[location]` section.
@@ -879,7 +1008,10 @@ pub fn parse_str_full(text: &str, origin: &Path) -> Result<Loaded, ConfigError> 
     // A partial move, legal because `ConfigFile` has no `Drop`: the borrow `validate` took has
     // ended, and the remaining fields are not needed here.
     let location = raw.location;
-    Ok(Loaded { config, location })
+    // OUTPUTS-1's vocabulary. `validate` already rejected the shapes this can reject, so this
+    // call rebuilds the value rather than re-checking it — one rule, one function, two callers.
+    let outputs = raw.outputs.selection()?;
+    Ok(Loaded { config, location, outputs })
 }
 
 /// Parse a TOML document from memory and validate it.
@@ -895,7 +1027,8 @@ pub fn load(path: &Path) -> Result<CoreConfig, ConfigError> {
 /// Read a file and validate it, keeping the `[location]` section for the caller that needs tier 1.
 ///
 /// This is what `meredian run` uses: it needs the coordinate pair, and a second read of the same
-/// file would be a second chance for the two reads to disagree.
+/// file would be a second chance for the two reads to disagree. It also keeps OUTPUTS-1's
+/// `[outputs]` vocabulary for the same reason — see [`Loaded::outputs`].
 pub fn load_full(path: &Path) -> Result<Loaded, ConfigError> {
     let text = std::fs::read_to_string(path)
         .map_err(|source| ConfigError::Read {
@@ -1136,6 +1269,23 @@ mod tests {
                     reason: "coordinates must be given as a pair; only lat was set".to_owned(),
                 },
                 "only lat was set",
+            ),
+            (
+                ConfigError::BadElevation {
+                    key: "elevation_high_deg",
+                    got: 20.0,
+                    min: -1.0,
+                    max: 18.0,
+                    default: crate::core::solar::UPPER_LIMB_DEG,
+                },
+                "elevation_high_deg = 20",
+            ),
+            (
+                ConfigError::EmptySelectorEntry {
+                    key: "include",
+                    empty_list_means: "every output is selected",
+                },
+                "[outputs] include",
             ),
         ];
         for (err, must_contain) in cases {
@@ -1467,5 +1617,127 @@ mod tests {
             err.to_string().contains("`latitude`"),
             "the message must name the offending key: {err}"
         );
+    }
+
+    // ---- OUTPUTS-1: the `[outputs]` vocabulary.
+
+    /// 🔴 **THE EMPTY-INCLUDE RULE, AND IT IS THE PLAN'S OWN TRAP.** An ABSENT table and an EMPTY
+    /// list are the same value, and both mean "every output". The reading where an empty list
+    /// means *nothing* would leave every monitor neutral with no error — which is the silent
+    /// no-op OUTPUTS-4 exists to prevent.
+    #[test]
+    fn an_absent_table_and_an_empty_include_both_mean_every_output() {
+        for doc in ["", "[outputs]\n", "[outputs]\ninclude = []\n", "[outputs]\nexclude = []\n"] {
+            let loaded = parse_str_full(doc, Path::new("<test>"))
+                .unwrap_or_else(|e| panic!("{doc:?} must load: {e}"));
+            assert!(
+                loaded.outputs.is_all(),
+                "{doc:?} must select every output, and instead selected {:?}",
+                loaded.outputs.include
+            );
+            assert!(loaded.outputs.include.is_empty());
+            assert!(loaded.outputs.exclude.is_empty());
+        }
+    }
+
+    /// 🔴 **THE PLANTED POSITIVE, without it every rejection below could be a validator that
+    /// refuses everything.** A named include and a named exclude both survive the parse, so the
+    /// vocabulary is not merely total over rejections.
+    #[test]
+    fn a_named_include_and_exclude_load_into_the_vocabulary() {
+        let loaded = parse_str_full(
+            "[outputs]\ninclude = [\"eDP-1\", \"DP-1\"]\nexclude = [\"HDMI-A-1\"]\n",
+            Path::new("<test>"),
+        )
+        .expect("a well-formed selection loads");
+        assert_eq!(loaded.outputs.include, vec!["eDP-1", "DP-1"]);
+        assert_eq!(loaded.outputs.exclude, vec!["HDMI-A-1"]);
+        assert!(!loaded.outputs.is_all(), "a named include is not the all-selection");
+    }
+
+    /// Trim, then deduplicate preserving FIRST-SEEN order. A repeated entry is a harmless
+    /// mistake, not a second monitor, and " DP-1 " is the name `DP-1`.
+    #[test]
+    fn entries_are_trimmed_and_deduplicated_in_first_seen_order() {
+        let loaded = parse_str_full(
+            "[outputs]\ninclude = [\" DP-1 \", \"eDP-1\", \"DP-1\", \"  DP-2\"]\n\
+             exclude = [\"HDMI-A-1 \", \"HDMI-A-1\"]\n",
+            Path::new("<test>"),
+        )
+        .expect("whitespace and a duplicate are both fixable in place");
+        assert_eq!(
+            loaded.outputs.include,
+            vec!["DP-1", "eDP-1", "DP-2"],
+            "the first-seen order is the user's order, not a sorted one"
+        );
+        assert_eq!(loaded.outputs.exclude, vec!["HDMI-A-1"]);
+    }
+
+    /// 🔴 **AN EMPTY *STRING* IS A MISTAKE, WHILE AN EMPTY *LIST* IS THE DEFAULT.** The two must
+    /// not be conflated: the list may be empty and the entry may not. Asserted for BOTH keys,
+    /// because a rule implemented on `include` alone would leave `exclude` silently accepting a
+    /// name that matches nothing.
+    #[test]
+    fn an_empty_string_entry_is_a_config_error_and_not_an_empty_list() {
+        for (doc, key, list_means) in [
+            ("[outputs]\ninclude = [\"DP-1\", \"\"]\n", "include", "every output is selected"),
+            ("[outputs]\ninclude = [\"   \"]\n", "include", "every output is selected"),
+            ("[outputs]\nexclude = [\"\"]\n", "exclude", "nothing is subtracted"),
+        ] {
+            let err = parse_str(doc, Path::new("<test>"))
+                .expect_err("an empty entry must be rejected, not silently dropped");
+            assert!(
+                matches!(err, ConfigError::EmptySelectorEntry { .. }),
+                "{doc:?} gave the wrong variant: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(key), "the message must name the key: {msg}");
+            assert!(
+                msg.contains(list_means),
+                "the message must state what the empty LIST means, so the contrast is visible: {msg}"
+            );
+            assert!(
+                msg.contains("empty STRING") || msg.contains("empty string"),
+                "the message must say which half is the mistake: {msg}"
+            );
+        }
+        // And the SAME document with the entry removed is valid — the list may be empty.
+        parse_str("[outputs]\ninclude = [\"DP-1\"]\n", Path::new("<test>"))
+            .expect("the same selection without the empty entry must load");
+    }
+
+    /// Shape failures: an unknown key and a non-string entry are the SAME error class as every
+    /// other malformed key in this file — `deny_unknown_fields` and serde's type check, rendered
+    /// through `ConfigError::Parse` with the file named. `src/main.rs` prints that class before
+    /// any compositor contact, so these are loud and early by construction.
+    #[test]
+    fn a_malformed_outputs_shape_is_rejected_in_the_existing_error_class() {
+        for (doc, needle) in [
+            ("[outputs]\ninclde = [\"DP-1\"]\n", "`inclde`"),
+            ("[outputs]\ninclude = \"DP-1\"\n", "expected a sequence"),
+            ("[outputs]\ninclude = [1]\n", "expected a string"),
+            ("[outputs]\ninclude = [true]\n", "expected a string"),
+        ] {
+            let err = parse_str(doc, Path::new("<test>"))
+                .expect_err("a malformed shape must be rejected");
+            assert!(
+                matches!(err, ConfigError::Parse { .. }),
+                "{doc:?} must be the existing Parse class, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains(needle),
+                "{doc:?} must name the problem ({needle:?}): {err}"
+            );
+        }
+    }
+
+    /// A file with no `[outputs]` at all is the ordinary case and must not disturb anything else —
+    /// the section is a sibling of `[location]`, not a new mechanism.
+    #[test]
+    fn an_absent_outputs_section_leaves_every_other_default_alone() {
+        let cfg = parse_str("", Path::new("<test>")).expect("an empty document is valid");
+        assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN);
+        assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);
     }
 }

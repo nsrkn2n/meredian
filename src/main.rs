@@ -1229,6 +1229,9 @@ fn built_in_loaded() -> meredian::config::Loaded {
     meredian::config::Loaded {
         config: built_in_config(),
         location: meredian::config::LocationSection::default(),
+        // No file, so no `[outputs]` table, so the DEFAULT — an empty include, which selects
+        // every output. Same value an empty table produces, for the same reason.
+        outputs: meredian::config::SelectionSet::all(),
     }
 }
 
