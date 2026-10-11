@@ -33,7 +33,9 @@ environment that supports the feature.
 - **Fade-in / fade-out** — configurable transition duration when the tint engages or
   releases (interpolates the 3x3 matrix coefficients over time).
 - **Tint specification** — control how warm the screen gets.
-- **Per-output control** — target individual monitors by name.
+- **Per-output control** — target individual monitors by name; the name-resolution chain is
+  documented below, including which step each output resolves by and what happens when a
+  selector matches nothing.
 - **On/off switch** — daemon can be toggled (e.g. from a keybind calling the daemon).
 - **Compositor backends** — a small adapter layer translates Meredian's neutral core
   into whatever control surface each WM/DE exposes.
@@ -50,6 +52,63 @@ supported.
 > Note: a linear 3x3 matrix can tint/scale channels but cannot bend the gamma
 > curve like a real temperature ramp. Curve-based tools target gamma LUT
 > interfaces instead; Meredian focuses on the color-matrix surface.
+
+## Output Selection
+
+A selector (an output name you wrote, e.g. `DP-1`) is resolved against the live
+output set through a fixed, ordered chain. Each output carries a **selector
+quality**, decided by the compositor and reported verbatim:
+
+| Quality | How it arises |
+|---|---|
+| `Stable` | a `wl_output` **v4** `name` *and* `description` pair was received |
+| `BestEffort` | only one arrived, or they disagreed with each other |
+| `Index` | the output bound **below** `wl_output` v4, so neither event exists |
+
+The chain, in order:
+
+1. **`wl_output` v4 `name`** — the compositor's own handle (e.g. `DP-1`,
+   `HDMI-A-1`), and the only source trusted for a `Stable` or `BestEffort`
+   output.
+2. **`wl_output` v4 `description`** — the human string ("Dell U2723QE 27\""),
+   tried only after every name. Two monitors of the same model share it, so it
+   can name neither of them.
+3. **The `wl_registry` global name** — the index the compositor itself
+   assigned. This is the last resort, and it is the *only* way an `Index`
+   output may be selected: a below-v4 bind has no name, so anything pretending
+   to be one is a fabrication, and matching it would silently tint the wrong
+   screen.
+
+An `Index` output's name therefore never matches. An empty (or whitespace-only)
+selector means **all** outputs. A selector that matches **nothing** also falls
+back to all outputs — but says so, once, on stderr:
+
+```text
+meredian: at startup, output selector 'DP-99' matched 0 of 3 live outputs; tinting ALL 3 outputs until the selector resolves
+```
+
+That warning is **event-driven, never per frame**: it fires at startup and again
+whenever the resolved output set changes (a monitor hotplugging, or a change of
+selector), and it latches until the selector resolves. A per-frame warning would
+meet journald's rate limiting and *disappear* — taking with it the one line that
+would have told you why nothing got tinted.
+
+`meredian outputs` reports which step each output resolved by and its selector
+quality, so you can check a name against what the compositor says
+(`hyprctl monitors -j` on Hyprland) rather than trust this table.
+
+### Amendment: the `xdg_output_v1` step is deliberately absent
+
+The original Phase 6 description of this chain included a second step,
+`zxdg_output_v1.name`, between the `wl_output` name and the description. **That
+step was removed, and this paragraph records it rather than letting the table
+above quietly shrink.** Upstream deprecated the event in favour of
+`wl_output.name` (`deprecated-since="3"` in `xdg-output-unstable-v1.xml` of the
+`wayland-protocols` version in this project's lock graph), and this repository
+depends on `wayland-protocols` for nothing else — so adding it back would mean a
+new dependency for a path upstream itself points away from. `wl_output` v4 is
+therefore the authoritative connector-name source, and its `description` and the
+registry index are the whole fallback ladder.
 
 ## Status
 
