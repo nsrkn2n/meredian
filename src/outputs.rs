@@ -357,12 +357,15 @@ mod tests {
         // 🔴 THE LOAD-BEARING GUARD, stated as the plan states it: a Stable name and an Index name
         // resolve to DIFFERENT outputs, so a below-v4 bind cannot silently claim one.
         //
-        // The `Index` output here carries a real-looking string in `output_name`, which no live
-        // below-v4 bind would ever produce (the adapter leaves it empty). That is the point: the
-        // guard must hold against a fabricated name, not only against an empty one.
+        // 🔴 AND WHY THE INDEX OUTPUT IS FIRST IN THE SLICE: with it first, a chain whose guard
+        // were removed would return registry 3 and the assertion below would fail. The first draft
+        // of this test put the Stable output first, mutation M1 (`SelectorQuality::Index => true`)
+        // deleted the guard outright, and the suite stayed GREEN — step 1 never reached the Index
+        // entry, so nothing observed the refusal at all. The guard is only witnessed when the
+        // refused entry is the one a guardless loop would reach first.
         let outputs = vec![
-            output(2, "DP-1", "the honest, v4-bound one", SelectorQuality::Stable),
             output(3, "DP-1", "a below-v4 bind's nonsense", SelectorQuality::Index),
+            output(2, "DP-1", "the honest, v4-bound one", SelectorQuality::Stable),
         ];
         let resolved = resolve_selector("DP-1", &outputs)
             .expect("the Stable output must answer, never the Index one");
@@ -372,6 +375,15 @@ mod tests {
         );
         assert_eq!(resolved.resolution, Resolution::ByName);
         assert_eq!(resolved.quality, SelectorQuality::Stable);
+
+        // The same for a description, and with the Index claim first for the same reason.
+        let by_description = vec![
+            output(3, "", "shared string", SelectorQuality::Index),
+            output(2, "", "shared string", SelectorQuality::Stable),
+        ];
+        let resolved = resolve_selector("shared string", &by_description).expect("Stable answers");
+        assert_eq!(resolved.registry_name, 2, "the Index description must be refused too");
+        assert_eq!(resolved.resolution, Resolution::ByDescription);
     }
 
     #[test]
