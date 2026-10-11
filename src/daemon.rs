@@ -759,11 +759,25 @@ pub fn mirror_gate(
 }
 
 // ---------------------------------------------------------------------------
-// 06-04 / OUTPUTS-7 / P-6 — the commit path: one frame, every live output
+// 06-04 / 06-06 / OUTPUTS-7 / OUTPUTS-1 / P-6 — the commit path
 // ---------------------------------------------------------------------------
 
-/// 🔴 **06-04 / OUTPUTS-7 / P-6 — THE COMMIT PATH. A FRAME REACHES THE COMPOSITOR HERE, AND IT
-/// GOES TO EVERY LIVE OUTPUT THE ADAPTER REPORTS *AT THE MOMENT OF THE CALL*.**
+/// 🔴 **06-04 / 06-06 / OUTPUTS-7 / OUTPUTS-1 / P-6 — THE COMMIT PATH. A FRAME REACHES THE
+/// COMPOSITOR HERE; THE RESOLVED SET DECIDES EACH OUTPUT'S PAYLOAD AND THE ENUMERATION DECIDES
+/// THE WRITE SET.**
+///
+/// # THE TWO QUESTIONS THE CODE MUST KEEP APART — AND WHICH ONE DECIDES WHAT
+///
+/// * the RESOLVED SET ([`AppState::resolved_outputs`], 06-02/06-03) decides each output's
+///   **PAYLOAD**: an output in the set receives the frame's matrix, and every output NOT in the
+///   set receives the IDENTITY matrix — inside ONE commit, so `include`/`exclude` are a pixel
+///   fact and an excluded monitor stays neutral because identity is WRITTEN to it;
+/// * the ENUMERATION (the reconciler and the adapter, on the far side of this call) decides the
+///   **WRITE SET**: every live output the adapter reports AT THE MOMENT OF THE CALL. It is read
+///   per commit and never cached.
+///
+/// A name in the resolved set that is not live is IGNORED: the write set is the adapter's live
+/// enumeration, never the selection.
 ///
 /// # THE ENUMERATION, AND WHERE IT ACTUALLY LIVES
 ///
@@ -772,40 +786,29 @@ pub fn mirror_gate(
 /// outputs on EVERY call to decide whether anything needs writing, and the adapter iterates the
 /// same live list to issue the writes. This function is therefore deliberately a thin
 /// pass-through — a NAMED seam, not a second enumeration — and the property to hold onto is
-/// NEGATIVE: nothing here may consult a CACHED output set. [`AppState::outputs_snapshot`] and
-/// [`AppState::resolved_outputs`] answer different questions ("did the topology change?" /
-/// "which outputs did the user select?"), and neither may ever decide what a commit writes. A
-/// stale set here is exactly how a hotplugged monitor is left neutral, or how an unplugged one
-/// is written forever.
+/// NEGATIVE: nothing here may consult a CACHED output set for the WRITE SET. The selection is
+/// derived here, per call, and it decides only each output's *payload*.
+/// [`AppState::outputs_snapshot`] and [`AppState::resolved_outputs`] answer different questions
+/// ("did the topology change?" / "which outputs did the user select?"), and neither may ever
+/// decide what a commit *writes*. A stale set here is exactly how a hotplugged monitor is left
+/// neutral, or how an unplugged one is written forever.
 ///
 /// # "ABSENT ⇒ IDENTITY" (P-6) — THE PROTOCOL'S RULE, AND WHY WE NEVER RELY ON IT
 ///
 /// Hyprland's `commit` resets any output not set in that frame to an **identity** matrix
-/// (BACKEND-6, quoted in the adapter's `apply`). So an output "absent" from a commit does not
-/// keep a stale or arbitrary tint — it goes neutral, which is this phase's failure mode wearing
-/// a different name. The rule is therefore: write every live output, every commit; the "this
-/// output has nothing to say" case is spoken as a frame whose matrix IS identity — never as an
-/// omission. `tests/output_commit_all.rs` pins the per-frame count.
-///
-/// # THE ONE-MATRIX CONTRACT, AND THE TWO QUESTIONS THE CODE MUST KEEP APART
-///
-/// `CtmBackend::apply` carries a single [`Frame`] and writes it to every live output
-/// (BACKEND-6), so the SELECTION and the WRITE SET are two different questions and this file
-/// never conflates them:
-///
-/// * the RESOLVED SET (06-02/06-03) decides which outputs the selection *is about* — what the
-///   fallback warning reports, and what `meredian outputs` (06-05) marks `selected`;
-/// * the ENUMERATION (this function, and the live list beneath it) decides what a commit
-///   *writes* — every live output, unconditionally.
-///
-/// A per-output payload difference (the selection's complement receiving identity inside the
-/// same commit) is NOT expressible through this trait, and is recorded as an open Rule-4 item
-/// in `06-02-SUMMARY.md` §1 and `06-03-SUMMARY.md` §6 rather than faked here.
+/// (BACKEND-6, quoted in the adapter's `apply_selection`). So an output "absent" from a commit
+/// does not keep a stale or arbitrary tint — it goes neutral, which is this phase's failure mode
+/// wearing a different name. The rule is therefore: write every live output, every commit; the
+/// "this output is not selected" case is spoken as the IDENTITY matrix written to it — never as
+/// an omission. `tests/output_commit_all.rs` pins the per-frame count and the per-output
+/// payloads.
 pub fn commit_all(state: &mut AppState, frame: &Frame) -> Result<usize, AdapterError> {
-    // 06-06 Task 2 replaces this with `resolved_outputs`; today every live output is selected,
-    // so the seam's arrival is behaviour-preserving and the suite stays green.
-    let all: Vec<u32> = state.backend.outputs().iter().map(|o| o.registry_name).collect();
-    state.reconciler.reconcile(&mut *state.backend, frame, &all)
+    // The RESOLVED SET is the payload decision, derived HERE, per call: the reconciler turns it
+    // into per-output payloads (selected → the frame, complement → identity) and the adapter
+    // writes every live output in one commit.
+    let selected: Vec<u32> =
+        state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
+    state.reconciler.reconcile(&mut *state.backend, frame, &selected)
 }
 
 // ---------------------------------------------------------------------------
@@ -836,23 +839,26 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     //    and this step reads only the backend's own output list — which is precisely the "enumerate
     //    every frame, cache nothing" rule that makes the comparison possible.
     //
-    //    🔴 **AND ITS POSITION IS *NOT* WITNESSED, WHICH IS RECORDED RATHER THAN GLOSSED.** Step 0
-    //    rather than an afterthought because the resolved set is meant to be an INPUT to the work
-    //    below — but nothing in `tick` reads it yet, so mutation M24 (moving this block to the tail
-    //    of `tick`, after the reconcile) left the whole suite GREEN. The reason is the same one
-    //    recorded on `AppState::resolved_outputs`: restricting which outputs a frame is written to
-    //    needs a per-output seam on `CtmBackend::apply`, which takes one matrix for every live
-    //    output (BACKEND-6). The position is a decision about where the consumer will be, not a
-    //    property any test can currently see — so when the seam lands, this is where its witness
-    //    belongs.
+    //    🔴 **06-06: THE POSITION IS NOW WITNESSED — IT IS LOAD-BEARING, NOT DECORATION.** The
+    //    resolved set is an INPUT to the work below: [`commit_all`] derives each output's PAYLOAD
+    //    from it. If this re-resolution moved BELOW the reconcile, the commit would run against
+    //    the STALE resolved set — a hotplug tick under the all-selection would write IDENTITY to
+    //    the newcomer the fresh set names, which is exactly the neutral-monitor outcome OUTPUTS-7
+    //    forbids. `a_returning_monitor_is_framed_immediately_even_when_its_registry_name_is_reused`
+    //    asserts the newcomer's payload, so mutation M4 (the reselect/invalidate calls moved below
+    //    the reconcile, the `topology_changed` capture kept in place) turns it RED: the recorded
+    //    M24 survivor is closed.
+    //
+    //    (History, kept honest: until the seam landed, nothing in `tick` read the resolved set, so
+    //    M24 — moving this whole block to the tail — left the suite GREEN. The position was a
+    //    decision about where the consumer would be; 06-06 landed the consumer.)
     //
     //    🔴 **06-04: THE GUARD'S ANSWER GAINED A CONSUMER — STEP 3b'S COMMIT.** `topology_changed`
     //    is captured HERE, before `reselect` overwrites the snapshot it is computed from, and read
     //    again at step 3b, where a silent engine's frame is replaced by the CURRENT matrix so a
     //    newcomer is framed by THIS tick. That is also why the capture cannot simply move below the
     //    reconcile: the flag has to be known before the commit runs, and moving the whole block
-    //    would put it after the step that reads it. ⚠️ What M24 recorded is unchanged:
-    //    `resolved_outputs` ITSELF is still read by nothing in `tick`; only the topology SIGNAL is.
+    //    would put it after the step that reads it.
     let topology_changed = state.outputs_changed();
     if topology_changed {
         state.reselect(WarningTarget::ResolvedSetChanged);

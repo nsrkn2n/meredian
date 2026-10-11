@@ -37,7 +37,7 @@ argument or selector-shaped flag is a usage error. The flag set is read-only:
 | `NAME` | the `wl_output` v4 `name`, or `registry-N` | A bind **below v4** has no name event to receive, so its row reads `registry-N` — the `wl_registry` global name it *can* be selected by. Never a fabricated name. |
 | `QUALITY` | `Stable` / `BestEffort` / `Index` | `OutputInfo::selector_quality`, reported verbatim. |
 | `RESOLVED-BY` | `name` / `description` / `index` / `all` / `clone-group` | For a **selected** output: the resolution that admitted it to the set, so `all` (the empty-include selection — no chain step answered) and `clone-group` (a mirror's other half) are named rather than laundered into `name`. For an **unselected** output: the step its own identity resolves by. |
-| `STATE` | `selected` / `identity` | Whether the output is in the resolved set — a tint target, or left to the compositor's identity reset. |
+| `STATE` | `selected` / `identity` | Whether the output is in the resolved set. `selected` = a tint target; `identity` = the complement of the selection, **written identity in the same commit** — never "left to the compositor's identity reset", because an omitted output is exactly what that reset touches. |
 | `MIRROR` | `group=<name>` or **blank** | Blank means "not known to be mirrored" — never `none`, which would turn that into the stronger claim "not mirrored". |
 
 🔴 **The shipped chain labels are `name` / `description` / `index`.** The original

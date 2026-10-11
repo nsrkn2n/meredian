@@ -134,14 +134,22 @@ meredian: config.toml is valid
 meredian: [outputs] include is empty, so every output is selected — and an empty include never means "no output"; exclude (none)
 ```
 
-⚠️ **The per-output write path is not in this milestone.** `CtmBackend::apply`
-takes one matrix for *every* live output, because Hyprland's `destroy`/`commit`
-cycle resets any output a frame does not set (BACKEND-6) — so a selection is
-resolved, reported and re-resolved on every topology change by this build, and
-restricting which outputs a frame is written to needs a per-output seam on that
-trait. Plan 06-05's `meredian outputs` is where the resolved set is reported per
-output; confirming a *named* monitor tints while its clone group does not needs a
-real Hyprland session.
+**The selection decides what is written.** `include`/`exclude` have pixel effect:
+the resolved set decides each output's payload — the outputs you named receive the
+tint target and every other live output receives the **identity matrix**, inside
+one commit. An excluded monitor stays neutral because identity is *written* to it,
+never because a commit omitted it: Hyprland resets any output a frame does not set
+(BACKEND-6), which is exactly why meredian writes every live output every time.
+`meredian outputs` reports the resolved set per output; confirming on pixels that
+a *named* monitor tints while another stays neutral is a hardware step — it needs
+a real Hyprland session with a CTM-capable GPU:
+
+```sh
+printf '[outputs]\ninclude = ["DP-1"]\n' > /tmp/one.toml
+meredian run --config /tmp/one.toml &
+sleep 20; hyprctl monitors -j | jq -r '.[] | "\(.name) ctm=\(.ctm)"'
+# EXPECT: DP-1 carries the tint; EVERY other output carries the identity matrix.
+```
 
 `meredian outputs` reports which step each output resolved by and its selector
 quality, so you can check a name against what the compositor says

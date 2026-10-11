@@ -293,13 +293,19 @@ fn linear(matrix: Mat3) -> Frame {
 // OUTPUTS-7: the hotplugged output is framed by the very next commit
 // ---------------------------------------------------------------------------
 
-/// 🔴 **THE PLAN'S TASK-2 WITNESS: a new output appears mid-run, at rest, and is observed to
-/// carry the CURRENT frame within the same commit cycle.**
+/// 🔴 **THE PLAN'S TASK-2 WITNESS (06-04), RESTATED BY 06-06: a new output appears mid-run, at
+/// rest, and is WRITTEN within the same commit cycle — never left to the compositor's reset.**
 ///
 /// The daemon is at Night, at rest: the engine publishes nothing (`Fade::poll` has no anchor to
 /// publish from), so the ONLY reason a commit can appear on the hotplug tick is the topology
 /// change itself. The control tick immediately before — same state, no hotplug — proves the
 /// commit is caused by the new output, not by the tick happening at all.
+///
+/// ⚠️ 06-06 restated the payload assertions, and the restatement is the point: under the NARROW
+/// selection `{DP-1}` the SELECTED output carries the current frame and the newcomer carries
+/// IDENTITY — written, as the selection's complement. A newcomer receiving the CURRENT frame is
+/// the ALL-selection case, witnessed by
+/// `a_returning_monitor_is_framed_immediately_even_when_its_registry_name_is_reused`.
 #[test]
 fn a_hotplugged_output_is_framed_by_the_very_next_commit() {
     let anchor = anchor_utc();
@@ -344,8 +350,8 @@ fn a_hotplugged_output_is_framed_by_the_very_next_commit() {
     assert_eq!(
         record.count(),
         at_rest + 1,
-        "the hotplug tick must produce EXACTLY ONE commit — `apply` writes every live output in \
-         one commit, and waiting for a later tick would fail this before it could pass"
+        "the hotplug tick must produce EXACTLY ONE commit — `apply_selection` writes every live \
+         output in one commit, and waiting for a later tick would fail this before it could pass"
     );
     let commit = record.last();
     assert_eq!(
@@ -354,18 +360,25 @@ fn a_hotplugged_output_is_framed_by_the_very_next_commit() {
         "the commit enumerates ALL live outputs — the newcomer included"
     );
     assert_eq!(
-        commit.writes[2], (12, warm),
-        "the newcomer receives the CURRENT frame (the warm matrix), not identity and not a \
-         stale value — this is OUTPUTS-7's 'immediately'"
+        commit.writes[0], (10, warm),
+        "the SELECTED output (DP-1) carries the CURRENT frame — the hotplug tick is what carried \
+         it, and the selection is what keeps it the tint target"
     );
-    assert!(
-        commit.writes.iter().all(|(_, payload)| *payload == warm),
-        "and every existing output carries the same current frame: {commit:?}"
+    assert_eq!(
+        commit.writes[1], (11, IDENTITY_WIRE),
+        "the unselected existing output (HDMI-A-1) carries IDENTITY, written inside the same commit"
+    );
+    assert_eq!(
+        commit.writes[2], (12, IDENTITY_WIRE),
+        "and the newcomer is WRITTEN — never omitted: omission is the compositor's reset, which \
+         reaches the same pixels by a route P-6 forbids. The SELECTION, not the hotplug, is what \
+         keeps it neutral here; under the all-selection \
+         (`a_returning_monitor_...`) a newcomer receives the current frame."
     );
     assert!(
         !state.resolved_outputs.outputs.iter().any(|o| o.registry_name == 12),
-        "the newcomer was named by nobody, so the RESOLVED SET is not what framed it — the \
-         enumeration is: {:?}",
+        "the newcomer was named by nobody, so the RESOLVED SET does not contain it — it is \
+         written IDENTITY as the selection's complement: {:?}",
         state.resolved_outputs.outputs
     );
 }
@@ -416,14 +429,15 @@ fn a_hotplug_mid_fade_joins_the_engine_frame_without_a_second_commit() {
 // P-6: the per-frame COUNT, including the mirrored pair, on ONE commit
 // ---------------------------------------------------------------------------
 
-/// 🔴 **THE PLAN'S COUNT ASSERTION: ONE commit writes EXACTLY ONE PAYLOAD PER LIVE OUTPUT —
-/// including both members of a mirrored pair — and the count is the LIVE count, never the
-/// resolved subset's.**
+/// 🔴 **THE PLAN'S COUNT ASSERTION (06-04), RESTATED BY 06-06 AS A PER-OUTPUT PAYLOAD WITNESS:
+/// ONE commit writes EXACTLY ONE PAYLOAD PER LIVE OUTPUT — each output's OWN payload, mirrored
+/// pair included — and the count is the LIVE count, never the resolved subset's.**
 ///
 /// The selection names only `DP-1`, which clone-expands to `{DP-1, DP-2}` (06-03), so the
 /// resolved set is 2 outputs and the live set is 3. A commit that wrote the resolved subset
 /// would record 2 writes and leave `HDMI-A-1` to the compositor's reset-to-identity — which is
-/// the bug this count exists to catch.
+/// the bug this count exists to catch. And the payloads are the SELECTION's: the pair carries
+/// the frame's tint, the complement carries identity, written in the same commit.
 #[test]
 fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
     let (mut state, record) = state_with(mirrored_trio(), selection(&["DP-1"], &[]));
@@ -456,16 +470,24 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
     }
 
     // The mirrored pair received BYTE-IDENTICAL payloads, on the asymmetric frame — where
-    // "identical" can tell a correct write from a transposed one.
+    // "identical" can tell a correct write from a transposed one. And the payloads are the
+    // SELECTION's: the pair carries the tint, the complement carries identity.
     let second = &record.commits[1];
-    assert_eq!(second.writes[0].1, ASYMMETRIC_WIRE, "the payload is the quantised matrix");
+    assert_eq!(
+        second.writes[0], (10, ASYMMETRIC_WIRE),
+        "output 10 (DP-1, selected) carries the quantised frame"
+    );
+    assert_eq!(
+        second.writes[2], (12, ASYMMETRIC_WIRE),
+        "output 12 (DP-2, pulled in by clone group) carries it too — the pair is never half-tinted"
+    );
     assert_eq!(
         second.writes[0].1, second.writes[2].1,
         "the mirrored pair MUST receive identical matrices — one CRTC, one picture"
     );
-    assert!(
-        second.writes.iter().all(|(_, payload)| *payload == ASYMMETRIC_WIRE),
-        "the one-matrix contract: every live output carries the frame"
+    assert_eq!(
+        second.writes[1], (11, IDENTITY_WIRE),
+        "the complement (HDMI-A-1) carries IDENTITY — written inside the same commit, never omitted"
     );
 
     // The fixture's own falsifiability: the transpose of ASYMMETRIC encodes DIFFERENTLY, so the
@@ -482,6 +504,58 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
         S24_8.encode(&transposed),
         "if these were equal, the mirrored-pair assertion could not distinguish a transposed write"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 06-06 / OUTPUTS-1: the SELECTION decides each output's payload
+// ---------------------------------------------------------------------------
+
+/// 🔴 **06-06's NEW WITNESS: the SAME frame writes DIFFERENT payloads under a different
+/// selection.**
+///
+/// `commit_all` derives the selected registry names from `AppState::resolved_outputs`, so the
+/// SELECTION — not the frame — decides each output's payload. Two states over the same
+/// mirrored-trio topology, the SAME `linear(ASYMMETRIC)` frame, and two selections that name
+/// different outputs: the recorded payload for a given output must FLIP. It can only pass if
+/// `resolved_outputs` reaches the write path — the exact gap 06-06 closes — and it has a
+/// positive control built in (under each selection, SOME output carries the same frame's tint,
+/// so a build that wrote nothing or wrote identity everywhere cannot pass either half).
+#[test]
+fn the_same_frame_writes_different_payloads_under_a_different_selection() {
+    let frame = linear(ASYMMETRIC);
+
+    // Selection A: DP-1 — clone-expands to {10, 12}, complement {11}.
+    let (mut state_a, record_a) = state_with(mirrored_trio(), selection(&["DP-1"], &[]));
+    assert_eq!(daemon::commit_all(&mut state_a, &frame).expect("commit A"), 3);
+    {
+        let a = record_a.lock().expect("unpoisoned");
+        assert_eq!(a.count(), 1, "one commit per commit_all call");
+        assert_eq!(a.last().writes[0], (10, ASYMMETRIC_WIRE), "DP-1 carries the tint under A");
+        assert_eq!(a.last().writes[1], (11, IDENTITY_WIRE), "HDMI-A-1 is the complement under A");
+        assert_eq!(a.last().writes[2], (12, ASYMMETRIC_WIRE), "the clone group carries it too");
+    }
+
+    // Selection B: HDMI-A-1 — {11}, complement {10, 12}. The SAME frame.
+    let (mut state_b, record_b) = state_with(mirrored_trio(), selection(&["HDMI-A-1"], &[]));
+    assert_eq!(daemon::commit_all(&mut state_b, &frame).expect("commit B"), 3);
+    let b = record_b.lock().expect("unpoisoned");
+    assert_eq!(b.count(), 1, "one commit per commit_all call");
+    assert_eq!(
+        b.last().writes[1], (11, ASYMMETRIC_WIRE),
+        "HDMI-A-1 carries the SAME frame's tint under B — the positive control: the frame did not change"
+    );
+    assert_eq!(
+        b.last().writes[0], (10, IDENTITY_WIRE),
+        "DP-1's payload FLIPS from tint to identity with the selection — the frame is identical"
+    );
+    assert_eq!(
+        b.last().writes[2], (12, IDENTITY_WIRE),
+        "and so does the clone group's: the selection, not the frame, decides"
+    );
+    // The same frame's payload, one output over — asserted directly, so the two halves are known
+    // to have seen one matrix and not two.
+    assert_eq!(b.last().writes[1].1, ASYMMETRIC_WIRE);
+    assert_eq!(b.last().writes[1].1, S24_8.encode(&frame.matrix));
 }
 
 // ---------------------------------------------------------------------------
