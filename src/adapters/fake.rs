@@ -54,9 +54,12 @@ pub const FIRST_FAKE_REGISTRY_NAME: u32 = 10;
 /// `mirror_of: Some(id)` marks this output as mirroring the named one.
 ///
 /// ⚠️ This is **TEST TOPOLOGY**, not a claim about the protocol. `wl_output` exposes no mirror
-/// relationship, and meredian discovers mirroring from `hyprctl monitors -j` (Phase 6 owns the
-/// selector work). Here it only shapes the fixture — and
-/// [`crate::backend::OutputInfo`] deliberately has no `mirror_of` field for exactly that reason.
+/// relationship, and meredian discovers mirroring from `hyprctl monitors -j` through an
+/// INJECTED topology source (`crate::topology::OutputTopology`, plan 06-03) — which is also
+/// where `OutputInfo::mirror_of` is now filled from, so the field is real and this fixture's
+/// own copy deliberately is not propagated onto it. Here it only shapes the fixture: two
+/// `wl_output`s sharing a connector are two globals with different registry names, and a fake
+/// that only holds names cannot tell that case from two independent monitors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakeOutput {
     /// The `wl_registry` global name this output is addressed by, standing in for a live one.
@@ -159,6 +162,11 @@ impl FakeBackend {
                 // `Stable`, never `Index`: a fake claiming a weaker identity would make unrelated
                 // selector tests lie, and Phase 6 owns the weaker cases.
                 selector_quality: SelectorQuality::Stable,
+                // `None` — this fake models a compositor with no mirror report at all, and
+                // inventing one here would put a fabricated clone group into every test that
+                // never asked about mirrors. 06-03 drives mirroring through an injected
+                // topology instead, which is the point of the seam.
+                mirror_of: None,
             })
             .collect();
         let (events_tx, events_rx) = channel();
@@ -199,6 +207,7 @@ impl FakeBackend {
             output_name: name.clone(),
             description: format!("meredian fake output {name}"),
             selector_quality: SelectorQuality::Stable,
+            mirror_of: None,
         });
         self.topology.push(o);
         self

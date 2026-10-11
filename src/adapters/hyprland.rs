@@ -190,7 +190,13 @@ impl State {
     /// Rebuilt rather than incrementally patched, so the published list cannot drift from the
     /// live set. `BTreeMap` iteration is ascending by registry name, which makes the write order
     /// in `apply` deterministic — a property ARCHITECTURE.md's determinism claim rests on.
-    fn rebuild_info(&self, into: &mut Vec<OutputInfo>) {
+    ///
+    /// 🔴 06-03 / OUTPUTS-5: `mirror_of` is filled from the injected topology source, and ONLY
+    /// from it. The lookup is a read of a map the adapter was handed, so nothing here can
+    /// reach `hyprctl` — the subprocess, when the `HyprctlTopology` implementation is
+    /// selected, ran in ITS constructor, at enumeration, before this call. See
+    /// [`HyprlandBackend::with_topology`].
+    fn rebuild_info(&self, topology: &dyn crate::topology::OutputTopology, into: &mut Vec<OutputInfo>) {
         into.clear();
         for (registry_name, meta) in &self.meta {
             let (output_name, description, selector_quality) = match (&meta.name, &meta.description) {
@@ -199,12 +205,14 @@ impl State {
                 (None, Some(d)) => (String::new(), d.clone(), SelectorQuality::BestEffort),
                 (None, None) => (String::new(), String::new(), SelectorQuality::Index),
             };
+            let mirror_of = topology.clone_group(&output_name);
             into.push(OutputInfo {
                 registry_name: *registry_name,
                 bound_version: meta.bound_version,
                 output_name,
                 description,
                 selector_quality,
+                mirror_of,
             });
         }
     }
@@ -325,6 +333,20 @@ pub struct HyprlandBackend {
     /// The `OutputInfo` cache [`CtmBackend::outputs`] returns. A `&[OutputInfo]` cannot be
     /// produced on demand from `&self`, so the rebuild target has to be a field.
     info: Vec<OutputInfo>,
+    /// 🔴 06-03 / OUTPUTS-5: the injected clone-group source, and WHY it is a `Box<dyn>`.
+    ///
+    /// `mirror_of` cannot be derived from anything a Wayland client can see — mirroring lives
+    /// in `hyprctl monitors -j` — so the adapter has to be TOLD about it. A trait object is
+    /// the seam: production hands in [`crate::topology::HyprctlTopology`], a test hands in a
+    /// map, and a compositor with no mirroring tooling hands in
+    /// [`crate::topology::NoTopology`]. Nothing here can construct any of them, which is what
+    /// makes "the subprocess is off the frame hot path" a structural fact rather than a rule
+    /// to remember.
+    ///
+    /// It starts as `NoTopology` rather than as an `Option<Box<..>>` so there is no
+    /// "not yet injected" state to reason about: absence has ONE shape, and it is the honest
+    /// one that says mirroring is unknown.
+    topology: Box<dyn crate::topology::OutputTopology>,
     /// Taken by the first [`CtmBackend::events`] call — `std::sync::mpsc::Receiver` is not
     /// `Clone`, which is exactly why the trait takes `&mut self`. See that method.
     events_rx: Option<Receiver<BackendEvent>>,
@@ -409,7 +431,7 @@ impl HyprlandBackend {
             .map_err(|e| AdapterError::Unavailable { detail: format!("initial roundtrip failed: {e:?}") })?;
 
         let mut info = Vec::new();
-        state.rebuild_info(&mut info);
+        state.rebuild_info(&crate::topology::NoTopology, &mut info);
 
         Ok(Self {
             queue: Some(queue),
@@ -420,6 +442,7 @@ impl HyprlandBackend {
             info,
             events_rx: Some(events_rx),
             marshal: S24_8,
+            topology: Box::new(crate::topology::NoTopology),
         })
     }
 
@@ -561,7 +584,39 @@ impl HyprlandBackend {
     /// Rebuild [`Self::info`] from the live maps. Every `&mut self` entry point calls this, so
     /// the published output list is never stale by more than one call.
     fn refresh(&mut self) {
-        self.state.rebuild_info(&mut self.info);
+        self.state.rebuild_info(&*self.topology, &mut self.info);
+    }
+
+    /// 🔴 **06-03 / OUTPUTS-5: THE INJECTION SEAM.** Hand this adapter the clone-group source
+    /// it must fill `OutputInfo::mirror_of` from.
+    ///
+    /// A **builder**, not a setter, and deliberately so: production calls it once, between
+    /// `connect()` and the first frame, on the way to `Box<dyn CtmBackend>`. A setter would
+    /// let the map be swapped under a live box, and nothing observes that.
+    ///
+    /// ⚠️ **THE SOURCE IS CACHED, NOT POLLED.** Whatever is handed in is read on every
+    /// `refresh` — a `BTreeMap` lookup per output, no subprocess — so the map is as fresh as
+    /// the caller keeps it. A monitor hotplugging does not by itself re-read `hyprctl`;
+    /// the caller re-derives the source when it detects a topology change, exactly as 06-02's
+    /// `AppState::outputs_changed` already does. Recorded here because "the caller refreshes
+    /// it" is a weaker guarantee than "it is always current" and must not be read as the
+    /// stronger claim.
+    pub fn with_topology(mut self, topology: Box<dyn crate::topology::OutputTopology>) -> Self {
+        self.topology = topology;
+        // Rebuild immediately, so the published list carries the injected data rather than
+        // the `None`s it was built with. Without this, the first `outputs()` after injection
+        // would report no mirrors until the next `&mut self` entry point.
+        self.refresh();
+        self
+    }
+
+    /// The clone-group source currently in force, borrowed.
+    ///
+    /// Exists so a caller that already owns the concrete backend — `src/main.rs`'s exit-4
+    /// path, before the box erases the type — can ask the SAME source the adapter used, rather
+    /// than reading `hyprctl` a second time and risking a second opinion.
+    pub fn topology(&self) -> &dyn crate::topology::OutputTopology {
+        &*self.topology
     }
 
     /// Reset every output to identity and release the manager.
@@ -1601,7 +1656,7 @@ mod tests {
         queue.roundtrip(&mut state).expect("roundtrip for the v4 identity events");
 
         let mut published = Vec::new();
-        state.rebuild_info(&mut published);
+        state.rebuild_info(&crate::topology::NoTopology, &mut published);
         assert_eq!(published.len(), advertised.len(), "every live wl_output must be collected");
 
         for info in &published {

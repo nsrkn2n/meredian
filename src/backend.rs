@@ -119,9 +119,23 @@ pub enum SelectorQuality {
 
 /// One live output, as far as the adapter can honestly describe it.
 ///
-/// Deliberately **no `mirror_of` field**: mirroring is discovered from
-/// `hyprctl monitors -j`, and Phase 6 owns the selector work. Adding the field here would
-/// mean either a lie or a subprocess on the hot path.
+/// # 🔴 `mirror_of` EXISTS AS OF PHASE 6, AND THE COMMENT THAT USED TO REFUSE IT IS HONOURED
+///
+/// This struct used to carry a note saying there was deliberately **no `mirror_of` field**,
+/// because mirroring "is discovered from `hyprctl monitors -j`, and Phase 6 owns the selector
+/// work. Adding the field here would mean either a lie or a subprocess on the hot path."
+///
+/// That reasoning was correct and is not overruled. The field still never populates itself:
+/// mirroring is **not** observable from a Wayland client, so the only source is the
+/// compositor's own tooling, and the only honest way to reach it is a subprocess. What Phase
+/// 6 added is the part that note was missing — a **source** the adapter is *handed*
+/// ([`crate::topology::OutputTopology`]) whose one Hyprland implementation shells out **once
+/// at enumeration** and caches what it read. The adapter fills this field from that cache.
+///
+/// So the invariant the note asked for holds structurally: the adapter only ever READS a
+/// map it was given, nothing in it can construct one, and no frame path can spawn a process.
+/// A host with no `hyprctl` gets an empty cache, which means `None` here — never a group
+/// invented to fill the field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputInfo {
     /// The `wl_registry` global name. This is the only handle the adapter holds, and the
@@ -139,6 +153,22 @@ pub struct OutputInfo {
     /// `wl_output` v4 `Event::Description`.
     pub description: String,
     pub selector_quality: SelectorQuality,
+    /// The clone group this output belongs to, when the compositor reports one.
+    ///
+    /// `Some(group)` means this monitor shares a CRTC with at least one other monitor, and
+    /// `group` is the **name of the monitor being mirrored** — Hyprland's own `mirrorOf`
+    /// value. Every member of the group carries the SAME identifier, *including* the monitor
+    /// being mirrored, so the value identifies the GROUP and not one monitor's relation to
+    /// another. See [`crate::topology::HyprctlTopology`] for why the root is a member too.
+    ///
+    /// 🔴 **`None` MEANS "NOT KNOWN TO BE MIRRORED", NEVER "NOT MIRRORED".** Three different
+    /// situations produce it — a monitor that genuinely stands alone, a compositor that
+    /// reports no mirroring at all, and a host where the mirror source was never injected
+    /// (no `hyprctl`) — and collapsing them is deliberate: nothing downstream is allowed to
+    /// treat the third as if it were the first. [`crate::topology::Availability`] is the
+    /// value that distinguishes them, and it lives on the SOURCE rather than on this field,
+    /// so this field stays a plain `Option` on a struct the adapter copies by value.
+    pub mirror_of: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

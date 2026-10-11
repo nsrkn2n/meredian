@@ -42,6 +42,9 @@ fn output(
         output_name: output_name.to_string(),
         description: description.to_string(),
         selector_quality: quality,
+        // No compositor mirror report: `None` means "not known to be mirrored", never
+        // "not mirrored". Tests that care build the field explicitly.
+        mirror_of: None,
     }
 }
 
@@ -328,6 +331,7 @@ fn every_selector_quality_survives_the_outputs_changed_event() {
             output_name: String::new(),
             description: String::new(),
             selector_quality: SelectorQuality::Index,
+            mirror_of: None,
         },
         OutputInfo {
             registry_name: 8,
@@ -335,6 +339,7 @@ fn every_selector_quality_survives_the_outputs_changed_event() {
             output_name: "HDMI-A-1".to_string(),
             description: String::new(),
             selector_quality: SelectorQuality::BestEffort,
+            mirror_of: None,
         },
         OutputInfo {
             registry_name: 9,
@@ -342,6 +347,7 @@ fn every_selector_quality_survives_the_outputs_changed_event() {
             output_name: "DP-1".to_string(),
             description: "AMD Radeon PRO WX 3200".to_string(),
             selector_quality: SelectorQuality::Stable,
+            mirror_of: None,
         },
     ];
 

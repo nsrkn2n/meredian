@@ -89,6 +89,16 @@ pub mod control;
 // `--features backend-hyprland` without `dbus` still compiles.
 pub mod location;
 
+// ⚠️ `topology` is an ELEVENTH such departure (plan 06-03): OUTPUTS-5's clone-group SOURCE. A
+// top-level sibling of `core/`, NOT a member, and deliberately protocol-free (it reads
+// `hyprctl`'s JSON through `serde_json` and touches no Wayland type) so it compiles and is
+// testable in every feature combination. The load-bearing detail is the same one `outputs`
+// sets: the subprocess lives in exactly ONE implementation — `HyprctlTopology`'s constructor —
+// which the adapter never calls, so no frame path can reach it. `NoTopology` is the honest
+// default wherever the compositor's tooling is absent, and `Availability` is what keeps "I
+// found no mirrors" distinguishable from "I could not look". `src/core/` is untouched.
+pub mod topology;
+
 // ⚠️ `outputs` is a TENTH such departure (plan 06-01): OUTPUTS-2/3's pure selection chain — the
 // four-step name → description → registry-index resolution, the `SelectorQuality` gate that keeps a
 // below-v4 bind from silently claiming a name, and the event-driven fallback warning. A top-level

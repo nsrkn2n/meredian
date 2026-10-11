@@ -493,6 +493,10 @@ mod tests {
             output_name: output_name.to_string(),
             description: description.to_string(),
             selector_quality: quality,
+            // No compositor mirror report unless a test says otherwise. `None` means "not
+            // known to be mirrored" — which is the honest answer for a fixture whose author
+            // never thought about mirrors.
+            mirror_of: None,
         }
     }
 

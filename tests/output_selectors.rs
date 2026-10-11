@@ -112,6 +112,8 @@ fn output(
         output_name: output_name.to_string(),
         description: description.to_string(),
         selector_quality: quality,
+        // No mirror report unless the test says so — see the module doc on `mirror_of`.
+        mirror_of: None,
     }
 }
 
