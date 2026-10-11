@@ -147,6 +147,37 @@ real Hyprland session.
 quality, so you can check a name against what the compositor says
 (`hyprctl monitors -j` on Hyprland) rather than trust this table.
 
+### Mirrored monitors are tinted as a pair
+
+Two monitors can be made to mirror each other — Hyprland's `hyprctl monitors -j`
+reports it as `"mirrorOf": <name>` on the mirroring side. A mirrored pair shares
+**one CRTC**, so there is exactly one colour matrix to write for it and no picture
+in which half a mirror is tinted. Meredian therefore treats a mirror as a unit:
+
+- **Naming one member tints the pair.** `include = ["DP-1"]` on a pair
+  `DP-1`/`DP-2` resolves to both, and `meredian outputs` marks the monitor you did
+  not name as `by clone group` rather than pretending you selected it. This is how
+  a mirrored pair is tinted — you do not need to list both.
+- **Naming both members separately is refused.** `include = ["DP-1", "DP-2"]`
+  says the two halves are independently addressable, which no compositor can
+  honour, so `meredian run` exits **4** and names the group and both monitors —
+  *before* it writes a single pixel. That is a different error from a
+  configuration typo, and it is reported separately for that reason: the file is
+  syntactically fine.
+- **Mirroring is the compositor's report, not our guess.** Meredian reads it from
+  Hyprland's own tooling at enumeration, once, and never on the frame path. On a
+  compositor that reports no mirroring — or a host where the tooling is absent —
+  mirroring is simply **unknown**: nothing is invented, nothing is refused, and the
+  daemon says so on one line:
+
+  ```text
+  meredian: mirror validation was skipped: no compositor mirror source is available on this host, so mirroring is UNKNOWN and clone-group validation could not run. The configuration is ACCEPTED — a divergent clone request cannot be detected on a host with no mirror source, and meredian will not reject one on a guess
+  ```
+
+⚠️ **A mirrored pair both showing the tint has not been observed on real hardware.**
+This host runs niri, which mirrors nothing and advertises no colour protocol, so
+that half is a hardware test in `.planning/gsd-autonomous-needs-human.md`.
+
 ### Amendment: the `xdg_output_v1` step is deliberately absent
 
 The original Phase 6 description of this chain included a second step,

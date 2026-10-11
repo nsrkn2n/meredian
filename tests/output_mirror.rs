@@ -502,3 +502,297 @@ fn the_whole_chain_from_a_config_selection_to_a_verdict() {
         "an empty include asks for every output, which is never divergent"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The daemon-level gate — D3's decision, before the first commit
+// ---------------------------------------------------------------------------
+
+/// The daemon's gate over a valid request: the check ran, nothing was wrong, and the run may
+/// proceed.
+#[test]
+fn the_gate_accepts_a_request_that_names_one_member_of_a_clone_group() {
+    let outputs = mirrored_pair();
+    let topology = FakeTopology::mirrored("DP-1", &["DP-2"]);
+    let gate = meredian::daemon::mirror_gate(&selection(&["DP-1"], &[]), &outputs, &topology);
+    assert_eq!(gate, meredian::daemon::MirrorGate::Validated);
+    assert!(gate.is_accepted());
+    assert!(!gate.is_skipped(), "the check RAN — that is not the same as being skipped");
+    assert_eq!(gate.divergent(), None);
+}
+
+/// 🔴 **THE DIVERGENT ARM, AND THE PAYLOAD A MESSAGE NEEDS.** The gate hands back the group and
+/// every directly requested member, so the user-facing sentence can name both monitors rather
+/// than saying "two outputs conflict".
+#[test]
+fn the_gate_refuses_a_request_that_names_both_halves_of_a_clone_group() {
+    let outputs = mirrored_pair();
+    let topology = FakeTopology::mirrored("DP-1", &["DP-2"]);
+    let gate =
+        meredian::daemon::mirror_gate(&selection(&["DP-1", "DP-2"], &[]), &outputs, &topology);
+    assert_eq!(
+        gate,
+        meredian::daemon::MirrorGate::Divergent {
+            group: "DP-1".to_string(),
+            members: names_of(&["DP-1", "DP-2"])
+        }
+    );
+    assert!(!gate.is_accepted(), "this is the one arm that stops the run");
+    assert_eq!(gate.divergent(), Some(("DP-1", &names_of(&["DP-1", "DP-2"])[..])));
+}
+
+/// 🔴 **THE HONEST-ABSENCE ARM, AND IT IS THE ONE THIS HOST'S SHAPE MAKES REAL.** A source that
+/// could not read the compositor's mirrors produces `Skipped` with a reason, and the daemon
+/// ACCEPTS the configuration. Never a silent pass — the warning names what was not done — and
+/// never a fabricated rejection, because there is no group to disagree with.
+#[test]
+fn the_gate_skips_with_a_reason_when_the_source_could_not_look() {
+    let outputs = mirrored_pair();
+    let topology = FakeTopology::absent();
+    for include in [vec!["DP-1"], vec!["DP-1", "DP-2"], vec![]] {
+        let gate = meredian::daemon::mirror_gate(&selection(&include, &[]), &outputs, &topology);
+        let meredian::daemon::MirrorGate::Skipped { reason } = &gate else {
+            panic!("{include:?} must be SKIPPED, not judged: {gate:?}");
+        };
+        assert!(gate.is_accepted(), "an unavailable source accepts every request");
+        assert!(gate.is_skipped(), "…and says it skipped rather than passed");
+        assert!(!reason.is_empty(), "the reason must name why, in words a user can act on");
+    }
+
+    // …and the REAL absent implementation, so this arm is witnessed with the type production
+    // hands the adapter on a host where `hyprctl` could not be read.
+    let gate = meredian::daemon::mirror_gate(
+        &selection(&["DP-1", "DP-2"], &[]),
+        &outputs,
+        &NoTopology,
+    );
+    let meredian::daemon::MirrorGate::Skipped { reason } = &gate else {
+        panic!("NoTopology must be Skipped: {gate:?}");
+    };
+    assert!(gate.is_accepted());
+    assert!(reason.contains("UNKNOWN"), "the reason must name the mirror state as unknown: {reason}");
+}
+
+/// A source that looked and found NO mirrors is `Validated`, not `Skipped`. These are different
+/// states with different sentences, which is the whole reason `Availability` exists.
+#[test]
+fn the_gate_distinguishes_looked_and_found_nothing_from_could_not_look() {
+    let looked = HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_warm.json"));
+    let could_not = FakeTopology::absent();
+    assert!(
+        looked.availability().reported() != could_not.availability().reported(),
+        "the two states must not be confusable, or the honest-absence warning becomes impossible"
+    );
+    let outputs = three_live_outputs();
+    assert_eq!(
+        meredian::daemon::mirror_gate(&selection(&["eDP-1", "DP-1"], &[]), &outputs, &looked),
+        meredian::daemon::MirrorGate::Validated,
+        "three standalone monitors, three separate requests, nothing to refuse"
+    );
+    assert!(
+        meredian::daemon::mirror_gate(&selection(&["eDP-1", "DP-1"], &[]), &outputs, &could_not)
+            .is_skipped(),
+        "…while the unavailable source SKIPS"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The exit-4 wiring — structural, because the behavioural path cannot run here
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE ORDERING WITNESS, AND WHY IT IS A SOURCE-SHAPE CHECK.**
+///
+/// `06-CONTEXT.md` D3 requires divergence to be rejected **after enumeration and before the
+/// first tint-setting request**, and the observable contract is
+/// `meredian run --config divergent.toml; echo $?` → `4` with no tint ever applied. On THIS
+/// host that command cannot reach the gate: `run_loop`'s compositor-contact arm finds no
+/// `hyprland_ctm_control_manager_v1` (the compositor is niri) and returns 2 long before the
+/// divergence check. So the ordering is asserted structurally — the same way
+/// `tests/daemon_cli.rs` and `tests/hydration_order.rs` already assert theirs.
+///
+/// `include_str!` at compile time means the test tracks the file rather than a copy of it.
+#[test]
+fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
+    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+
+    // 1. Exactly one gate call, inside `run_loop`. A zero-count result is the shape this whole
+    //    plan exists to prevent, and a second call site would be a second place the exit could
+    //    fire from.
+    let run_loop = src
+        .split("fn run_loop(")
+        .nth(1)
+        .expect("🔴 `fn run_loop(` is missing from main.rs, so this check cannot see it at all");
+    let end = run_loop[1..].find("\n}").map(|i| i + 1).unwrap_or(run_loop.len());
+    let run_loop = &run_loop[..end];
+    let gate_calls = run_loop.matches("mirror_gate(").count();
+    assert_eq!(
+        gate_calls, 1,
+        "the D3 gate must be called EXACTLY ONCE inside `run_loop`. Found {gate_calls}.\n\n\
+         --- run_loop ---\n{run_loop}"
+    );
+
+    // 2. AFTER the backend is built — i.e. after enumeration, which is the only point at which
+    //    clone groups are knowable at all.
+    let backend_at = run_loop
+        .find("hyprland_backend_concrete")
+        .expect("🔴 the compositor-contact arm is missing from `run_loop`, so the gate's position \
+                 relative to enumeration cannot be measured");
+    let gate_at = run_loop.find("mirror_gate(").expect("🔴 the gate call is missing");
+    assert!(
+        backend_at < gate_at,
+        "D3: divergence is a TOPOLOGY-DEPENDENT error, so it can only be judged once the adapter \
+         has enumerated the live outputs. Measured offsets: backend={backend_at}, gate={gate_at}"
+    );
+
+    // 3. BEFORE the first thing that can mutate. `hydrate` contains LIFECYCLE-3's explicit
+    //    identity apply, which is the first CTM write of the run.
+    let hydrate_at = run_loop
+        .find("hydration::hydrate(")
+        .expect("🔴 the hydration call is missing from `run_loop`, so 'before the first \
+                 mutation' cannot be measured");
+    assert!(
+        gate_at < hydrate_at,
+        "D3: NO pixel may change before the exit-4 check. `hydrate` performs the explicit \
+         identity apply, so the gate must precede it. Measured offsets: gate={gate_at}, \
+         hydrate={hydrate_at}"
+    );
+
+    // 4. Nothing in between may apply either: `AppState::new` is where the daemon becomes able to
+    //    tick, and `tick` reconciles.
+    let state_at = run_loop.find("AppState::new(").expect("🔴 `AppState::new(` is missing");
+    assert!(
+        gate_at < state_at,
+        "the gate must precede the state that can start committing. gate={gate_at}, state={state_at}"
+    );
+
+    // 5. 🔴 **AND THE GATE CANNOT WRITE, WHICH IS THE OTHER HALF OF "BEFORE THE FIRST MUTATION".**
+    //    It takes `&[OutputInfo]` and `&dyn OutputTopology` and returns a value — there is no
+    //    `&mut` anywhere in its signature, so no implementation of it could touch a backend.
+    //    Asserted on the source, because that is a check a reader can do and a runtime test of
+    //    this shape cannot.
+    let gate_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"));
+    let gate_fn = gate_src
+        .split("pub fn mirror_gate(")
+        .nth(1)
+        .expect("🔴 `pub fn mirror_gate(` must exist in src/daemon.rs");
+    let gate_body_end = gate_fn[1..].find("\n}").map(|i| i + 1).unwrap_or(gate_fn.len());
+    let gate_sig = &gate_fn[..gate_body_end];
+    assert!(
+        !gate_sig.contains("&mut"),
+        "the gate must take no mutable borrow: it is a JUDGEMENT over data it cannot change, \
+         which is what makes 'no pixel changes before exit 4' structural rather than disciplined. \
+         Found `&mut` in:\n{gate_sig}"
+    );
+
+    // 6. The STATIC error class is untouched and separate. `load_and_run` is the parse-time path
+    //    and must not have learned about clone groups: a check there would need users to
+    //    hand-declare their mirror groups, which 06-CONTEXT.md D3 rejects.
+    let static_path = src
+        .split("fn load_and_run(")
+        .nth(1)
+        .expect("`fn load_and_run(` must exist");
+    let static_end =
+        static_path[1..].find("\nfn ").map(|i| i + 1).unwrap_or(static_path.len());
+    let static_path = &static_path[..static_end];
+    assert!(
+        !static_path.contains("mirror_gate"),
+        "the static exit-4 class is a PARSE-time error and must stay compositor-free:\n\
+         {static_path}"
+    );
+
+    // 7. `run_loop` still carries no literal exit code of its own: the divergence code comes
+    //    from a named mapping, exactly as every other code on this path does. This is
+    //    `tests/hydration_order.rs`'s invariant re-asserted here, because this plan is the one
+    //    that would be tempted to break it.
+    assert!(
+        !run_loop.contains("ExitCode::from("),
+        "`run_loop` must contain NO literal exit code — the divergence code comes from a mapping"
+    );
+}
+
+/// The message the divergence path prints must distinguish the two exit-4 classes. The static
+/// one says "invalid configuration"; the topology-dependent one says the outputs mirror each
+/// other and conflict. Collapsing them would send a user hunting for a typo in a file that is
+/// fine — and 06-CONTEXT.md D3 records the distinction as the whole point of having two.
+#[test]
+fn the_divergence_message_is_not_the_static_config_error_message() {
+    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+    let gate = src
+        .split("fn clone_divergence_message(")
+        .nth(1)
+        .expect("🔴 `fn clone_divergence_message(` must exist — the message owns its words there");
+    let body_end = gate[1..].find("\nfn ").map(|i| i + 1).unwrap_or(gate.len());
+    let body = &gate[..body_end];
+
+    assert!(
+        body.contains("mirror"),
+        "the topology-dependent message must name the mirror relationship: {body}"
+    );
+    assert!(
+        !body.contains("invalid configuration"),
+        "it must NOT use the static class's wording — the two errors have different remedies: \
+         {body}"
+    );
+    // …and both the group and the members are interpolated, so the message can name them.
+    for placeholder in ["group", "members"] {
+        assert!(
+            body.contains(placeholder),
+            "the message must interpolate {placeholder}: {body}"
+        );
+    }
+    // And the number is owned by a mapping, not re-derived at the call site — the same rule
+    // every other exit code on this path follows.
+    assert!(
+        src.contains("fn clone_divergence_exit_code("),
+        "the divergence exit code must be a named mapping, like `hydration_exit_code`"
+    );
+    assert!(
+        src.contains("const EXIT_DIVERGENT_CLONE: u8 = 4;"),
+        "…and the value it maps must be 4, the existing config/validation taxonomy"
+    );
+}
+
+/// 🔴 **THE BEHAVIOURAL PATH IS UNREACHABLE ON THIS HOST, AND THIS SAYS SO RATHER THAN
+/// PRETENDING.** The real binary cannot reach the gate here: `meredian run` exits 2 at the
+/// compositor-contact arm before the divergence check. A test that asserted exit 4 would fail
+/// on this host, and a test that asserted "not 4" would prove nothing. What IS worth pinning is
+/// the half that is testable here — that the SEEMINGLY divergent file is not rejected at PARSE
+/// time — because that is what makes the exit *topology-dependent* rather than syntactic.
+#[test]
+fn the_real_binary_cannot_reach_the_gate_on_a_host_with_no_ctm_protocol() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("divergent-mirror.toml");
+    // The shape that WOULD diverge on real Hyprland: both halves of a mirror named separately.
+    std::fs::write(&path, "[outputs]\ninclude = [\"DP-1\", \"DP-2\"]\n").expect("write config");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+        .arg("run")
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .expect("spawn meredian run");
+    let code = out.status.code();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    // The file is VALID, so the static exit-4 class must not fire. This is the falsifiable half:
+    // if a future change moved the clone check into config parsing, this goes red.
+    assert_ne!(
+        code,
+        Some(4),
+        "a divergent clone request must NOT be rejected at PARSE time — that would need users to \
+         hand-declare their mirror groups. stderr:\n{stderr}"
+    );
+    // …and on this host it stops at the capability gate instead, which is WHERE the
+    // topology-dependent check would have begun.
+    assert_eq!(
+        code,
+        Some(2),
+        "on niri there is no CTM protocol, so `run` exits 2 before it can enumerate. \
+         stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot tint"),
+        "and the reason it stops must be the capability verdict, not the mirror check:\n{stderr}"
+    );
+}

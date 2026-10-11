@@ -102,9 +102,10 @@ use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use chrono::{DateTime, Duration, Utc};
 
-use crate::backend::{AdapterError, CtmBackend};
+use crate::backend::{AdapterError, CtmBackend, OutputInfo};
 use crate::config::SelectionSet;
 use crate::outputs::{self, OutputWarning, ResolvedSet, WarningTarget};
+use crate::topology::{validate_no_divergent_clones, Availability, Divergence, OutputTopology};
 use crate::{notify, privacy, startup_fade};
 use crate::control::{self, Override, Verb};
 use crate::location;
@@ -675,6 +676,85 @@ fn publish_fade_boundary(state: &mut AppState) {
     // `ControlReady` doc), a no-op transition, or a no-dbus build. `edge` is consumed above.
     #[cfg(not(feature = "dbus"))]
     let _ = edge;
+}
+
+// ---------------------------------------------------------------------------
+// 06-03 / OUTPUTS-5 — D3's pre-mutation gate, as one decision before the first commit
+// ---------------------------------------------------------------------------
+
+/// What the clone-consistency check decided, and what the daemon must therefore do.
+///
+/// 🔴 **THE THREE ARMS ARE THREE DIFFERENT USER-FACING OUTCOMES, AND FOLDING ANY TWO OF THEM IS
+/// THE FAILURE THIS PLAN EXISTS TO PREVENT.**
+///
+/// | Arm | What it means | What the daemon does |
+/// |---|---|---|
+/// | [`Validated`](Self::Validated) | the source was read and no group carries two requested members | run |
+/// | [`Skipped`](Self::Skipped) | the source could not read the compositor's mirrors | run, **with a warning** |
+/// | [`Divergent`](Self::Divergent) | one clone group carries more than one directly requested member | exit 4, **before any tint** |
+///
+/// [`Skipped`](Self::Skipped) is the arm that makes 06-CONTEXT.md D4 real: a host with no
+/// `hyprctl` — niri, sway, GNOME, KDE, a container — is **accepted**, never silently passed
+/// (the warning says the check did not run) and never rejected on a fabricated group (there is
+/// no group to disagree with).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirrorGate {
+    Validated,
+    Skipped { reason: String },
+    Divergent { group: String, members: Vec<String> },
+}
+
+impl MirrorGate {
+    /// Whether the request may proceed.
+    pub fn is_accepted(&self) -> bool {
+        !matches!(self, Self::Divergent { .. })
+    }
+
+    /// Whether the check was skipped rather than run.
+    pub fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
+    }
+
+    /// The group and its members, when the request is divergent.
+    pub fn divergent(&self) -> Option<(&str, &[String])> {
+        match self {
+            Self::Divergent { group, members } => Some((group, members)),
+            _ => None,
+        }
+    }
+}
+
+/// Run D3's gate over the selection, the live output list and the injected topology.
+///
+/// # WHY IT IS A FUNCTION OF THREE THINGS AND NOT OF THE STATE
+///
+/// It is called before `AppState` exists — `merge_loop` calls it after the backend is built and
+/// before hydration, which is the only position that satisfies "enumeration completes, then
+/// validate, then mutate". So it takes exactly what it needs and holds nothing, which also makes
+/// it a pure judgement a test can drive with an injected topology and no compositor.
+///
+/// # THE ORDER OF THE TWO CHECKS IS LOAD-BEARING
+///
+/// Availability is asked FIRST, and a source that could not look short-circuits to
+/// [`MirrorGate::Skipped`] without ever consulting the group map. That is deliberate: an
+/// unavailable source has an EMPTY map, so running the divergence check anyway would return
+/// `Divergence::None` and produce the confident "validation passed" of a check that never ran —
+/// which is a silent pass by another name.
+pub fn mirror_gate(
+    selection: &SelectionSet,
+    outputs: &[OutputInfo],
+    topology: &dyn OutputTopology,
+) -> MirrorGate {
+    match topology.availability() {
+        Availability::Absent { reason } => MirrorGate::Skipped { reason },
+        Availability::Reported => match validate_no_divergent_clones(
+            &outputs::requested_names(selection, outputs),
+            topology,
+        ) {
+            Divergence::None => MirrorGate::Validated,
+            Divergence::Divergent { group, members } => MirrorGate::Divergent { group, members },
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -312,6 +312,49 @@ fn zone_failure_exit_code(e: &meredian::timezone::ZoneError) -> ExitCode {
     ExitCode::from(meredian::timezone::zone_exit_code(e))
 }
 
+/// The user-facing sentence for a divergent clone request.
+///
+/// 🔴 **WHY THIS IS ITS OWN FUNCTION, AND WHY ITS WORDING MUST DIFFER FROM THE STATIC CLASS.** A
+/// user who reads "invalid configuration in /tmp/divergent-mirror.toml" hunts for a typo in a
+/// file that is *syntactically perfect* — and 06-CONTEXT.md D3 records the two-class
+/// distinction as the whole point of having two. So this sentence names the mirror relationship,
+/// the group, and both monitors, and says the compositor cannot differ them.
+///
+/// Grouped into ONE format call so the three interpolated values cannot be reordered
+/// independently, and so a test can assert the wording by reading this function rather than by
+/// capturing stderr — the same reason `outputs::message` exists.
+fn clone_divergence_message(group: &str, members: &[String]) -> String {
+    format!(
+        "outputs {} mirror each other (clone group {group}) and cannot differ, so this request \
+         is refused: a clone group shares one CRTC, and there is exactly one colour matrix to \
+         write for it. Select ONE member of the group and meredian will tint the whole group",
+        members.join(" and ")
+    )
+}
+
+/// THE exit code for a divergent clone request.
+///
+/// A SEPARATE mapping from [`hydration_exit_code`] and [`zone_failure_exit_code`] because this
+/// is a THIRD class: the daemon has already talked to the compositor (it had to, to enumerate)
+/// but has not yet written anything. It reuses `4` — the established "this configuration will
+/// not work" number, which OUTPUTS-5 and `06-CONTEXT.md` D3 both name — and it exists as a
+/// function so `run_loop` carries no literal exit code of its own, exactly as the two mappings
+/// above established.
+fn clone_divergence_exit_code() -> ExitCode {
+    ExitCode::from(EXIT_DIVERGENT_CLONE)
+}
+
+/// 🔴 **THE 06-03 EXIT-CODE CONTRACT.** `4`, reusing the existing config/validation taxonomy
+/// (`src/main.rs`'s exit-code block above names it for `config::exit_code_for`), because the
+/// two classes fail for the same reason from the user's point of view: the configuration will
+/// not work here.
+///
+/// ⚠️ The number is NOT re-derived from `config::exit_code_for`: that function takes a
+/// `ConfigError`, and a divergent clone request is a TOPOLOGY-DEPENDENT verdict, not a parse
+/// failure. Routing it through `ConfigError` would make the static class and this one the same
+/// type, which is exactly the conflation this separation exists to prevent.
+const EXIT_DIVERGENT_CLONE: u8 = 4;
+
 fn load_and_run_from_defaults() -> ExitCode {
     let cfg = built_in_config();
     if let Some(code) = refuse_or_exit(&detect::ProcEnvironment, &detect::ProcTree) {
@@ -428,7 +471,18 @@ fn run_reset(args: &[std::ffi::OsString]) -> ExitCode {
 /// found it. This is the second instance of that shape in this file, so it is stated again here.
 #[cfg(feature = "backend-hyprland")]
 fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandBackend> {
-    meredian::adapters::hyprland::HyprlandBackend::connect().ok()
+    // 🔴 06-03 / OUTPUTS-5: the clone-group SOURCE is injected HERE, at enumeration, and
+    // nowhere else. `HyprctlTopology`'s constructor is the only place in the whole crate that
+    // runs `hyprctl`, and it runs ONCE — behind this call — before the value is moved into the
+    // adapter and erased to `Box<dyn CtmBackend>`. From then on the adapter only READS the
+    // resulting map, so no 20 Hz tick and no fade step can ever spawn a process.
+    //
+    // On this host the constructor degrades to an empty map plus a warning, because niri has no
+    // `hyprctl` at all. That is the honest answer and it is what makes the honest-absence arm of
+    // the gate the one this machine actually exercises.
+    meredian::adapters::hyprland::HyprlandBackend::connect()
+        .ok()
+        .map(|b| b.with_topology(Box::new(meredian::topology::HyprctlTopology::new())))
 }
 
 /// No Hyprland adapter is compiled in, so there is no concrete type to return. `None` in BOTH the
@@ -621,6 +675,47 @@ fn run_loop(
             detail: "the Hyprland CTM protocol is not in this compositor's registry".into(),
         });
     };
+
+    // 🔴 06-03 / OUTPUTS-5 — **D3's PRE-MUTATION GATE, AND ITS POSITION IS THE REQUIREMENT.**
+    //
+    // 06-CONTEXT.md D3 distinguishes the daemon's TWO exit-4 classes, and both are fail-fast:
+    //
+    //   * **STATIC** — bad TOML, unknown key — exits *before compositor contact*, in
+    //     `load_and_run` above, and it is untouched here.
+    //   * **TOPOLOGY-DEPENDENT** — a divergent clone request — can only be judged *after* the
+    //     adapter has enumerated the live outputs, and must fire *before the first
+    //     tint-setting request*. Clone-group membership is not a property of the configuration;
+    //     requiring users to hand-declare mirror groups is what D3 explicitly rejected.
+    //
+    // So the order here is structural, not stylistic: the backend build above IS the
+    // enumeration, the gate below is the validation, and `hydrate` (which contains
+    // LIFECYCLE-3's explicit identity apply) is the first mutation. **NO pixel changes before
+    // exit 4** — that is the invariant, and it follows from where this block sits rather than
+    // from anything disciplining the code below it.
+    //
+    // The three arms of the gate are three different user-facing outcomes, and the arm that
+    // matters most on THIS host is the middle one: niri advertises no `mirrorOf` data at all,
+    // so the honest answer is "validation was skipped, the configuration is accepted" —
+    // never a silent pass and never a fabricated rejection.
+    match meredian::daemon::mirror_gate(
+        &selection,
+        meredian::backend::CtmBackend::outputs(&backend),
+        backend.topology(),
+    ) {
+        meredian::daemon::MirrorGate::Validated => {}
+        meredian::daemon::MirrorGate::Skipped { reason } => {
+            eprintln!(
+                "meredian: mirror validation was skipped: {reason}. The configuration is ACCEPTED \
+                 — a divergent clone request cannot be detected on a host with no mirror source, \
+                 and meredian will not reject one on a guess"
+            );
+        }
+        meredian::daemon::MirrorGate::Divergent { group, members } => {
+            eprintln!("meredian: {}", clone_divergence_message(&group, &members));
+            return clone_divergence_exit_code();
+        }
+    }
+
     let fade_duration = chrono::Duration::seconds(cfg.fade.duration_secs as i64);
 
     // HYDRATION, then the loop. The order is `hydrate`'s, not this function's: `hydrate` emits the six

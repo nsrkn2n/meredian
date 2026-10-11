@@ -843,6 +843,110 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
+    // 06-03 / OUTPUTS-5: the injected clone-group source
+    // ---------------------------------------------------------------------------
+
+    /// 🔴 **THE ADAPTER'S DEFAULT IS AN ABSENT SOURCE, AND THAT IS THE HONEST DEFAULT.** Before
+    /// `src/main.rs` injects `HyprctlTopology` — and in every build that never injects anything,
+    /// including the below-v4 harness session — the adapter reports `mirror_of: None` for every
+    /// output. An incompatible alternative would be a default that guesses at mirrors from
+    /// geometry or from a shared model string, and a fabricated clone group is worse than no
+    /// group: it makes `validate_no_divergent_clones` reject a configuration that was fine.
+    #[test]
+    fn hyland_the_default_topology_is_absent_and_fills_no_group() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
+        let be = adapter_over(&fx);
+        let mut sources: Vec<Option<String>> = be.outputs().iter().map(|o| o.mirror_of.clone()).collect();
+        assert_eq!(sources.len(), 2, "both fixture outputs are live");
+        sources.dedup();
+        assert_eq!(
+            sources,
+            vec![None],
+            "an uninjected adapter must claim no mirror relationship at all: {:?}",
+            be.outputs().iter().map(|o| &o.mirror_of).collect::<Vec<_>>()
+        );
+        assert!(
+            !be.topology().availability().reported(),
+            "…and it must SAY it never looked, so a call site can warn instead of passing silently"
+        );
+        fx.stop();
+    }
+
+    /// 🔴 **THE INJECTION SEAM, DRIVEN ON A REAL SESSION.** A topology handed in through
+    /// `with_topology` reaches `rebuild_info` and lands in `CtmBackend::outputs()` — the one
+    /// value a consumer reads. Without the immediate rebuild this test would need a second
+    /// `&mut self` entry point to notice the injection, which is exactly the shape where a
+    /// "populated" claim can sit one call away from being false.
+    ///
+    /// ⚠️ **THE FIXTURE CANNOT PRODUCE DISTINCT CONNECTOR NAMES, AND THAT IS RECORDED RATHER
+    /// THAN WORKED AROUND.** `FakeCompositor` sends the literal `MEREDIAN-FAKE-0` as every
+    /// `wl_output` v4 name (its `output_names` argument is a COUNT, not a list — measured at
+    /// `src/protocol/harness.rs:198`), so both live outputs are addressed by the same key here.
+    /// That makes this a witness that the injected value REACHES the published list for every
+    /// live output, and that both members of the group carry the SAME identifier — which is the
+    /// half the divergence judgement actually depends on. Distinct connector names are
+    /// `tests/output_mirror.rs`'s hand-built fixtures, and real names are a human-only item.
+    #[test]
+    fn hyland_with_topology_populates_mirror_of_for_every_live_output() {
+        use crate::topology::OutputTopology;
+
+        /// A fixed map, so the test never reaches `hyprctl`. NOT the production source: the
+        /// point is that ANY `OutputTopology` a caller can satisfy reaches the published list.
+        struct Fixed(BTreeMap<String, String>);
+        impl OutputTopology for Fixed {
+            fn clone_group(&self, name: &str) -> Option<String> {
+                self.0.get(name).cloned()
+            }
+            fn availability(&self) -> crate::topology::Availability {
+                crate::topology::Availability::Reported
+            }
+        }
+
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
+        let be = adapter_over(&fx);
+        // What the fixture actually answers, measured rather than assumed.
+        let published_name = &be.outputs()[0].output_name;
+        assert_eq!(be.outputs().len(), 2, "the fixture's two live outputs");
+        assert_eq!(
+            be.outputs()[1].output_name, *published_name,
+            "the fixture names both outputs identically — the constraint recorded above"
+        );
+
+        let mut groups = BTreeMap::new();
+        groups.insert(published_name.clone(), "MEREDIAN-CLONE-GROUP".to_string());
+        let be = be.with_topology(Box::new(Fixed(groups)));
+
+        // Immediately, with no `&mut self` entry point in between.
+        let published: Vec<Option<&str>> = be
+            .outputs()
+            .iter()
+            .map(|o| o.mirror_of.as_deref())
+            .collect();
+        assert_eq!(
+            published,
+            vec![Some("MEREDIAN-CLONE-GROUP"), Some("MEREDIAN-CLONE-GROUP")],
+            "EVERY live output carries the group, and both carry the SAME identifier — that is \
+             what makes a request naming both halves of a mirror visible to the judge. A \
+             populated field on one output and `None` on the other is the shape where a clone \
+             group silently becomes a single-member set"
+        );
+        assert!(be.topology().availability().reported());
+        fx.stop();
+    }
+
+    /// The topology is exposed to a caller that already owns the concrete type, so
+    /// `src/main.rs`'s pre-mutation gate asks the SAME source the adapter used rather than
+    /// reading `hyprctl` a second time and risking a second opinion.
+    #[test]
+    fn hyland_topology_is_exposed_as_a_trait_object() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
+        let be = adapter_over(&fx);
+        assert!(!be.topology().availability().reported(), "the default, before injection");
+        assert_eq!(be.topology().clone_group("DP-1"), None);
+        fx.stop();
+    }
+
+    // ---------------------------------------------------------------------------
     // Phase 3 / plan 03-03: the three accessors, and WHY they carry their own tests.
     //
     // M18 measured that replacing `connection()`'s body with a FRESH dial turns **zero** of this
