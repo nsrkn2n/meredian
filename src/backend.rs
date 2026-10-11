@@ -339,6 +339,36 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// 🔴 PHASE 6 (plan 06-01) — the compile-level assertion over the output-identity vocabulary.
+    ///
+    /// The array literal below **is** the assertion: removing or renaming a `SelectorQuality`
+    /// variant stops this file compiling, and `src/outputs.rs`'s exhaustive match over the same
+    /// three variants stops compiling with it. That matters because `SelectorQuality` is what
+    /// decides whether a name may be selected *at all* — a fourth tier added without a decision in
+    /// both places would silently fall back to whatever the wildcard said, which is precisely the
+    /// failure an exhaustive match exists to make impossible.
+    ///
+    /// The pairwise comparison is the runtime half: two variants that were somehow made equal
+    /// would make the quality report indistinguishable from stable, and nothing else would notice.
+    #[test]
+    fn selector_quality_has_exactly_three_variants_and_all_three_are_distinct() {
+        let all = [SelectorQuality::Stable, SelectorQuality::BestEffort, SelectorQuality::Index];
+        assert_eq!(all.len(), 3, "Q-7's three tiers are the whole vocabulary");
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(
+                    i == j,
+                    a == b,
+                    "variant {i} and variant {j} compared equal: {a:?} == {b:?}"
+                );
+            }
+        }
+        // And they do not collapse under Copy, which is how every adapter hands them around.
+        let copied = SelectorQuality::Index;
+        assert_eq!(copied, SelectorQuality::Index);
+        assert_ne!(copied, SelectorQuality::Stable);
+    }
+
     /// One quantum of s24.8. Every round-trip error bound in this file is expressed in it.
     const LSB: f64 = 1.0 / 256.0;
 

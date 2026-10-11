@@ -808,7 +808,7 @@ mod tests {
     /// spell the trait. Measured: `no method named 'as_fd' found for struct Connection`.
     #[test]
     fn hyland_connection_is_the_retained_one_and_not_a_second_dial() {
-        let fx = FakeCompositor::start(2, &["DP-1"]);
+        let fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut backend = adapter_over(&fx);
 
         let handed_out = backend.connection();
@@ -838,7 +838,7 @@ mod tests {
     /// connection would mean a second dispatch state, and events delivered to neither.
     #[test]
     fn hyland_take_queue_moves_it_exactly_once() {
-        let fx = FakeCompositor::start(2, &["DP-1"]);
+        let fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut backend = adapter_over(&fx);
         // PRESENT, proven by DISPATCHING through the handle rather than by inspecting it.
         // ⚠️ `QueueHandle<State>` has NO derives at all — measured: it is neither `PartialEq`
@@ -876,7 +876,7 @@ mod tests {
     /// then move.
     #[test]
     fn hyland_queue_handle_is_usable_before_the_queue_is_moved() {
-        let fx = FakeCompositor::start(2, &["DP-1"]);
+        let fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut backend = adapter_over(&fx);
         // `pump` goes through the very queue `queue_handle()` names, so a successful round trip is
         // the liveness signal for the pair. See the take test for why the handle is not compared.
@@ -929,7 +929,7 @@ mod tests {
     /// N writes, then **exactly one** commit, in that order — asserted as a sequence.
     #[test]
     fn hyland_a_frame_sends_n_writes_then_exactly_one_commit() {
-        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2", "HDMI-A-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2", "HDMI-A-1"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&warm()).expect("apply one warm frame");
@@ -986,7 +986,7 @@ mod tests {
     /// test. Hence the **asymmetric** frame below, whose nine distinct values fix the order.
     #[test]
     fn hyland_matrix_is_row_major_with_output_first() {
-        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&warm()).expect("apply one warm frame");
@@ -1044,7 +1044,7 @@ mod tests {
     /// compile, and "fixing" it back in is a two-second mistake.
     #[test]
     fn hyland_destroy_takes_no_arguments() {
-        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&warm()).expect("apply before the reset");
@@ -1072,7 +1072,7 @@ mod tests {
     /// both sides at once.
     #[test]
     fn s24_8_warm_tint_survives_the_real_protocol() {
-        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&warm()).expect("apply the warm frame");
@@ -1095,7 +1095,7 @@ mod tests {
     /// Identity must survive the wire bit-exactly — not approximately.
     #[test]
     fn s24_8_identity_reaches_the_wire_exactly_unchanged() {
-        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&linear(Mat3::IDENTITY)).expect("apply an identity frame");
@@ -1120,7 +1120,7 @@ mod tests {
     /// live in the adapter instead of being assumed of every caller.
     #[test]
     fn hyland_never_sends_a_negative_coefficient() {
-        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
         let mut be = adapter_over(&fx);
 
         let hostile = Mat3 {
@@ -1151,7 +1151,7 @@ mod tests {
     /// Every commit writes EVERY live output — counted, repeated, and for the identity case.
     #[test]
     fn hyland_every_commit_writes_every_live_output() {
-        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2", "HDMI-A-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2", "HDMI-A-1"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&warm()).expect("frame 1");
@@ -1199,7 +1199,7 @@ mod tests {
     /// The one-line delegation from the arm to `remove_output` is covered by the same test.
     #[test]
     fn hyland_a_removed_output_stops_being_written_on_the_next_frame() {
-        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2", "HDMI-A-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2", "HDMI-A-1"]);
         let mut be = adapter_over(&fx);
 
         be.apply(&warm()).expect("frame 1");
@@ -1243,7 +1243,7 @@ mod tests {
     /// No live outputs means `Absent`, and — the part that is easy to get wrong — **no commit**.
     #[test]
     fn hyland_with_no_outputs_is_absent_and_commits_nothing() {
-        let mut fx = FakeCompositor::start(2, &[]);
+        let mut fx = FakeCompositor::start(2, 4, &[]);
         let mut be = adapter_over(&fx);
 
         assert_eq!(be.probe(), ProbeResult::Absent, "no wl_output means nothing to tint — not a failure");
@@ -1298,7 +1298,7 @@ mod tests {
     /// `blocked` becomes a `Conflict` that NAMES the conflict, and then the adapter stops writing.
     #[test]
     fn hyland_blocked_event_becomes_a_conflict() {
-        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
 
         {
@@ -1374,7 +1374,7 @@ mod tests {
     /// one pins the negotiated version, that one pins the refusal.
     #[test]
     fn hyland_binds_at_version_two_so_blocked_is_observable() {
-        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let be = adapter_over(&fx);
 
         assert_eq!(
@@ -1396,7 +1396,7 @@ mod tests {
     /// Refusing turns a permanent silent failure into an actionable error at startup.
     #[test]
     fn hyland_refuses_a_v1_manager() {
-        let mut fx = FakeCompositor::start(1, &["DP-1"]);
+        let mut fx = FakeCompositor::start(1, 4, &["DP-1"]);
         let conn = Connection::from_socket(fx.client_socket()).expect("Connection::from_socket");
 
         let detail = match HyprlandBackend::from_connection(conn) {
@@ -1423,7 +1423,7 @@ mod tests {
     /// point, and it is why `ColorDomain` travels on the matrix at all.
     #[test]
     fn hyland_a_gamma_encoded_frame_is_refused_never_reinterpreted() {
-        let mut fx = FakeCompositor::start(2, &["DP-1"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut be = adapter_over(&fx);
 
         let gamma = Frame {
@@ -1453,7 +1453,7 @@ mod tests {
     /// `probe` and `outputs` describe what the bind actually established.
     #[test]
     fn hyland_probe_is_present_and_names_every_output() {
-        let mut fx = FakeCompositor::start(2, &["DP-1", "DP-2"]);
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
         let mut be = adapter_over(&fx);
 
         assert_eq!(be.probe(), ProbeResult::Present);

@@ -175,22 +175,32 @@ impl wayland_server::Dispatch<srv::HyprlandCtmControlManagerV1, (), SrvState> fo
 // Server side: wl_output, so a client has something real to address
 // ---------------------------------------------------------------------------
 
-impl GlobalDispatch<swl_output::WlOutput, (), SrvState> for SrvState {
+impl GlobalDispatch<swl_output::WlOutput, u32, SrvState> for SrvState {
     fn bind(
         _state: &mut SrvState,
         _handle: &DisplayHandle,
         _client: &Client,
         new_output: New<swl_output::WlOutput>,
-        _global_data: &(),
+        // The GLOBAL data carries the version the global was advertised at, which is the only
+        // thing that decides which events may legally be sent on the resource the client made.
+        // It cannot be read back off the resource: a client is free to bind at a LOWER version,
+        // and `min(advertised, 4)` is exactly what the adapter does.
+        advertised: &u32,
         data_init: &mut DataInit<'_, SrvState>,
     ) {
         let output = data_init.init(new_output, ());
         // v4's identity events, so a client's `OutputInfo` is buildable from this fixture.
-        // Both are `since=4`, which is exactly why the global is advertised at version 4 and
-        // the client must bind version 4 — see the module doc.
-        output.name("MEREDIAN-FAKE-0".to_string());
-        output.description("meredian Q-17 fake output".to_string());
-        output.done();
+        // Both are `since=4`, so they are sent ONLY when the global was advertised at 4 — a v3
+        // session must deliver neither, which is what makes `SelectorQuality::Index` observable
+        // at all. `done` is `since=2`, so a v1 global gets nothing at all rather than an illegal
+        // event.
+        if *advertised >= 4 {
+            output.name("MEREDIAN-FAKE-0".to_string());
+            output.description("meredian Q-17 fake output".to_string());
+        }
+        if *advertised >= 2 {
+            output.done();
+        }
     }
 }
 
@@ -295,19 +305,33 @@ pub struct FakeCompositor {
 }
 
 impl FakeCompositor {
-    /// Advertise the CTM manager at version `ctm_version`, plus one `wl_output` at v4 per
-    /// entry in `output_names`, and return the fixture.
+    /// Advertise the CTM manager at version `ctm_version`, plus one `wl_output` per entry in
+    /// `output_names` advertised at `advertised_version` (1..=4), and return the fixture.
+    ///
+    /// `advertised_version` exists so a **below-v4** session can be driven: below 4 the `name` and
+    /// `description` events do not exist, so every `OutputInfo` the adapter builds from the session
+    /// is `SelectorQuality::Index` — which is phase 06-01's substitute for a compositor that still
+    /// advertises `wl_output` v3 (this host's niri, and the fixture, both advertise v4).
     ///
     /// Panics rather than returning a `Result`: every failure here is a bug in the fixture
     /// itself, never a condition a test should have to handle.
-    pub fn start(ctm_version: u32, output_names: &[&str]) -> Self {
+    pub fn start(ctm_version: u32, advertised_version: u32, output_names: &[&str]) -> Self {
         assert!(output_names.len() <= 8, "the fake compositor advertises at most 8 outputs");
+        assert!(
+            (1..=4).contains(&advertised_version),
+            "wl_output only exists at versions 1..=4; {advertised_version} is not a version"
+        );
 
         let mut display: Display<SrvState> = Display::new().expect("Display::new (no compositor needed)");
         let mut handle = display.handle();
         handle.create_global::<SrvState, srv::HyprlandCtmControlManagerV1, ()>(ctm_version, ());
         for _ in output_names {
-            handle.create_global::<SrvState, swl_output::WlOutput, ()>(4, ());
+            // The advertised version is the GLOBAL DATA too, so the bind above knows which events
+            // it may legally send to the resource the client is about to make.
+            handle.create_global::<SrvState, swl_output::WlOutput, u32>(
+                advertised_version,
+                advertised_version,
+            );
         }
 
         let (client_end, server_end) = UnixStream::pair().expect("UnixStream::pair");
@@ -419,7 +443,7 @@ fn wl_output_globals(globals: &wayland_client::globals::GlobalList) -> Vec<u32> 
 ///   * the **one-`commit`** proof — exactly one `Commit` follows N `Set`s.
 #[test]
 fn q17_harness_client_speaks_the_real_protocol() {
-    let mut fake = FakeCompositor::start(2, &["FAKE-0"]);
+    let mut fake = FakeCompositor::start(2, 4, &["FAKE-0"]);
     let conn = Connection::from_socket(fake.client_socket()).expect("Connection::from_socket");
 
     // `find_manager` returns the registry NAME too; `GlobalList::bind` locates the global by
@@ -514,7 +538,7 @@ fn q17_harness_client_speaks_the_real_protocol() {
 /// ignored by the compositor, which is the same silent-failure class as P-1.
 #[test]
 fn q17_harness_blocked_reaches_the_second_binder() {
-    let mut fake = FakeCompositor::start(2, &[]);
+    let mut fake = FakeCompositor::start(2, 4, &[]);
     let conn = Connection::from_socket(fake.client_socket()).expect("Connection::from_socket");
 
     let (globals, mut queue) = registry_queue_init::<CliState>(&conn).expect("registry_queue_init");
@@ -569,7 +593,7 @@ fn q17_harness_blocked_reaches_the_second_binder() {
 /// from and which only exist at `wl_output` v4.
 #[test]
 fn q17_harness_advertises_wl_output_v4_identity_events() {
-    let mut fake = FakeCompositor::start(2, &["FAKE-A"]);
+    let mut fake = FakeCompositor::start(2, 4, &["FAKE-A"]);
     let conn = Connection::from_socket(fake.client_socket()).expect("Connection::from_socket");
     let (globals, mut queue) = registry_queue_init::<CliState>(&conn).expect("registry_queue_init");
     let outputs = wl_output_globals(&globals);
@@ -597,13 +621,72 @@ fn q17_harness_advertises_wl_output_v4_identity_events() {
     fake.stop();
 }
 
+/// PHASE 6 (plan 06-01) — the SAME fixture advertising `wl_output` **below v4**, which is the only
+/// offline way to reach `SelectorQuality::Index`.
+///
+/// 🔴 Why this test exists at all: niri, Hyprland, and this fixture's own default all bind at v4,
+/// so before `FakeCompositor::start` took `advertised_version` there was NO way to drive the
+/// adapter down a session in which `name`/`description` cannot arrive — and a path no test can
+/// reach is a path no test can watch stop working.
+///
+/// The assertions are the two halves of the claim: the bound proxy reports the lower version, and
+/// **neither** identity event arrives. Together they are why `OutputInfo::selector_quality`
+/// becomes `Index`, which is what `src/outputs.rs` gates name matching on.
+#[test]
+fn q17_harness_below_v4_delivers_neither_identity_event() {
+    let mut fake = FakeCompositor::start(2, 3, &["FAKE-B"]);
+    let conn = Connection::from_socket(fake.client_socket()).expect("Connection::from_socket");
+    let (globals, mut queue) = registry_queue_init::<CliState>(&conn).expect("registry_queue_init");
+    let outputs = wl_output_globals(&globals);
+    assert_eq!(outputs.len(), 1);
+
+    let mut state = CliState::default();
+    // Bind at 3, which is the most the global advertises. Asking for 4 here would panic: the proxy
+    // maximum is the advertised version, and exceeding it is a panic rather than a fallback.
+    let output = globals
+        .registry()
+        .bind::<wl_output::WlOutput, u32, CliState>(outputs[0], 3, &queue.handle(), outputs[0]);
+    assert_eq!(
+        output.version(),
+        3,
+        "a composite advertising v3 must hand back a v3 proxy, and no higher"
+    );
+    queue.roundtrip(&mut state).expect("roundtrip on the below-v4 session");
+
+    assert!(
+        state.output_names.is_empty(),
+        "name is since=4: it cannot arrive on a v3 session, so an empty name is the honest state"
+    );
+    assert!(
+        state.output_descriptions.is_empty(),
+        "description is since=4 too — its absence is what SelectorQuality::Index records"
+    );
+
+    drop(conn);
+    drop(queue);
+    fake.stop();
+}
+
+/// The advertised-version bound is a real panic, not a silent clamp.
+///
+/// A fixture that accepted `advertised_version = 5` would advertise a version `wl_output` does not
+/// have and the client bind would then ask for it — a panic at a distance, in a test that looks
+/// unrelated. Asserted here so the guard is witnessed rather than assumed.
+#[test]
+fn q17_harness_rejects_a_wl_output_version_outside_one_to_four() {
+    let caught = std::panic::catch_unwind(|| {
+        FakeCompositor::start(2, 5, &["NEVER"]);
+    });
+    assert!(caught.is_err(), "advertising wl_output at 5 must panic, not clamp");
+}
+
 /// A v1 bind must be REJECTED by the fixture's own admission logic, because a manager bound
 /// below v2 can never receive `blocked` and would therefore be silently blocked forever.
 ///
 /// This is the assertion that stops someone "fixing" the `2..=2` range down to `1..=2`.
 #[test]
 fn q17_harness_a_v1_manager_is_not_silently_accepted() {
-    let mut fake = FakeCompositor::start(2, &[]);
+    let mut fake = FakeCompositor::start(2, 4, &[]);
     let conn = Connection::from_socket(fake.client_socket()).expect("Connection::from_socket");
     let (globals, _queue) = registry_queue_init::<CliState>(&conn).expect("registry_queue_init");
 
