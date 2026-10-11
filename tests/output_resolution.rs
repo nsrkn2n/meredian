@@ -16,7 +16,8 @@
 //! reachable in production is `tests/protocol_below_v4.rs`, which drives the real adapter over a
 //! real wire.
 
-use meredian::backend::{OutputInfo, SelectorQuality};
+use meredian::adapters::fake::{FakeBackend, FakeOutput};
+use meredian::backend::{BackendEvent, CtmBackend, OutputInfo, SelectorQuality};
 use meredian::outputs::{resolve_selector, Resolution, OutputWarning, WarningTarget};
 
 // ---------------------------------------------------------------------------
@@ -301,4 +302,80 @@ fn the_warning_is_silent_when_the_selector_resolved() {
     assert!(!warning.is_active());
     // And with no live outputs there is nothing to fall back TO.
     assert!(!warning.note(WarningTarget::Startup, Some("DP-1"), 0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// The quality reaches a CONSUMER, not just this test's fixtures
+// ---------------------------------------------------------------------------
+
+/// OUTPUTS-2's end-to-end half: a selector quality published on the event stream arrives at the
+/// consumer intact, for all three tiers.
+///
+/// ⚠️ SCOPED HONESTLY. The wire-level derivation of the quality is witnessed in
+/// `tests/protocol_below_v4.rs`, which drives the real Hyprland adapter over a real session. What
+/// this test adds is the *transport*: `BackendEvent::OutputsChanged(Vec<OutputInfo>)` carries the
+/// value a consumer will read, and the chain answers a payload that came off that channel exactly as
+/// it answers a hand-built one. `FakeBackend` cannot produce an `Index` output itself (its fixtures
+/// are all `Stable`, by design — see `src/adapters/fake.rs`), so the payload here is constructed
+/// directly; the claim being witnessed is that nothing between the adapter's derivation and the
+/// consumer launders it.
+#[test]
+fn every_selector_quality_survives_the_outputs_changed_event() {
+    let published = vec![
+        OutputInfo {
+            registry_name: 7,
+            bound_version: 3,
+            output_name: String::new(),
+            description: String::new(),
+            selector_quality: SelectorQuality::Index,
+        },
+        OutputInfo {
+            registry_name: 8,
+            bound_version: 4,
+            output_name: "HDMI-A-1".to_string(),
+            description: String::new(),
+            selector_quality: SelectorQuality::BestEffort,
+        },
+        OutputInfo {
+            registry_name: 9,
+            bound_version: 4,
+            output_name: "DP-1".to_string(),
+            description: "AMD Radeon PRO WX 3200".to_string(),
+            selector_quality: SelectorQuality::Stable,
+        },
+    ];
+
+    let mut backend = FakeBackend::new(vec![FakeOutput { id: 7, mirror_of: None }]);
+    backend.push_event(BackendEvent::OutputsChanged(published.clone()));
+    let events = backend.events();
+    let received = match events.try_recv() {
+        Ok(BackendEvent::OutputsChanged(v)) => v,
+        other => panic!("expected OutputsChanged, got {other:?}"),
+    };
+
+    assert_eq!(
+        received, published,
+        "the payload must arrive byte-for-byte: no tier is dropped or substituted on the way"
+    );
+    let qualities: Vec<SelectorQuality> = received.iter().map(|o| o.selector_quality).collect();
+    assert_eq!(
+        qualities,
+        vec![SelectorQuality::Index, SelectorQuality::BestEffort, SelectorQuality::Stable],
+        "a consumer can read the quality of EVERY live output"
+    );
+
+    // And the chain treats the transported payload exactly as it treats a fixture.
+    assert_eq!(
+        resolve_selector("HDMI-A-1", &received).map(|r| (r.registry_name, r.resolution, r.quality)),
+        Some((8, Resolution::ByName, SelectorQuality::BestEffort))
+    );
+    assert_eq!(
+        resolve_selector("DP-1", &received).map(|r| r.resolution),
+        Some(Resolution::ByName)
+    );
+    assert_eq!(
+        resolve_selector("7", &received).map(|r| (r.registry_name, r.resolution)),
+        Some((7, Resolution::ByIndex)),
+        "the Index output answers only by its registry name, off the event payload too"
+    );
 }
