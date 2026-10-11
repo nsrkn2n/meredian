@@ -17,11 +17,80 @@
 //! tinted — is recorded in `06-02-SUMMARY.md` rather than claimed here. What is provable offline
 //! is the POLICY: what the daemon WOULD select, in what order, with what warning.
 
-use meredian::backend::{OutputInfo, SelectorQuality};
+use std::sync::mpsc::channel;
+
+use meredian::backend::{
+    AdapterError, BackendEvent, CtmBackend, OutputInfo, ProbeResult, SelectorQuality,
+};
 use meredian::config::SelectionSet;
+use meredian::core::engine::{Engine, Frame};
+use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
+use meredian::daemon::{self, AppState};
 use meredian::outputs::{
     resolve_set, OutputWarning, Resolution, WarningTarget,
 };
+
+// ---------------------------------------------------------------------------
+// A backend the test can swap in, so the topology changes under a live AppState
+// ---------------------------------------------------------------------------
+
+/// The minimum `CtmBackend` this file needs: a fixed output list and a count of applies.
+///
+/// 🔴 **WHY NOT `FakeBackend`.** `FakeBackend::add_output` takes `&mut self`, and `AppState` owns
+/// its backend as `Box<dyn CtmBackend>` — so once it is boxed there is no way back to the concrete
+/// type, and the topology cannot change. What a test CAN do is replace the boxed trait object
+/// wholesale, because `AppState::backend` is a `pub` field by design. This stub exists so that
+/// replacement is cheap; it records no commits because nothing here reads them.
+struct StubBackend {
+    outputs: Vec<OutputInfo>,
+    events_tx: std::sync::mpsc::Sender<BackendEvent>,
+    events_rx: Option<std::sync::mpsc::Receiver<BackendEvent>>,
+}
+
+impl StubBackend {
+    fn new(outputs: Vec<OutputInfo>) -> Self {
+        let (events_tx, events_rx) = channel();
+        Self { outputs, events_tx, events_rx: Some(events_rx) }
+    }
+}
+
+impl CtmBackend for StubBackend {
+    fn probe(&mut self) -> ProbeResult {
+        ProbeResult::Absent
+    }
+    fn outputs(&self) -> &[OutputInfo] {
+        &self.outputs
+    }
+    fn apply(&mut self, _frame: &Frame) -> Result<(), AdapterError> {
+        Ok(())
+    }
+    fn events(&mut self) -> std::sync::mpsc::Receiver<BackendEvent> {
+        self.events_rx.take().unwrap_or_else(|| {
+            let (tx, rx) = channel();
+            self.events_tx = tx;
+            rx
+        })
+    }
+    fn verify(&mut self, _probe: &Frame) -> bool {
+        false
+    }
+}
+
+fn core_config() -> CoreConfig {
+    CoreConfig {
+        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
+        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        schedule: ScheduleConfig {
+            mode: ScheduleMode::Manual,
+            on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
+            off: chrono::NaiveTime::from_hms_opt(6, 0, 0).expect("06:00"),
+        },
+    }
+}
+
+fn state_with(outputs: Vec<OutputInfo>) -> AppState {
+    AppState::new(Engine::new(core_config()), Box::new(StubBackend::new(outputs)), chrono::Duration::seconds(1800))
+}
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -397,4 +466,299 @@ fn a_mirrored_pair_sharing_a_description_is_two_distinct_outputs() {
         WarningTarget::Startup,
     );
     assert_eq!(names(&both), vec![8, 9], "two names, two monitors, in ascending order");
+}
+
+// ---------------------------------------------------------------------------
+// The WORDED claim, pinned against the behaviour
+// ---------------------------------------------------------------------------
+
+/// 🔴 **OUTPUTS-1's "stated explicitly in the config documentation" half, AND THE REPOSITORY'S OWN
+/// TRAP: DOCS AND BEHAVIOUR DRIFTING APART.**
+///
+/// A `grep` that measures the documentation is worthless if it measures the wrong thing — this
+/// project has recorded "a heading satisfied the scope assertion while the body sentence was
+/// corrupted" (see `.planning/STATE.md`'s 05-05 campaign). So this witness does the two halves in
+/// ONE test and makes them depend on each other:
+///
+/// 1. the README contains the sentence, asserted as a substring of the FILE and not as a shape;
+/// 2. the behaviour the sentence describes is asserted from the SAME literals the sentence uses,
+///    so a doc edit that survives must still be a true statement about the code.
+///
+/// The claim, verbatim, is: **an empty `include` selects every output** — and it never means "no
+/// output". Both halves of that sentence are pinned, because a doc that dropped "never means" would
+/// be a sentence that stops preventing the footgun while still reading plausibly.
+#[test]
+fn the_docs_state_the_empty_include_rule_in_words_a_user_can_check() {
+    let readme = include_str!("../README.md");
+
+    // ---- Half 1: the sentence is in the shipped documentation.
+    assert!(
+        readme.contains("An empty `include` selects every output"),
+        "the README must state the empty-include rule in a form a user can verify; the exact \
+         sentence is what `meredian check-config` prints and what this test asserts"
+    );
+    assert!(
+        readme.contains("never means \"no output\""),
+        "…and it must state that an empty include NEVER means 'no output' — that is the footgun"
+    );
+    // The `[outputs]` table itself is documented, with both keys.
+    for needle in ["[outputs]", "include = [", "exclude = ["] {
+        assert!(
+            readme.contains(needle),
+            "the README must document the [outputs] surface ({needle:?})"
+        );
+    }
+    // And the fallback rule, which is OUTPUTS-4's own headline.
+    assert!(
+        readme.contains("An unknown name warns loudly and falls back to all outputs"),
+        "OUTPUTS-4's rule must be in the docs too: an unknown name warns and falls back to all"
+    );
+
+    // ---- Half 2: the behaviour the sentence describes, from the SAME literals.
+    //
+    // The empty include — including the absent-table form the README calls "the same thing as an
+    // empty one" — resolves to EVERY live output, never to none.
+    let outputs = three_live_outputs();
+    for doc in ["", "[outputs]\n", "[outputs]\ninclude = []\n"] {
+        let loaded = meredian::config::parse_str_full(doc, std::path::Path::new("<test>"))
+            .unwrap_or_else(|e| panic!("{doc:?} must load: {e}"));
+        assert!(
+            loaded.outputs.is_all(),
+            "the docs say an absent table and an empty one are the same configuration; {doc:?} \
+             must therefore select every output"
+        );
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &loaded.outputs,
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![2, 3, 4], "{doc:?} must resolve to every live output");
+        assert!(!set.fell_back_to_all);
+        assert!(!warning.is_active());
+    }
+
+    // …and the documented "everything except that one" form, which is the sentence's own companion
+    // rule: an empty include WITH an exclude is every output minus the excluded name.
+    let mut warning = OutputWarning::new();
+    let minus_one = resolve_set(
+        &selection(&[], &["eDP-1"]),
+        &outputs,
+        &mut warning,
+        WarningTarget::Startup,
+    );
+    assert_eq!(
+        names(&minus_one),
+        vec![3, 4],
+        "`exclude` on its own means everything except that one — not everything"
+    );
+    assert!(!minus_one.fell_back_to_all, "subtracting one output is not a fallback");
+
+    // …and the unknown-name half of the sentence, so the two documented rules are both true here
+    // rather than one being asserted and the other merely claimed.
+    let mut warning = OutputWarning::new();
+    let set = resolve_set(
+        &selection(&["DP-99"], &[]),
+        &outputs,
+        &mut warning,
+        WarningTarget::Startup,
+    );
+    assert_eq!(names(&set), vec![2, 3, 4]);
+    assert!(set.fell_back_to_all);
+    assert!(warning.is_active(), "the documented warning must actually fire");
+}
+
+/// The same claim, witnessed through the REAL BINARY: `meredian check-config` prints the
+/// empty-include sentence on a report surface that needs no compositor. An exit code cannot say
+/// WHAT was selected, so the sentence is the artefact — and it is asserted as a substring of the
+/// process's own stdout rather than through the library.
+#[test]
+fn check_config_reports_the_empty_include_rule_on_stdout() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[outputs]\ninclude = []\n").expect("write config");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+        .arg("check-config")
+        .arg(&path)
+        .output()
+        .expect("spawn meredian");
+    assert!(out.status.success(), "an empty include is valid: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("is valid"),
+        "the report must still say the file is valid: {stdout}"
+    );
+    assert!(
+        stdout.contains("every output is selected"),
+        "the report must state the empty-include rule on a surface a user can run: {stdout}"
+    );
+    assert!(
+        stdout.contains("never means \"no output\""),
+        "…including the footgun it refuses: {stdout}"
+    );
+
+    // …and a named selection reports what it parsed, so the report is not a constant string.
+    let named = dir.path().join("named.toml");
+    std::fs::write(&named, "[outputs]\ninclude = [\"eDP-1\", \"DP-1\"]\nexclude = [\"HDMI-A-1\"]\n")
+        .expect("write config");
+    let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
+        .arg("check-config")
+        .arg(&named)
+        .output()
+        .expect("spawn meredian");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("include [eDP-1, DP-1]") && stdout.contains("exclude [HDMI-A-1]"),
+        "a named selection must report the names it parsed, trimmed and deduplicated: {stdout}"
+    );
+    assert!(
+        !stdout.contains("every output is selected"),
+        "and the empty-include sentence must NOT appear for a non-empty include: {stdout}"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// The wiring: the selection reaches the daemon, and a topology change re-resolves it
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE PLAN'S OWN TASK 3, AND ITS OBSERVER.** "Wire `SelectionSet` from config through to
+/// selection" is a plumbing claim, and this repository's own rule is that a plumbing claim with no
+/// observer is indistinguishable from a plumbing claim that is false (STATE.md's "[Method] instance
+/// #15"). So this file drives the daemon directly: build a state, hand it a selection the way
+/// `src/main.rs` does, and read the resolved set back out.
+#[test]
+fn the_selection_reaches_the_daemon_as_a_plain_value() {
+    let state = state_with(three_live_outputs());
+    // The default `new()` seeded: an empty include, every output, nothing wrong.
+    assert!(state.output_selection.is_all(), "`AppState::new` seeds the default");
+    assert_eq!(state.resolved_outputs.outputs.len(), 3);
+    assert!(!state.resolved_outputs.fell_back_to_all);
+    assert!(!state.output_warning.is_active());
+
+    // The builder `src/main.rs` calls. ONE call, plain value, no channel and no lock.
+    let state = state.with_output_selection(selection(&["HDMI-A-1"], &[]));
+    assert_eq!(
+        state.resolved_outputs.outputs.len(),
+        1,
+        "the selection must be resolved BEFORE the loop dispatches anything"
+    );
+    assert_eq!(state.resolved_outputs.outputs[0].registry_name, 3);
+    assert_eq!(state.resolved_outputs.outputs[0].resolution, Resolution::ByName);
+    assert_eq!(state.output_selection.include, vec!["HDMI-A-1".to_string()]);
+    assert!(!state.output_warning.is_active(), "a name that resolves warns about nothing");
+}
+
+/// 🔴 **A HOTPLUG RE-RESOLVES RATHER THAN KEEPING A STALE SET.** The selected monitor leaves, so the
+/// selection resolves to nothing — and the answer must be every REMAINING output plus a warning, not
+/// an empty set and not the previous answer. This is the case that must never be missed: it is the
+/// difference between a hotplugged-in monitor being tinted and being left neutral.
+#[test]
+fn a_topology_change_re_resolves_the_selection_instead_of_keeping_a_stale_set() {
+    let mut state = state_with(three_live_outputs()).with_output_selection(selection(&["DP-1"], &[]));
+    assert_eq!(state.resolved_outputs.outputs.len(), 1, "DP-1 is selected");
+    assert!(!state.resolved_outputs.fell_back_to_all);
+    assert!(!state.output_warning.is_active());
+
+    // The monitor unplugs. A test replaces the boxed backend rather than reaching into it, which
+    // is the only route a `Box<dyn CtmBackend>` leaves open — `AppState::backend` is `pub` for
+    // exactly this kind of construction.
+    state.backend = Box::new(StubBackend::new(vec![
+        output(2, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Stable),
+        output(3, "HDMI-A-1", "Dell U2723QE 27\"", SelectorQuality::Stable),
+    ]));
+    assert!(
+        state.outputs_changed(),
+        "the live set differs from the one the resolved set was computed against"
+    );
+
+    state.reselect(WarningTarget::ResolvedSetChanged);
+    assert!(
+        state.resolved_outputs.fell_back_to_all,
+        "the selected monitor is gone, so this is a fallback — not an empty set and not a stale one"
+    );
+    assert_eq!(
+        state.resolved_outputs.outputs.len(),
+        2,
+        "the fallback is every SURVIVING output, so nothing is left neutral"
+    );
+    assert_eq!(state.resolved_outputs.unmatched, vec!["DP-1".to_string()]);
+    assert!(state.output_warning.is_active(), "and the daemon says so");
+}
+
+/// The same event through `tick`, which is the path production actually takes: the loop's fade-tick
+/// callback is the only place that can observe the backend. `tick` reads no clock and adds no
+/// clock read, so this is a pure re-resolution driven by the live list.
+#[test]
+fn tick_re_resolves_when_the_topology_changes_under_it() {
+    let mut state = state_with(three_live_outputs()).with_output_selection(selection(&["DP-1"], &[]));
+    let sample = meredian::daemon::sample_now(state.engine.snapshot().offset);
+    // No change yet, so nothing re-resolves and nothing warns.
+    let outcome = daemon::tick(&mut state, sample);
+    assert!(outcome.committed.is_ok());
+    assert_eq!(state.resolved_outputs.outputs.len(), 1, "still just DP-1");
+    assert!(!state.output_warning.is_active());
+    assert!(!state.outputs_changed(), "and the guard sees the sets as equal");
+
+    // A second monitor appears. The selection still names DP-1, which survives, so the answer is
+    // unchanged — but the live set moved, so `outputs_changed` is true and `tick` re-resolves.
+    state.backend = Box::new(StubBackend::new({
+        let mut outputs = three_live_outputs();
+        outputs.push(output(5, "DP-2", "Dell U2723QE 27\"", SelectorQuality::Stable));
+        outputs
+    }));
+    let outcome = daemon::tick(&mut state, sample);
+    assert!(outcome.committed.is_ok());
+    assert_eq!(state.resolved_outputs.outputs.len(), 1, "DP-1 is still the selected one");
+    assert!(!state.resolved_outputs.fell_back_to_all, "and it still resolves, so no fallback");
+    assert!(
+        !state.output_warning.is_active(),
+        "a new monitor arriving must not warn when the selection still resolves"
+    );
+    assert!(
+        !state.outputs_changed(),
+        "after the re-resolution the live set and the resolved names agree again"
+    );
+}
+
+/// A monitor arriving that the selection names is the OUTPUTS-7 case: it joins the resolved set on
+/// the next tick, immediately, without a restart.
+#[test]
+fn a_newly_plugged_named_monitor_joins_the_resolved_set_on_the_next_tick() {
+    let mut state =
+        state_with(three_live_outputs()).with_output_selection(selection(&["DP-1", "DP-2"], &[]));
+    assert_eq!(state.resolved_outputs.outputs.len(), 1, "only DP-1 is live");
+
+    state.backend = Box::new(StubBackend::new({
+        let mut outputs = three_live_outputs();
+        outputs.push(output(5, "DP-2", "Dell U2723QE 27\"", SelectorQuality::Stable));
+        outputs
+    }));
+    let sample = meredian::daemon::sample_now(state.engine.snapshot().offset);
+    let outcome = daemon::tick(&mut state, sample);
+    assert!(outcome.committed.is_ok());
+    let names: Vec<u32> = state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
+    assert_eq!(names, vec![4, 5], "DP-2 is now live and now selected, ascending");
+    assert!(!state.resolved_outputs.fell_back_to_all);
+    assert!(!state.output_warning.is_active());
+}
+
+/// The default — no `[outputs]` table at all — is every output, on every tick, and never a
+/// fallback. This is the configuration the overwhelming majority of users run, so its quietness is
+/// part of the contract rather than an accident of the empty vector.
+#[test]
+fn the_default_selection_is_every_output_and_is_quiet() {
+    let mut state = state_with(three_live_outputs());
+    let sample = meredian::daemon::sample_now(state.engine.snapshot().offset);
+    for _ in 0..3 {
+        let outcome = daemon::tick(&mut state, sample);
+        assert!(outcome.committed.is_ok());
+    }
+    assert_eq!(state.resolved_outputs.outputs.len(), 3);
+    assert!(!state.resolved_outputs.fell_back_to_all);
+    assert!(!state.output_warning.is_active(), "nothing went wrong, so nothing is said");
 }

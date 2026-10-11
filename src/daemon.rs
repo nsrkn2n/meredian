@@ -103,6 +103,8 @@ use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::backend::{AdapterError, CtmBackend};
+use crate::config::SelectionSet;
+use crate::outputs::{self, OutputWarning, ResolvedSet, WarningTarget};
 use crate::{notify, privacy, startup_fade};
 use crate::control::{self, Override, Verb};
 use crate::location;
@@ -275,6 +277,44 @@ pub struct AppState {
     /// is not dead code there. Gating it would make the whole `publish_fade_boundary` call sites
     /// cfg'd and the boundary logic untested in exactly the configuration that must still compile.
     pub last_fade: crate::core::fade::FadeState,
+
+    /// 🔴 **06-02 / OUTPUTS-1: THE USER'S SELECTION, AS THE CONFIG FILE VALIDATED IT.**
+    ///
+    /// A plain owned `SelectionSet`, never a lock and never a second channel: LIFECYCLE-1 forbids
+    /// interior mutability anywhere near `AppState`, and `tests/daemon_lifecycle.rs` counts the
+    /// forbidden constructors BY NAME. One writer (whoever builds this state, through
+    /// [`AppState::with_output_selection`]) and one reader (the same loop thread, on every
+    /// re-resolution) is not shared state, so it needs none.
+    pub output_selection: SelectionSet,
+
+    /// 🔴 **06-02 / OUTPUTS-1: WHAT THE SELECTION RESOLVED TO AGAINST THE LIVE OUTPUT LIST.**
+    ///
+    /// The answer travels WITH the question. A daemon that stored only the selection would have to
+    /// re-derive "did that name resolve?" from a compositor it cannot ask twice, and a daemon that
+    /// cached only the answer would hold a stale set after a hotplug — which is why this is
+    /// recomputed by [`AppState::reselect`] rather than carried across a topology change.
+    pub resolved_outputs: ResolvedSet,
+
+    /// 🔴 **06-02 / OUTPUTS-4: THE FALLBACK-WARNING STATE MACHINE, OWNED BY THE LOOP.**
+    ///
+    /// One latch, one remembered set. `reselect` feeds it one EVENT per call, never one per frame,
+    /// so a warning cannot meet journald's rate limiting and disappear — 06-CONTEXT D2, and
+    /// `src/outputs.rs` carries the full argument.
+    pub output_warning: OutputWarning,
+
+    /// 🔴 **06-02: THE LIVE REGISTRY NAMES THE CURRENT RESOLVED SET WAS COMPUTED AGAINST.**
+    ///
+    /// A plain `Vec<u32>`, owned by the loop, written in exactly one place
+    /// ([`AppState::reselect`]). It exists because the resolved set cannot answer "did the topology
+    /// change?" on its own: a selection that names ONE of three outputs holds one name and is NOT
+    /// stale, while the same one name against a live set of two IS. Comparing the live list against
+    /// the RESOLVED list would report a change on every tick of every non-empty selection — which
+    /// would re-resolve (and allocate) 20 times a second to learn nothing.
+    ///
+    /// ⚠️ Names, not counts and not identities: a count would miss a swap, and storing whole
+    /// `OutputInfo`s would duplicate the adapter's data on the loop's own heap for a question one
+    /// `u32` per output answers.
+    pub outputs_snapshot: Vec<u32>,
 }
 
 impl AppState {
@@ -288,6 +328,21 @@ impl AppState {
         // `(anchor, to, progress_at)` and reads NO clock: `Engine::new` has never been handed a
         // sample, so `last_utc` is the engine's own default and the answer is `Idle`.
         let last_fade = engine.snapshot().fade;
+        // 🔴 **06-02: THE SELECTION IS RESOLVED HERE, BEFORE THE STATE EXISTS, SO THE STATE IS
+        // NEVER IN A "NOT RESOLVED YET" LIE.** `backend` is passed in already enumerated —
+        // `hydrate` walked it before `run_loop` builds this — so the first resolution is against
+        // the real live list rather than an empty placeholder. It runs with the DEFAULT selection
+        // (`SelectionSet::all()`, an empty include), which is the quiet case: the warning machine
+        // is called with `resolved == total` and stands down without printing. The real selection
+        // arrives through `with_output_selection` and re-resolves immediately.
+        let mut output_warning = OutputWarning::new();
+        let resolved_outputs = outputs::resolve_set(
+            &SelectionSet::all(),
+            backend.outputs(),
+            &mut output_warning,
+            WarningTarget::Startup,
+        );
+        let outputs_snapshot = backend.outputs().iter().map(|o| o.registry_name).collect();
         AppState {
             engine,
             backend,
@@ -317,7 +372,76 @@ impl AppState {
             #[cfg(feature = "dbus")]
             control_conn: None,
             last_fade,
+            // 06-02 / OUTPUTS-1: the default selection and the resolution computed above. A file
+            // with no `[outputs]` table produces exactly this, so `AppState::new` behaves like the
+            // no-config-file case rather than like a special one.
+            output_selection: SelectionSet::all(),
+            resolved_outputs,
+            output_warning,
+            outputs_snapshot,
         }
+    }
+
+    /// Supply the config's `[outputs]` selection, and re-resolve it against the live output list.
+    ///
+    /// 🔴 **A BUILDER, NOT A SETTER, AND THE ITERATION IS IMMEDIATE.** `meredian run` builds the
+    /// state during hydration — before the loop dispatches anything — so the first tick already
+    /// holds the selection the user wrote rather than the default `new()` seeded. Waiting for the
+    /// first tick would mean one iteration that tints against the WRONG selection.
+    ///
+    /// ⚠️ **THIS IS WHERE THE SELECTION ENTERS THE DAEMON, AND IT ENTERS AS A PLAIN VALUE.** It is
+    /// not a second channel, not shared state, and not a lock: `src/main.rs` resolves it from the
+    /// file it already read (`config::Loaded::outputs`) and hands it across on the way to the loop,
+    /// exactly as `[location]`'s tier inputs already travel. The ONE inward `calloop` channel is
+    /// untouched — `tests/location_thread.rs` still counts it at exactly one.
+    pub fn with_output_selection(mut self, selection: SelectionSet) -> Self {
+        self.output_selection = selection;
+        self.reselect(WarningTarget::Startup);
+        self
+    }
+
+    /// Re-resolve the selection against the backend's live output list, and note the outcome.
+    ///
+    /// THE ONE PLACE the selection is resolved at runtime, and the one writer of
+    /// `resolved_outputs`: both entry points — [`AppState::with_output_selection`] at startup and
+    /// [`tick`] on a topology change — funnel through here, so there is one spelling of the rule.
+    ///
+    /// It reads the backend directly rather than taking a `&[OutputInfo]` parameter because the
+    /// three borrows (`&self.output_selection`, `self.backend.outputs()`,
+    /// `&mut self.output_warning`) are DISJOINT FIELDS of one struct, which the borrow checker
+    /// accepts — and a `.to_vec()` snapshot here would allocate a `String` per output per call for
+    /// no reader.
+    pub fn reselect(&mut self, target: WarningTarget) {
+        self.resolved_outputs = outputs::resolve_set(
+            &self.output_selection,
+            self.backend.outputs(),
+            &mut self.output_warning,
+            target,
+        );
+        self.outputs_snapshot = self.backend.outputs().iter().map(|o| o.registry_name).collect();
+    }
+
+    /// Whether the live output set differs from the one the current resolved set was computed
+    /// against — i.e. whether a `BackendEvent::OutputsChanged` WOULD have fired.
+    ///
+    /// 🔴 **THIS IS THE DAEMON-SIDE STAND-IN FOR `BackendEvent::OutputsChanged`, AND THE
+    /// SUBSTITUTION IS MEASURED RATHER THAN CHOSEN.** Nothing in `src/` produces that event: the
+    /// real adapter sends only `Conflict` (`src/adapters/hyprland.rs:185`), and
+    /// `FakeBackend::push_event` is a test seam. The daemon also pumps no adapter event stream at
+    /// all — `.events()` has exactly one caller in `src/`, in `src/adapters/probe.rs`, which is a
+    /// reporting path and not the loop. So waiting for the event would be waiting for a signal that
+    /// never arrives, and answering it would need either a SECOND inward channel (forbidden —
+    /// `tests/location_thread.rs` counts the constructor at one) or a new source type this plan
+    /// does not own.
+    ///
+    /// What IS available is 06-CONTEXT D7's own rule — "every commit enumerates all live outputs
+    /// every frame; no caching of the output set across commits" — so the comparison is the honest
+    /// one: the live registry names against the ones the resolution used. It is EXACT rather than
+    /// conservative, so a selection that names one of three outputs does not report a change on
+    /// every tick, and `reselect` runs on a real topology change and at no other time.
+    pub fn outputs_changed(&self) -> bool {
+        let live = self.backend.outputs().iter().map(|o| o.registry_name);
+        !live.eq(self.outputs_snapshot.iter().copied())
     }
 
     /// Supply the manager destroyer. Without one, shutdown reports "nothing to destroy", which is the
@@ -567,6 +691,24 @@ fn publish_fade_boundary(state: &mut AppState) {
 /// `sample` is read ONCE by the caller and threaded through unchanged, so the shadow fade and the
 /// engine can never observe different instants.
 pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
+    // 0. 🔴 06-02 / OUTPUTS-1: REFRESH THE SELECTION BEFORE ANYTHING READS IT.
+    //
+    //    A hotplug changes which outputs exist, so the selection that was right 50 ms ago may now
+    //    resolve to nothing — and a selection that resolves to nothing must fall back to ALL with
+    //    a warning rather than leave the new monitor neutral. That is why this is STEP ZERO and
+    //    not an afterthought: the resolved set is an input to everything below.
+    //
+    //    ⚠️ GUARDED, NOT UNCONDITIONAL. `reselect` is called only when the live set actually
+    //    differs, because the fallback warning is EVENT-DRIVEN (06-CONTEXT D2). The guard also
+    //    keeps the common case at one allocation-free comparison instead of a resolve.
+    //
+    //    ⚠️ IT READS NO CLOCK. `daemon_lifecycle` asserts `tick` contains no clock read at all,
+    //    and this step reads only the backend's own output list — which is precisely the "enumerate
+    //    every frame, cache nothing" rule that makes the comparison possible.
+    if state.outputs_changed() {
+        state.reselect(WarningTarget::ResolvedSetChanged);
+    }
+
     // 1. Sample-driven notices first, so a wake skew or offset change is recorded before anything
     //    else reads the schedule.
     let out: Output = state.engine.handle(Input::FadeTick { observed: sample });

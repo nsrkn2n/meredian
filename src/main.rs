@@ -147,6 +147,10 @@ fn load_and_run(path: &std::path::Path) -> ExitCode {
     // 🔴 05-04: `load_full`, not `load`. The frozen `core::CoreConfig` carries the schedule mode but
     // not `[location]`'s coordinates, so `run_loop` needs the section itself — and reading the file
     // twice to get it would be a second chance for the two reads to disagree.
+    //
+    // 🔴 06-02: the SAME `Full` read also carries OUTPUTS-1's `[outputs]` selection, for the same
+    // reason and through the same field: `CoreConfig` is frozen and has no `[outputs]` section, so
+    // the selection travels beside it rather than being re-parsed downstream.
     let loaded = match config::load_full(path) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -168,6 +172,7 @@ fn load_and_run(path: &std::path::Path) -> ExitCode {
     run_loop(
         loaded.config,
         meredian::location::StartupInputs::from_loaded(&loaded.config, &loaded.location),
+        loaded.outputs,
     )
 }
 
@@ -314,9 +319,13 @@ fn load_and_run_from_defaults() -> ExitCode {
     }
     // 05-04: the same tier inputs with the `[location]` section ABSENT — no coordinates, and the
     // requirement's own 50 km / 100 km thresholds. `hydrate` is untouched.
+    //
+    // 🔴 06-02: and no `[outputs]` table either, so the DEFAULT selection — an empty include,
+    // which selects every output. Same value an empty table produces, for the same reason.
     run_loop(
         cfg,
         meredian::location::StartupInputs::from_core_config(&cfg),
+        meredian::config::SelectionSet::all(),
     )
 }
 
@@ -535,6 +544,11 @@ fn desktop_file_advisory(id: &str, search_dirs: Vec<PathBuf>) {
 fn run_loop(
     cfg: meredian::core::CoreConfig,
     startup: meredian::location::StartupInputs,
+    // 🔴 06-02 / OUTPUTS-1: the config's `[outputs]` selection, carried beside the tier inputs
+    // because `CoreConfig` is frozen and holds no such section. It is handed to the daemon as a
+    // PLAIN VALUE through `with_output_selection` — no second channel, no shared state — and the
+    // daemon re-resolves it against the live output list rather than trusting a snapshot.
+    selection: meredian::config::SelectionSet,
 ) -> ExitCode {
     // ---- P-18: the GeoClue2 `.desktop` discoverability advisory, FIRST on this path.
     //
@@ -649,7 +663,13 @@ fn run_loop(
         hydrated.engine,
         Box::new(backend),
         fade_duration,
-    );
+    )
+    // 🔴 06-02 / OUTPUTS-1 — the selection enters HERE, as a plain value, and the state
+    // re-resolves it against the live output list immediately. `AppState::new` already resolved
+    // the DEFAULT (an empty include, every output), so this is the one place the user's
+    // `[outputs]` table reaches the daemon — and it is not a new channel, not shared state and
+    // not a lock. The ONE inward `calloop` channel is untouched.
+    .with_output_selection(selection);
     state.reconciler = hydrated.reconciler;
 
     // ---- ROADMAP CRITERION 5: reconstruct the in-fade state a RESTARTED daemon must resume from,
@@ -712,9 +732,14 @@ fn main() -> ExitCode {
             }
             Some(p) => {
                 let path = PathBuf::from(p);
-                match config::load(&path) {
-                    Ok(_) => {
+                match config::load_full(&path) {
+                    Ok(loaded) => {
                         println!("meredian: {} is valid", path.display());
+                        // 🔴 06-02 / OUTPUTS-1: the selection, in words a user can check without a
+                        // compositor. `load_full` rather than `load` because the validated
+                        // `[outputs]` vocabulary is what the daemon consumes, and printing what
+                        // the daemon will use is the only version of this line that cannot lie.
+                        println!("{}", selection_report(&loaded.outputs));
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
@@ -762,8 +787,44 @@ fn main() -> ExitCode {
 }
 
 // ---------------------------------------------------------------------------
-// `meredian probe`
+// 06-02 / OUTPUTS-1 — the `[outputs]` selection, reported by `check-config`
 // ---------------------------------------------------------------------------
+
+/// The `[outputs]` line `check-config` prints below "is valid".
+///
+/// 🔴 **WHY THIS EXISTS AT ALL: the requirement says the empty-include rule must be visible on a
+/// surface a user can run, and this is the only report surface that needs no compositor.**
+/// `meredian probe` reads no configuration file at all (measured — it binds globals and reads
+/// `hyprctl`), so the worded claim lives here beside the file that carries it, and in the README
+/// beside the chain that consumes it. `meredian outputs` (plan 06-05) is where the RESOLVED set
+/// will be reported per output; this is where the SELECTION is reported.
+///
+/// The empty-include wording is the requirement's own: an empty include selects every output, and
+/// it never means "no output". Saying so here is what makes the rule checkable rather than merely
+/// documented — and `tests/output_selectors.rs` pins this sentence against the behaviour, because
+/// a doc that drifts from the code is the trap this repository has recorded more than once.
+fn selection_report(selection: &meredian::config::SelectionSet) -> String {
+    let list = |names: &[String]| {
+        if names.is_empty() {
+            "(none)".to_string()
+        } else {
+            format!("[{}]", names.join(", "))
+        }
+    };
+    if selection.is_all() {
+        format!(
+            "meredian: [outputs] include is empty, so every output is selected — and an empty \
+             include never means \"no output\"; exclude {}",
+            list(&selection.exclude)
+        )
+    } else {
+        format!(
+            "meredian: [outputs] include {} ; exclude {}",
+            list(&selection.include),
+            list(&selection.exclude)
+        )
+    }
+}
 
 /// Is there a Wayland environment to talk to at all?
 ///

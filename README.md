@@ -93,6 +93,56 @@ selector), and it latches until the selector resolves. A per-frame warning would
 meet journald's rate limiting and *disappear* — taking with it the one line that
 would have told you why nothing got tinted.
 
+## Selecting Outputs
+
+Which monitors get tinted is decided by the `[outputs]` table. It is optional, and
+an absent table means the same thing as an empty one.
+
+```toml
+[outputs]
+include = ["DP-1", "HDMI-A-1"]   # the outputs to tint
+exclude = ["eDP-1"]              # the outputs to leave alone
+```
+
+- **An empty `include` selects every output** — and it never means "no output". A
+  file with no `[outputs]` table at all, an empty `[outputs]`, and
+  `include = []` are the same configuration, and all three tint everything. The
+  reading where an empty list means *nothing* is the one footgun this table
+  refuses: it would leave every monitor neutral with no error and no warning.
+- **An unknown name warns loudly and falls back to all outputs.** It does not
+  error and it does not silently tint nothing: the daemon prints the warning
+  above, keeps printing it whenever the resolved set changes, and tints every
+  output until the name resolves.
+- **`exclude` subtracts** from whatever `include` selected, and it is the only way
+  to name an output *without* selecting it — so `exclude` on its own means
+  "everything except that one". An `exclude` entry that matches nothing is
+  ignored rather than reported, because a monitor that is not plugged in right
+  now is the normal case.
+- **The result is reported in ascending registry-name order**, the same order the
+  compositor enumerates outputs in, so two runs on the same topology select the
+  identical set and a report is diffable.
+
+Each entry goes through the same resolution chain above, so `exclude = ["Dell
+U2723QE 27\""]` works and so does `exclude = ["3"]` — and the step that answered
+is reported, so a match by description or by registry index is visible rather
+than laundered into a name. `meredian check-config` prints the selection it
+parsed, without needing a compositor:
+
+```console
+$ meredian check-config config.toml
+meredian: config.toml is valid
+meredian: [outputs] include is empty, so every output is selected — and an empty include never means "no output"; exclude (none)
+```
+
+⚠️ **The per-output write path is not in this milestone.** `CtmBackend::apply`
+takes one matrix for *every* live output, because Hyprland's `destroy`/`commit`
+cycle resets any output a frame does not set (BACKEND-6) — so a selection is
+resolved, reported and re-resolved on every topology change by this build, and
+restricting which outputs a frame is written to needs a per-output seam on that
+trait. Plan 06-05's `meredian outputs` is where the resolved set is reported per
+output; confirming a *named* monitor tints while its clone group does not needs a
+real Hyprland session.
+
 `meredian outputs` reports which step each output resolved by and its selector
 quality, so you can check a name against what the compositor says
 (`hyprctl monitors -j` on Hyprland) rather than trust this table.
