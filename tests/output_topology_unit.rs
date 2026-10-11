@@ -23,54 +23,14 @@
 //! failing constructor ([`absent_when_the_program_cannot_be_run`]) points at a program name
 //! that cannot exist, so it proves the degradation rather than the success path.
 
-use std::collections::BTreeMap;
-
 use meredian::topology::{
     Availability, Divergence, HyprctlTopology, NoTopology, OutputTopology, TopologyError,
     MONITORS_ARGS, NO_TOPOLOGY_REASON,
 };
 
-// ---------------------------------------------------------------------------
-// A fake source, so a caller can be driven with no subprocess
-// ---------------------------------------------------------------------------
-
-/// Fixed groups, no subprocess. The trait's PUBLIC surface, implemented by a test's own type —
-/// which is also the proof that a caller in a different crate can inject one.
-struct FakeTopology {
-    groups: BTreeMap<String, String>,
-    reported: bool,
-}
-
-impl FakeTopology {
-    fn mirrored(source: &str, members: &[&str]) -> Self {
-        let mut groups = BTreeMap::new();
-        // The root is a member of its own group — the rule `groups_from` implements and the one
-        // a hand-built fake has to reproduce honestly, or it models a different topology.
-        groups.insert(source.to_string(), source.to_string());
-        for member in members {
-            groups.insert((*member).to_string(), source.to_string());
-        }
-        Self { groups, reported: true }
-    }
-}
-
-impl OutputTopology for FakeTopology {
-    fn clone_group(&self, output_name: &str) -> Option<String> {
-        self.groups.get(output_name).cloned()
-    }
-
-    fn availability(&self) -> Availability {
-        if self.reported {
-            Availability::Reported
-        } else {
-            Availability::Absent { reason: "a fake that could not look".to_string() }
-        }
-    }
-}
-
-fn names(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| (*s).to_string()).collect()
-}
+#[path = "topology_fake/mod.rs"]
+mod topology_fake;
+use topology_fake::{names_of, FakeTopology};
 
 // ---------------------------------------------------------------------------
 // The trait object is reachable, and the honest default answers nothing
@@ -174,10 +134,10 @@ fn both_halves_of_a_mirror_carry_the_same_group_including_the_root() {
     // 🔴 AND WHAT THE RULE BUYS: the judgement now sees the pair.
     assert_eq!(
         meredian::topology::validate_no_divergent_clones(
-            &names(&["DP-1", "DP-2"]),
+            &names_of(&["DP-1", "DP-2"]),
             &topology
         ),
-        Divergence::Divergent { group: "DP-1".to_string(), members: names(&["DP-1", "DP-2"]) },
+        Divergence::Divergent { group: "DP-1".to_string(), members: names_of(&["DP-1", "DP-2"]) },
         "without the root in its own group this verdict would be Divergence::None"
     );
 }

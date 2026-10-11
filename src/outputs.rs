@@ -51,6 +51,23 @@
 //! [`SelectionSet`](crate::config::SelectionSet), a live output list and this module's warning
 //! machine. This module still answers only "which output, and did it resolve?", plus "say so,
 //! once".
+//!
+//! # 🔴 06-03 / OUTPUTS-5: THE RESOLVED SET IS CLONE-COMPLETE
+//!
+//! A mirrored pair shares a CRTC, so a request naming **one** member is a request for **both** —
+//! there is no picture in which half a mirror is tinted. So [`resolve_set`] pulls the whole clone
+//! group in ([`expand_clone_groups`]), marks the arrivals
+//! [`Resolution::ByCloneGroup`] rather than `ByName`, and records what it added in
+//! [`ResolvedSet::clone_expanded`] so nothing about it is silent.
+//!
+//! Two consequences worth stating outright, because both override what a user wrote:
+//!
+//! 1. an `exclude` naming one half of a mirror is **undone** by expansion — subtracting it would
+//!    half-tint the pair, and `clone_expanded` names it;
+//! 2. the judge-ability of "are two halves of a mirror being asked for separately?" does NOT come
+//!    from here. That is [`validate_no_divergent_clones`](crate::topology), and it takes
+//!    [`requested_names`] — the DIRECTLY named set — precisely because the resolved set is
+//!    clone-complete and would otherwise flag every legitimate mirror as divergent.
 
 use crate::backend::{OutputInfo, SelectorQuality};
 use crate::config::SelectionSet;
@@ -83,6 +100,18 @@ pub enum Resolution {
     /// answer is a fourth value that says so. `ResolvedSet::fell_back_to_all` distinguishes the
     /// two reasons from OUTSIDE; this value only says "not by a selector".
     All,
+    /// 🔴 **THE OUTPUT IS IN THE SET BECAUSE ITS CLONE GROUP WAS ASKED FOR — added by 06-03.**
+    ///
+    /// A mirrored pair cannot differ, so a selector naming ONE member is a request for BOTH:
+    /// `resolve_set` pulls the whole group in. Reporting `ByName` for the half the user never
+    /// named would be the same lie `All` was added to prevent, in a new place — a user reading
+    /// `meredian outputs` would see a monitor marked as selected when their file never mentioned
+    /// it, and would conclude the report was wrong rather than that mirrors work this way.
+    ///
+    /// The same reasoning makes the mirror's mirroring side indistinguishable from its root in
+    /// the report: both carry [`ByCloneGroup`] when they arrived as a unit, and
+    /// [`ResolvedSet::clone_expanded`] names exactly which ones were ADDED rather than asked for.
+    ByCloneGroup,
 }
 
 /// One resolved selector, with the provenance of the answer.
@@ -223,6 +252,20 @@ pub struct ResolvedSet {
     pub fell_back_to_all: bool,
     /// Every `include` entry that no step of the chain answered, in the order the user wrote them.
     pub unmatched: Vec<String>,
+    /// 🔴 **06-03 / OUTPUTS-5: THE OUTPUTS THAT ENTERED BY CLONE-GROUP EXPANSION.**
+    ///
+    /// Named by `output_name`, in ascending registry-name order, and containing ONLY the
+    /// outputs expansion ADDED — an output that was already selected is not re-listed, so this
+    /// vector is empty for every configuration that does not involve a mirror and for every
+    /// `include` that already names the whole group.
+    ///
+    /// This is the plan's "record which outputs entered by group expansion so diagnostics can
+    /// name it", and it exists because expansion OVERRIDES what the user wrote in two ways: it
+    /// adds a monitor they never named, and it re-adds one they explicitly excluded. Neither is
+    /// silent afterwards — a caller (06-05's `meredian outputs`, or a warning at the call site)
+    /// can name every monitor that arrived this way, so a user who excluded half a mirror can
+    /// be told why it is being tinted anyway.
+    pub clone_expanded: Vec<String>,
 }
 
 /// Apply a [`SelectionSet`] to a live output list: **include, then exclude, with an all-fallback.**
@@ -244,7 +287,13 @@ pub struct ResolvedSet {
 ///    subtracted everything, and any future combination; the point is that "the selection
 ///    resolved to nothing" and "there is a screen to tint" together can never produce a dark
 ///    display.
-/// 5. **The result is sorted ascending by registry name**, so the vector is a function of the
+/// 5. **CLONE-GROUP EXPANSION (06-03).** Every output carrying `mirror_of == Some(group)` for a
+///    group the selection already touches joins the set, so a request naming one member of a
+///    mirrored pair is a request for the pair. What it added lands in
+///    [`ResolvedSet::clone_expanded`], and each arrival is marked
+///    [`Resolution::ByCloneGroup`] rather than `ByName` — reporting `ByName` for a monitor the
+///    user never named would be the lie `Resolution::All` was added to prevent, in a new place.
+/// 6. **The result is sorted ascending by registry name**, so the vector is a function of the
 ///    TOPOLOGY and not of the order the user wrote their selectors in.
 ///
 /// # WHY `target` IS A PARAMETER
@@ -311,14 +360,29 @@ pub fn resolve_set(
         }
     }
 
-    // Step 4 — the all-fallback. `false` on an empty topology: there is nothing to fall back TO,
+    // Step 4 — 🔴 CLONE-COMPLETE EXPANSION. **A request naming one member of a mirrored pair is
+    // a request for the pair.** The two halves share a CRTC, so there is exactly one matrix to
+    // write and asking for one half is asking for a picture no compositor can produce. The group
+    // therefore joins the resolved set whole, and what it ADDED is recorded so a diagnostic can
+    // name it.
+    //
+    // ⚠️ **AND IT IS NOT SILENT, WHICH IS THE OTHER HALF OF THE SAME RULE.** Expansion runs
+    // AFTER the exclude loop, so an `exclude` naming one half of a mirror is UNDONE rather than
+    // honoured: subtracting `DP-2` from a selection that contains `DP-1` would leave the mirror
+    // half-tinted, which is the one outcome this phase exists to prevent. That is a deliberate
+    // override of an explicit user instruction, and the reason it is acceptable is that it is
+    // OBSERVABLE — `clone_expanded` names `DP-2` as having arrived by expansion — rather than a
+    // silent re-add. Recorded rather than smoothed.
+    let clone_expanded = expand_clone_groups(&mut selected, outputs);
+
+    // Step 5 — the all-fallback. `false` on an empty topology: there is nothing to fall back TO,
     // and reporting a fallback on a host with no monitors would be describing nothing as an error.
     let fell_back_to_all = selected.is_empty() && total > 0;
     if fell_back_to_all {
         selected = outputs.iter().map(every).collect();
     }
 
-    // Step 5 — ascending registry name, the adapter's own order.
+    // Step 6 — ascending registry name, the adapter's own order.
     selected.sort_unstable_by_key(|o| o.registry_name);
 
     // The warning, last: it is about the set that is about to be applied, so `resolved` is the
@@ -338,7 +402,92 @@ pub fn resolve_set(
         outputs: selected,
         fell_back_to_all,
         unmatched,
+        clone_expanded,
     }
+}
+
+/// 🔴 **CLONE-GROUP EXPANSION — the whole mirror joins the set, or none of it does.**
+///
+/// Pure: it reads `outputs[i].mirror_of` (which the adapter filled from the injected topology
+/// source) and mutates the selection. It never spawns anything and never invents a group — a
+/// host whose source was absent produces `None` everywhere, so this is a no-op there rather
+/// than a guess.
+///
+/// Returns the names the expansion ADDED, ascending by registry name. The per-entry
+/// [`Resolution::ByCloneGroup`] is set at the same time, so a report can say how each output
+/// arrived without re-deriving it from what the user wrote.
+///
+/// # WHY EXPANSION RUNS AFTER `exclude` AND NOT BEFORE
+///
+/// Before it, an `exclude` naming one half of a mirror would win and leave the pair
+/// half-tinted. After it, expansion re-adds the excluded half — and [`ResolvedSet::clone_expanded`]
+/// is what makes that visible instead of silent. The ordering is a decision with a reason, not
+/// an accident of where the loop sits.
+fn expand_clone_groups(selected: &mut Vec<ResolvedOutput>, outputs: &[OutputInfo]) -> Vec<String> {
+    // Every group the CURRENT selection touches. A group is only pulled in when one of its
+    // members is already selected, so a mirror nobody asked about is never dragged along.
+    let mut touched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for o in outputs {
+        let Some(group) = o.mirror_of.as_ref() else { continue };
+        if selected.iter().any(|c| c.registry_name == o.registry_name) {
+            touched.insert(group.clone());
+        }
+    }
+    if touched.is_empty() {
+        return Vec::new();
+    }
+
+    let mut added: Vec<String> = Vec::new();
+    for o in outputs {
+        let Some(group) = o.mirror_of.as_ref() else { continue };
+        if !touched.contains(group) {
+            continue;
+        }
+        if selected.iter().any(|c| c.registry_name == o.registry_name) {
+            continue;
+        }
+        selected.push(ResolvedOutput {
+            registry_name: o.registry_name,
+            quality: o.selector_quality,
+            resolution: Resolution::ByCloneGroup,
+        });
+        added.push(o.output_name.clone());
+    }
+    added
+}
+
+/// 🔴 **THE OUTPUT NAMES A SELECTION ASKS FOR DIRECTLY — the input to the divergence judgement.**
+///
+/// Deliberately NOT the resolved set: [`ResolvedSet::outputs`] is clone-COMPLETE, so it always
+/// holds every member of every group the selection touched. Passing that to
+/// [`validate_no_divergent_clones`] would make every legitimate mirrored request divergent,
+/// which is the exact failure the check exists to avoid. What it needs is the set of names the
+/// user actually wrote, resolved to outputs — so a request naming ONE member of a mirror is one
+/// member, and naming BOTH is two.
+///
+/// `exclude` is not part of a request: naming a monitor to leave alone is not a request to tint
+/// it, and including it here would make `exclude` able to create a divergence by itself.
+///
+/// The vector is deduplicated by registry name (two spellings of one monitor are one request,
+/// exactly as in [`resolve_set`]) and keeps the user's order.
+pub fn requested_names(selection: &SelectionSet, outputs: &[OutputInfo]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    for entry in &selection.include {
+        let Some(resolved) = resolve_selector(entry, outputs) else { continue };
+        if seen.contains(&resolved.registry_name) {
+            continue;
+        }
+        seen.push(resolved.registry_name);
+        names.push(
+            outputs
+                .iter()
+                .find(|o| o.registry_name == resolved.registry_name)
+                .map(|o| o.output_name.clone())
+                .unwrap_or_else(|| entry.clone()),
+        );
+    }
+    names
 }
 
 /// One output in an all-selection: no chain step ran, so [`Resolution::All`] is the honest answer.
@@ -873,6 +1022,281 @@ mod tests {
         assert!(!set.fell_back_to_all);
         assert_eq!(set.unmatched, vec!["DP-99".to_string()]);
         assert!(!warning.is_active(), "a partial hit is not a fallback, so nothing warns");
+    }
+
+    // -- 06-03: clone-group expansion ---------------------------------------------
+
+    /// One output, with its clone group spelled out.
+    fn cloning(
+        registry_name: u32,
+        output_name: &str,
+        description: &str,
+        quality: SelectorQuality,
+        mirror_of: Option<&str>,
+    ) -> OutputInfo {
+        OutputInfo { mirror_of: mirror_of.map(str::to_string), ..output(registry_name, output_name, description, quality) }
+    }
+
+    /// The mirrored pair this phase is about: `DP-1` and `DP-2`, one CRTC, one group. Both carry
+    /// the SAME group identifier — including the root — because that is what
+    /// `crate::topology::HyprctlTopology` produces and what makes the pair visible to the
+    /// divergence judgement.
+    fn mirrored_pair() -> Vec<OutputInfo> {
+        vec![
+            cloning(3, "DP-1", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
+            cloning(4, "DP-2", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
+        ]
+    }
+
+    /// 🔴 **OUTPUTS-5'S HEADLINE: naming ONE member of a mirror names the pair.** There is no
+    /// picture in which half a mirror is tinted — the two halves share a CRTC — so a request for
+    /// one half IS a request for both, and the resolved set has to say so.
+    #[test]
+    fn set_a_named_include_pulls_the_whole_clone_group() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["DP-2"], &[]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(
+            names(&set),
+            vec![3, 4],
+            "the mirror's ROOT is pulled in even though the user named only DP-2"
+        );
+        assert!(!set.fell_back_to_all);
+        assert!(!warning.is_active(), "asking for a group as a unit is not a failure");
+
+        // …and from the other side, so the rule is not an artefact of which half was named.
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["DP-1"], &[]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![3, 4], "…and naming DP-1 names both");
+        assert_eq!(
+            set.clone_expanded,
+            vec!["DP-2".to_string()],
+            "…and DP-2 is what expansion ADDED, so the record names exactly that"
+        );
+    }
+
+    /// The arrival is marked [`Resolution::ByCloneGroup`], NOT `ByName`: reporting `ByName` for
+    /// a monitor the user never named would be the lie `Resolution::All` was added to prevent,
+    /// in a new place — `meredian outputs` would print a selected row for a file that never
+    /// mentioned it.
+    #[test]
+    fn set_an_expanded_output_reports_by_clone_group_not_by_name() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["DP-2"], &[]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        let named = set.outputs.iter().find(|o| o.registry_name == 4).expect("DP-2");
+        assert_eq!(named.resolution, Resolution::ByName, "the one the user named");
+        let pulled = set.outputs.iter().find(|o| o.registry_name == 3).expect("DP-1");
+        assert_eq!(
+            pulled.resolution,
+            Resolution::ByCloneGroup,
+            "the one that arrived with it must not claim a selector answered for it"
+        );
+        assert_ne!(pulled.resolution, Resolution::ByName);
+        // And the group's expansion is recorded, by name, so a diagnostic can say it.
+        assert_eq!(set.clone_expanded, vec!["DP-1".to_string()]);
+    }
+
+    /// 🔴 **AN EXCLUDE NAMING HALF A MIRROR IS UNDONE, AND THE OVERRIDE IS OBSERVABLE.** This is
+    /// the one place expansion overrides an explicit user instruction, so the record is the
+    /// thing that keeps it honest rather than a silent re-add.
+    #[test]
+    fn set_an_exclude_naming_half_a_mirror_is_undone_and_recorded() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["DP-2"], &["DP-1"]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(
+            names(&set),
+            vec![3, 4],
+            "subtracting DP-1 would half-tint the pair, so expansion re-adds it"
+        );
+        assert_eq!(
+            set.clone_expanded,
+            vec!["DP-1".to_string()],
+            "…and DP-1 is NAMED as having arrived by expansion, so the override is not silent"
+        );
+    }
+
+    /// Expansion reads `mirror_of` and nothing else. A host whose topology source was absent
+    /// produces `None` everywhere, so expansion is a no-op there — never a guess about which
+    /// monitors might share a connector.
+    #[test]
+    fn set_expansion_never_invents_a_group_when_the_source_was_absent() {
+        let mut warning = OutputWarning::new();
+        let mut standalone = three_live_outputs();
+        // Two monitors of the SAME MODEL — the shape a heuristic would wrongly group.
+        standalone.push(output(5, "DP-2", "Dell U2723QE 27\"", SelectorQuality::Stable));
+        let set = resolve_set(
+            &selection(&["HDMI-A-1"], &[]),
+            &standalone,
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![3], "no `mirror_of`, so no group to pull in");
+        assert!(set.clone_expanded.is_empty());
+        // …and the same selection on the mirrored pair, so the contrast is the DATA and not the
+        // shape of the fixture. On the pair the same selector falls back — HDMI-A-1 is not one of
+        // these monitors — and the fallback is REPORTED rather than silently returning nothing.
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["HDMI-A-1"], &[]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![3, 4], "the fallback is every live output");
+        assert!(set.fell_back_to_all);
+        assert!(warning.is_active(), "…and it says so");
+    }
+
+    /// An all-selection already holds every live output, so expansion adds nothing and records
+    /// nothing. Expansion is only ever about ADDING, never about re-marking.
+    #[test]
+    fn set_an_all_selection_expands_nothing() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&[], &[]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![3, 4]);
+        assert!(
+            set.clone_expanded.is_empty(),
+            "every member was already selected, so nothing was added"
+        );
+        assert!(
+            set.outputs.iter().all(|o| o.resolution == Resolution::All),
+            "no chain step ran, so no step is reported — expansion does not re-mark an all-set: {:?}",
+            set.outputs
+        );
+    }
+
+    /// Naming both halves explicitly expands nothing either: the pair was already whole. This is
+    /// the shape the divergence check rejects at the DAEMON's gate, so the set-level view has to
+    /// be the calm one — the set is right, it is the REQUEST that is refused.
+    #[test]
+    fn set_naming_both_halves_expands_nothing_but_the_request_is_still_reported_whole() {
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(
+            &selection(&["DP-1", "DP-2"], &[]),
+            &mirrored_pair(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(names(&set), vec![3, 4], "the pair, as requested");
+        assert!(set.clone_expanded.is_empty(), "nothing was added");
+        // …and the REQUEST is two direct members, which is what the gate judges.
+        assert_eq!(
+            requested_names(&selection(&["DP-1", "DP-2"], &[]), &mirrored_pair()),
+            vec!["DP-1".to_string(), "DP-2".to_string()],
+        );
+    }
+
+    /// A mirror nobody asked about is not dragged along: expansion only ever touches groups the
+    /// current selection already contains a member of.
+    #[test]
+    fn set_an_unrelated_mirror_is_not_dragged_along() {
+        let mut outputs = mirrored_pair();
+        // A second, independent pair the selection never mentions.
+        outputs.push(cloning(7, "HDMI-A-1", "Lenovo", SelectorQuality::Stable, Some("HDMI-A-1")));
+        outputs.push(cloning(8, "HDMI-A-2", "Lenovo", SelectorQuality::Stable, Some("HDMI-A-1")));
+        let mut warning = OutputWarning::new();
+        let set = resolve_set(&selection(&["DP-2"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&set), vec![3, 4], "only the group that was asked for");
+        assert_eq!(set.clone_expanded, vec!["DP-1".to_string()]);
+    }
+
+    /// 🔴 **`requested_names` IS THE DIRECT SET, NOT THE CLONE-COMPLETE ONE.** This is the
+    /// distinction that makes the divergence judgement possible at all: the resolved set always
+    /// holds every member of every group touched, so feeding IT to the validator would make
+    /// every legitimate mirrored request divergent.
+    #[test]
+    fn requested_names_is_the_direct_set_and_the_resolved_set_is_the_complete_one() {
+        let outputs = mirrored_pair();
+        let one = selection(&["DP-1"], &[]);
+        assert_eq!(
+            requested_names(&one, &outputs),
+            vec!["DP-1".to_string()],
+            "ONE direct member: a request for the group, and not a divergence"
+        );
+        let mut warning = OutputWarning::new();
+        let resolved = resolve_set(&one, &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(names(&resolved), vec![3, 4], "…and the resolved set is the WHOLE group");
+
+        // `exclude` is not part of a request: naming a monitor to leave alone is not a request
+        // to tint it, so it can never create a divergence on its own.
+        let excluded = selection(&["DP-1"], &["HDMI-A-1"]);
+        assert_eq!(
+            requested_names(&excluded, &outputs),
+            vec!["DP-1".to_string()],
+            "an exclude entry must not reach the divergence judge"
+        );
+
+        // Two spellings of one monitor are one request, exactly as in `resolve_set`. Here the
+        // shared DESCRIPTION resolves to DP-1 — the adapter's first entry — and DP-2 is already
+        // named, so the vector holds both members, which is exactly the pair the divergence judge
+        // then refuses. `requested_names` reports; it does not second-guess.
+        let aliased = selection(&["DP-2", "Dell AW3423DW"], &[]);
+        assert_eq!(
+            requested_names(&aliased, &outputs),
+            vec!["DP-2".to_string(), "DP-1".to_string()],
+        );
+        // An unmatched entry is not in the direct set: it asked for nothing that exists.
+        assert!(
+            requested_names(&selection(&["DP-99"], &[]), &outputs).is_empty(),
+            "an unknown name requests no output, so there is nothing to diverge about"
+        );
+        assert!(requested_names(&selection(&[], &[]), &outputs).is_empty(), "an empty include");
+    }
+
+    /// Expansion is order-independent, which is the same property the rest of the module has: two
+    /// runs on one topology produce the same SET. The provenance differs BY NECESSITY — whichever
+    /// half was named carries `ByName` and the other carries [`Resolution::ByCloneGroup`] — and
+    /// that is the honest answer, not an inconsistency: the two selections are different requests
+    /// that resolve to the same picture.
+    #[test]
+    fn set_expansion_is_order_independent() {
+        let outputs = mirrored_pair();
+        let mut warning = OutputWarning::new();
+        let forward = resolve_set(&selection(&["DP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let mut warning = OutputWarning::new();
+        let backward = resolve_set(&selection(&["DP-2"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        assert_eq!(
+            names(&forward),
+            names(&backward),
+            "one group is one set, whichever half was named"
+        );
+        let forward_named: Vec<Resolution> = forward.outputs.iter().map(|o| o.resolution).collect();
+        let backward_named: Vec<Resolution> = backward.outputs.iter().map(|o| o.resolution).collect();
+        assert_eq!(
+            forward_named,
+            vec![Resolution::ByName, Resolution::ByCloneGroup],
+            "DP-1 was named, DP-2 came with it"
+        );
+        assert_eq!(
+            backward_named,
+            vec![Resolution::ByCloneGroup, Resolution::ByName],
+            "…and the mirror image, which is the honest report of the other file"
+        );
+        assert_ne!(forward.outputs, backward.outputs, "different requests, different provenance");
     }
 
     #[test]
