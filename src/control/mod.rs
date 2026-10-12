@@ -251,13 +251,17 @@ pub struct StatusReport {
     /// The next scheduled transition, or `None` when the schedule will not fire one — which is
     /// exactly what `Override::Disabled` means.
     pub next_transition: Option<chrono::DateTime<chrono::Utc>>,
-    /// 🔴 **RESILIENCE-4: WHAT THE ENGINE IS AIMING AT**, as the same two words
+    /// 🔴 **RESILIENCE-4: WHAT THE ENGINE IS AIMING AT RIGHT NOW**, as the same two words
     /// `daemon::describe_matrix` gives every matrix.
     ///
     /// ⚠️ **`desired` AND `applied` CAN DISAGREE, AND THAT IS THE POINT.** Mid fade-out `desired`
     /// has already gone `neutral` while `applied` still reads `warm` until the last frame lands —
     /// the exact window in which a single "is it warm?" field would be lying. A report that merged
     /// them could not express the state it exists to describe.
+    ///
+    /// ⚠️ **IT IS NOT `Snapshot::target`.** That field is the CONFIGURATION's matrix and never
+    /// moves at runtime (`src/core/engine.rs:834`), so reading `desired` from it would make the
+    /// disagreement above unreachable; `daemon::AppState::desired_matrix` carries the full argument.
     pub desired: String,
     /// 🔴 **RESILIENCE-4: WHAT THE LAST SUCCESSFULLY RECONCILED FRAME WAS**, or `"nothing yet"`
     /// before the daemon has committed one.

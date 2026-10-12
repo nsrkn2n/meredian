@@ -637,7 +637,7 @@ fn the_json_branch_of_status_reaches_no_adapter() {
 // `meredian status --json` — the CLI half of the daemon's state document
 // ---------------------------------------------------------------------------
 //
-// `render_status_json` is PURE: no bus, no environment, no clock. That is what makes the five-key
+// `render_status_json` is PURE: no bus, no environment, no clock. That is what makes the eight-key
 // shape, the `"off-for-now"` spelling, the `"unknown"` fallback and the `null` next-transition
 // testable on a machine with no session bus at all — the same reason this file's exit taxonomy is
 // a classifier rather than a transport.
@@ -645,22 +645,90 @@ fn the_json_branch_of_status_reaches_no_adapter() {
 #[cfg(feature = "dbus")]
 mod status_json_shape {
     use std::collections::HashMap;
-    use zbus::zvariant::OwnedValue;
+    use zbus::zvariant::{OwnedValue, Str};
 
-    /// A `Status()` reply assembled the way `dbus_iface::status` builds one.
+    /// 🔴 THE REAL BACKEND-9 REASON, AS THE DAEMON WRITES IT.
+    ///
+    /// Copied from [`meredian::daemon::NOT_VERIFIABLE_REASON`] rather than re-spelled: a fixture
+    /// with its own copy of the string is a second place the wording can change, and the wording is
+    /// the contract. If the daemon's constant moves, this fixture stops matching and the golden
+    /// line below goes RED rather than silently testing a stale sentence.
+    const REAL_REASON: &str = meredian::daemon::NOT_VERIFIABLE_REASON;
+
+    /// The literal `meredian status --json` must show once something has been applied.
+    fn real_verified() -> String {
+        format!("applied, not verifiable ({REAL_REASON})")
+    }
+
+    /// A `Status()` reply assembled the way `dbus_iface::status` builds one, carrying ALL EIGHT
+    /// keys.
     ///
     /// ⚠️ `next_transition` is `OwnedValue::from(0_i64)`, NOT a typed `Optional`. That is not a
     /// shortcut: `zvariant`'s `Optional<T>` has no wire form of its own and serialises `None` as the
     /// DEFAULT `T`, so what actually crosses the bus for "no next transition" IS the integer `0`.
     /// Building the fixture any other way would test a value the daemon never sends.
-    fn reply(enabled: bool, override_u: u32, t: f64, transitioning: bool, next: i64) -> HashMap<String, OwnedValue> {
+    ///
+    /// ⚠️ The three honest strings go in as `OwnedValue::from(Str::from(s))`, NOT
+    /// `OwnedValue::from(String)`: MEASURED against zvariant 5.15.0, `owned_value.rs`'s `to_value!`
+    /// list has `Str` and no `String`, so the plan's literal spelling is `E0277`. This is the SAME
+    /// conversion `dbus_iface::status` performs, so the fixture cannot drift from production.
+    ///
+    /// ⚠️ **THE SEVEN-ARGUMENT SHAPE IS KEPT AND `reply` DELEGATES TO IT**, so every pre-07-03 call
+    /// site in this file is unchanged and there is exactly one place the three strings are built.
+    ///
+    /// ⚠️ The three arrive as ONE TUPLE rather than three parameters: at eight arguments clippy's
+    /// `too_many_arguments` is a `-D warnings` failure and this suite is part of `--all-targets`, so
+    /// the literal plan spelling does not pass the crate's own gate. A tuple is also the honest
+    /// shape here — the three are a single concept (RESILIENCE-4's triple), not three independent
+    /// knobs a caller might set apart.
+    fn reply_with_extras(
+        enabled: bool,
+        override_u: u32,
+        t: f64,
+        transitioning: bool,
+        next: i64,
+        // `(desired, applied, verified)` — the order `STATUS_KEYS` appends them in. A comment
+        // rather than a doc comment, because this is a function PARAMETER and rustdoc only allows
+        // the latter on items.
+        honest: (&str, &str, &str),
+    ) -> HashMap<String, OwnedValue> {
+        let (desired, applied, verified) = honest;
         let mut map = HashMap::new();
         map.insert("enabled".to_string(), OwnedValue::from(enabled));
         map.insert("override".to_string(), OwnedValue::from(override_u));
         map.insert("t".to_string(), OwnedValue::from(t));
         map.insert("transitioning".to_string(), OwnedValue::from(transitioning));
         map.insert("next_transition".to_string(), OwnedValue::from(next));
+        // 🔴 APPENDED, in `STATUS_KEYS` order — a hash map has no order, but INSERTION order is
+        // what this fixture shares with `dbus_iface::status`, and a key built in the wrong place
+        // would be a fixture disagreeing with the producer it stands in for.
+        map.insert("desired".to_string(), OwnedValue::from(Str::from(desired)));
+        map.insert("applied".to_string(), OwnedValue::from(Str::from(applied)));
+        map.insert("verified".to_string(), OwnedValue::from(Str::from(verified)));
         map
+    }
+
+    /// The five-key-era fixture, widened: it now carries the three 07-CONTEXT keys with the
+    /// literals the daemon actually emits for a warm, committed daemon.
+    ///
+    /// ⚠️ A default of the REAL literals rather than `"test"` is deliberate — a fixture whose
+    /// values are obviously fake would let a renderer that passes them through untested look
+    /// correct, and would not exercise the JSON escaping the real sentence needs.
+    fn reply(
+        enabled: bool,
+        override_u: u32,
+        t: f64,
+        transitioning: bool,
+        next: i64,
+    ) -> HashMap<String, OwnedValue> {
+        reply_with_extras(
+            enabled,
+            override_u,
+            t,
+            transitioning,
+            next,
+            ("warm", "warm", &real_verified()),
+        )
     }
 
     /// 🔴 THE WHOLE DOCUMENT, AS A GOLDEN LINE — KEYS, VALUES, ORDER AND COMPACTNESS AT ONCE.
@@ -680,17 +748,17 @@ mod status_json_shape {
     /// document it came from.
     ///
     /// 🔴 IT IS ALSO THE DRIFT ALARM for the renderer's own field list. `StatusDocument` restates
-    /// `STATUS_KEYS`; a sixth field or a reordered one makes this red rather than a silent interface
+    /// `STATUS_KEYS`; a ninth field or a reordered one makes this red rather than a silent interface
     /// change. The rendered line is COMPACT (no spaces) because `status --json | jq` is a
     /// line-oriented pipe, and a pretty-printed document would break every such reader.
     #[test]
-    fn the_document_is_exactly_the_five_status_keys_in_status_keys_order() {
+    fn the_document_is_exactly_the_eight_status_keys_in_status_keys_order() {
         let text = meredian::control::client::render_status_json(&reply(true, 1, 0.73, true, 0));
         assert_eq!(
             text,
-            r#"{"enabled":true,"override":"off-for-now","t":0.73,"transitioning":true,"next_transition":null}"#,
+            r#"{"enabled":true,"override":"off-for-now","t":0.73,"transitioning":true,"next_transition":null,"desired":"warm","applied":"warm","verified":"applied, not verifiable (the daemon never spawns a read-back; run `meredian probe` for the behavioural self-test)"}"#,
             "🔴 `status --json` must emit exactly STATUS_KEYS, in that order, with `override` as the \
-             human-readable string and a compact one-line body. Got: {text}"
+             human-readable string, the three honest strings, and a compact one-line body. Got: {text}"
         );
 
         // 🔴 THE PLANTED POSITIVE, ON THE SAME LINE. An empty document `{}` would satisfy a
@@ -702,12 +770,16 @@ mod status_json_shape {
 
         // And the ORDER claim stated separately, as the key NAMES in order of appearance, so a
         // failure names which key moved rather than printing two whole documents to be diffed.
-        let order: Vec<&str> = ["\"enabled\":", "\"override\":", "\"t\":", "\"transitioning\":", "\"next_transition\":"]
-            .into_iter()
+        // ⚠️ BUILT FROM `STATUS_KEYS` AT RUNTIME rather than listed: a literal list here would be a
+        // second restatement of the contract that could itself drift, and the drift would be
+        // invisible because the golden line above would still have to change with it.
+        let order: Vec<String> = meredian::control::STATUS_KEYS
+            .iter()
+            .map(|key| format!("\"{key}\":"))
             .collect();
         let mut previous = 0usize;
-        for key in order {
-            let at = text.find(key).unwrap_or_else(|| panic!("🔴 {key} is missing from {text}"));
+        for key in &order {
+            let at = text.find(key.as_str()).unwrap_or_else(|| panic!("🔴 {key} is missing from {text}"));
             assert!(
                 at > previous,
                 "🔴 the keys are out of STATUS_KEYS order in the rendered line: {key} sits at {at}, \
@@ -715,6 +787,89 @@ mod status_json_shape {
             );
             previous = at;
         }
+
+        // 🔴 AND THE LENGTH IS PINNED, because a document with FEWER keys than the constant would
+        // still satisfy "every STATUS_KEYS key appears, in order" if a renderer's field were
+        // renamed to collide with an earlier key's `"key":` needle.
+        assert_eq!(
+            order.len(),
+            8,
+            "🔴 the rendered document is asserted over all EIGHT STATUS_KEYS entries; a shorter list \
+             here would let a renderer drop the honest-status half unnoticed"
+        );
+    }
+
+    /// 🔴 A MISSING HONEST-STATUS KEY NEVER BECOMES A SUCCESS WORD — PURE, WITH NO BUS.
+    ///
+    /// `status_json` rejects an incomplete reply BEFORE rendering (`missing_status_key` →
+    /// `Probe::Malformed`, exit 1), which is the shipped behaviour. But `render_status_json` is
+    /// `pub`, so a direct caller can reach it with a partial map, and this asserts what that path
+    /// produces: `"unknown"`, which is a claim about knowledge.
+    ///
+    /// ⚠️ **THE VALUES ARE CHECKED, NOT THE RAW LINE.** A first draft scanned the whole document for
+    /// the bare needles `"verified"`, `"applied"` and friends — and went red on CORRECT code,
+    /// because the KEYS carry those exact spellings (`"verified":"…"` contains `"verified"`). The
+    /// needle was measuring the wrong thing: what must not appear is a success word in a *value
+    /// position*, so the value is parsed out and compared on its own. ⚠️ And this file's own doc
+    /// records the general rule twice already — "a grep that measures the documentation" is this
+    /// project's most repeated self-inflicted defect, and a third instance arrived inside the test
+    /// written to catch one.
+    #[test]
+    fn a_missing_honest_status_key_renders_as_unknown_and_never_as_success() {
+        const SUCCESS_WORDS: [&str; 7] =
+            ["ok", "success", "verified", "true", "applied", "yes", "warm"];
+        let complete = reply(true, 1, 0.0, false, 0);
+        for key in ["desired", "applied", "verified"] {
+            let mut partial = complete.clone();
+            partial.remove(key);
+            let text = meredian::control::client::render_status_json(&partial);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&text).expect("🔴 the renderer must emit VALID JSON, not a Debug print");
+
+            let value = parsed[key].as_str().unwrap_or_else(|| {
+                panic!("🔴 `{key}` must be present in the rendered document; got {text}")
+            });
+            assert_eq!(
+                value, "unknown",
+                "🔴 a missing `{key}` must render as the literal \"unknown\"; got {text}"
+            );
+            assert!(
+                !SUCCESS_WORDS.contains(&value),
+                "🔴 a MISSING key rendered the success word {value:?}; the renderer asserted a state \
+                 it never received. Document was {text}"
+            );
+            assert!(
+                !value.contains("not verifiable"),
+                "🔴 a MISSING key rendered a verification claim; P-5 forbids reporting a no-op as \
+                 confirmed. Document was {text}"
+            );
+
+            // ⚠️ **AND THE OTHER TWO STILL CARRY THEIR REAL VALUES**, which is what makes this a
+            // PER-KEY assertion rather than a whole-document one: a renderer that defaulted every
+            // string to "unknown" would satisfy the loop above and would be hiding two honest
+            // values behind one missing key.
+            for other in ["desired", "applied", "verified"].iter().copied().filter(|k| *k != key) {
+                let value = parsed[other].as_str().unwrap_or_else(|| {
+                    panic!("🔴 only `{key}` was removed, so `{other}` must survive. Got {text}")
+                });
+                assert_ne!(
+                    value, "unknown",
+                    "🔴 removing `{key}` must not blank `{other}` — a renderer that defaulted every \
+                     string would satisfy the assertions above and hide two honest values. Got {text}"
+                );
+            }
+        }
+
+        // ⚠️ THE PLANTED POSITIVE, so the loop above cannot pass by never finding the needle: the
+        // COMPLETE map renders `desired` as the real literal and the verified value is the real
+        // BACKEND-9 sentence.
+        let complete_text = meredian::control::client::render_status_json(&complete);
+        assert!(
+            complete_text.contains("\"desired\":\"warm\"")
+                && complete_text.contains("\"verified\":\"applied, not verifiable"),
+            "🔴 the complete fixture must render the daemon's real literals, or the negatives above \
+             are testing nothing. Got {complete_text}"
+        );
     }
 
     /// The document is VALID JSON, and `jq`-shaped access to `override` works on the raw line.

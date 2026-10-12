@@ -348,7 +348,7 @@ pub mod bus {
     /// The wire shape of `Status()`: `a{sv}`, exactly as `dbus_iface::status` returns it.
     type StatusMap = std::collections::HashMap<String, OwnedValue>;
 
-    /// 🔴 RENDER THE DAEMON'S FIVE-KEY STATE DOCUMENT — PURE, AND SEPARATE ON PURPOSE.
+    /// 🔴 RENDER THE DAEMON'S EIGHT-KEY STATE DOCUMENT — PURE, AND SEPARATE ON PURPOSE.
     ///
     /// It takes an already-decoded `Status()` reply and produces the single line of JSON that
     /// `meredian status --json` prints. **No bus, no environment, no clock**, so every claim this
@@ -358,7 +358,7 @@ pub mod bus {
     /// ## THE KEY SET IS FIXED AND READ IN `STATUS_KEYS` ORDER
     ///
     /// `serde_json::Map` preserves insertion order, so a `json!`-style object built by iterating
-    /// `STATUS_KEYS` serialises in the documented order. A sixth key cannot appear: this function
+    /// `STATUS_KEYS` serialises in the documented order. A ninth key cannot appear: this function
     /// iterates the constant, it does not iterate the map.
     ///
     /// ## 🔴 `"unknown"` IS A REAL VALUE HERE, NOT A FALLBACK FOR A MISSING KEY
@@ -373,28 +373,29 @@ pub mod bus {
     /// (`Probe::Malformed`, exit 1). Without that gate a missing `enabled` would serialise as
     /// `false` and a missing `override` as `"unknown"` — the renderer would be asserting a policy
     /// it never received, which is the same class of error in the other direction.
-    /// 🔴 RENDER THE DAEMON'S FIVE-KEY STATE DOCUMENT — PURE, AND SEPARATE ON PURPOSE.
     ///
-    /// It takes an already-decoded `Status()` reply and produces the single line of JSON that
-    /// `meredian status --json` prints. **No bus, no environment, no clock**, so every claim this
-    /// function makes about the document's shape is testable on a machine with no session bus at
-    /// all — which is the whole reason it is not inlined into `status_json`.
+    /// 🔴 **AND THAT GATE NOW COVERS THREE MORE KEYS, WHICH IS WHY 07-03 MOVED THEM TOGETHER.**
+    /// `missing_status_key` iterates `STATUS_KEYS`, so `desired`/`applied`/`verified` are required
+    /// exactly as the original five are. The daemon producer, this renderer and the key-set test
+    /// all move in one task for that reason: a client built against an eight-key contract talking
+    /// to a five-key daemon must fail LOUDLY (exit 1) rather than render three `"unknown"` strings
+    /// that look like real answers.
     ///
     /// ## 🔴 WHY A DERIVED STRUCT AND NOT `serde_json::Map`
     ///
     /// `serde_json::Map` is a `BTreeMap` unless the crate's non-default `preserve_order` feature is
     /// on, and it is not — enabling it would mean editing `Cargo.toml`, which this project's
     /// boundary gates measure. So a map-built document serialises **alphabetically**:
-    /// `enabled, next_transition, override, t, transitioning`. That is valid JSON and `jq` would
-    /// read it identically, so it would pass every gate — while silently contradicting the
-    /// documented shape at `04-CONTEXT.md:112-117`, which shows the keys in `STATUS_KEYS` order.
-    /// A derived struct emits its fields in declaration order, so the order is a property of the
-    /// code rather than of a feature flag.
+    /// `applied, desired, enabled, next_transition, override, t, transitioning, verified`. That is
+    /// valid JSON and `jq` would read it identically, so it would pass every gate — while silently
+    /// contradicting the documented shape at `04-CONTEXT.md:112-117`, which shows the keys in
+    /// `STATUS_KEYS` order. A derived struct emits its fields in declaration order, so the order is
+    /// a property of the code rather than of a feature flag.
     ///
     /// ⚠️ **The field list is a restatement of `STATUS_KEYS`, and that is a drift risk** — so the
     /// order is pinned from the other side too:
-    /// `the_document_carries_exactly_the_five_status_keys_in_order` reads the rendered keys and
-    /// compares them to `STATUS_KEYS` itself. A sixth field, or a reordered one, is a RED test
+    /// `the_document_is_exactly_the_eight_status_keys_in_status_keys_order` reads the rendered keys
+    /// and compares them to `STATUS_KEYS` itself. A ninth field, or a reordered one, is a RED test
     /// rather than a silent shape change.
     #[derive(serde::Serialize)]
     struct StatusDocument<'a> {
@@ -407,6 +408,13 @@ pub mod bus {
         t: f64,
         transitioning: bool,
         next_transition: Option<&'a str>,
+        // 🔴 07-03 / RESILIENCE-4 + RESILIENCE-5: the three honest strings, APPENDED so the
+        // declaration order IS `STATUS_KEYS` order. They are `&'a str` for the same reason
+        // `override_name` is: one borrowed set, no per-field allocation, and the renderer stays a
+        // pure function of the reply it was handed.
+        desired: &'a str,
+        applied: &'a str,
+        verified: &'a str,
     }
 
     pub fn render_status_json(map: &StatusMap) -> String {
@@ -438,12 +446,37 @@ pub mod bus {
             .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
             .map(|dt| dt.to_rfc3339());
 
+        // 🔴 07-03: THE THREE HONEST STRINGS, READ AS STRINGS.
+        //
+        // `downcast_ref::<String>()` is available on this build because zvariant 5.15.0 has
+        // `impl TryFrom<&Value<'_>> for String` (`from_value.rs:133`) — MEASURED, not assumed, and
+        // the plan's own note is that the same version has `TryFrom<&Value> for String` on the read
+        // side while `OwnedValue: From<String>` does NOT exist on the write side.
+        //
+        // ⚠️ **THE `"unknown"` DEFAULT IS NOT A SUCCESS WORD AND NOT A SUBSTITUTE FOR THE GATE.**
+        // `status_json` calls `missing_status_key` first and rejects an incomplete reply with
+        // `Probe::Malformed`, so this arm is unreachable from the shipped CLI. It exists so that a
+        // direct caller of this pure renderer cannot turn an absent key into a claim: an absent
+        // `verified` reading `"unknown"` is honest, where reading `"applied, not verifiable"` or
+        // any success word would be a fabrication.
+        let read_string =
+            |key: &str| map.get(key).and_then(|v| v.downcast_ref::<String>().ok());
+        let desired = read_string("desired");
+        let applied = read_string("applied");
+        let verified = read_string("verified");
+
         let document = StatusDocument {
             enabled: read_bool("enabled").unwrap_or(false),
             override_name,
             t,
             transitioning: read_bool("transitioning").unwrap_or(false),
             next_transition: next_transition.as_deref(),
+            // `.as_deref()` on each owned `String` is the same borrow the `next_transition` binding
+            // above already uses; the values outlive the `StatusDocument` by construction because
+            // the locals are declared first.
+            desired: desired.as_deref().unwrap_or("unknown"),
+            applied: applied.as_deref().unwrap_or("unknown"),
+            verified: verified.as_deref().unwrap_or("unknown"),
         };
         // ⚠️ `to_string` on a struct of primitives cannot fail; `unwrap_or_else` is here so a future
         // non-primitive field degrades to a printed `null` rather than panicking in a keybind path.
@@ -483,7 +516,7 @@ pub mod bus {
             }
             Ok(conn) => match call_status(&conn) {
                 Ok(map) if missing_status_key(&map).is_some() => {
-                    // 🔴 A reply missing one of the five keys is NOT a partial success. Zero is the
+                    // 🔴 A reply missing one of the eight keys is NOT a partial success. Zero is the
                     // only code a keybind is told means "it worked", and `Probe::Malformed`'s own
                     // doc exists so an unreadable reply never wears it — see `render_status_json`.
                     let absent = missing_status_key(&map).unwrap_or("unknown");
@@ -511,6 +544,11 @@ pub mod bus {
     /// ⚠️ A `Status()` REPLY is a hash map, and a hash map cannot promise it carries the keys a
     /// reader needs — that is why this exists rather than a `serde`-shaped decode with a default.
     /// `render_status_json` assumes the set is complete and is called only once it is.
+    ///
+    /// 🔴 **07-03 EXTENDED IT BY THREE KEYS FOR FREE, AND THAT IS THE POINT OF THE SHAPE.** This
+    /// function iterates the constant, so `desired`/`applied`/`verified` became required at exactly
+    /// the moment the daemon started emitting them — there is no second list here to forget to
+    /// extend, which is the failure mode a hand-written key list would have had.
     fn missing_status_key(map: &StatusMap) -> Option<&'static str> {
         STATUS_KEYS.iter().copied().find(|key| !map.contains_key(*key))
     }

@@ -948,22 +948,59 @@ pub fn describe_matrix(m: &Mat3) -> &'static str {
     if m.is_identity() { "neutral" } else { "warm" }
 }
 
-/// The three strings `Status()` reports, built in ONE place.
-///
-/// 🔴 **THIS IS A PURE READ OF LOOP STATE.** It reads no clock, spawns nothing and touches no
-/// backend — `ControlPlane::status_extras` reaches it by posting [`CoreMsg::StatusExtras`], and
-/// `handle_core_msg` answers from the loop thread like `Snapshot` and `OverrideQuery` do. That is
-/// LIFECYCLE-1's rule: if a handler cannot reach the state, the answer is a channel.
 impl AppState {
-    /// RESILIENCE-4 / RESILIENCE-5's three honest strings.
+    /// 🔴 **THE MATRIX THE ENGINE IS CURRENTLY AIMING AT — AND THE PLAN'S LITERAL FORMULA WAS
+    /// MEASURED WRONG, SO THIS IS NOT `snapshot().target`.**
+///
+    /// `07-03-PLAN.md` writes `desired` as `describe_matrix(&state.engine.snapshot().target)`, and
+    /// `Snapshot::target` is — MEASURED, `src/core/engine.rs:834` — **always `self.tint_target`**, the
+    /// matrix the CONFIGURATION produces. It is a constant for the whole process lifetime: it does not
+    /// move when the schedule crosses sunrise or sunset, and it does not move when the user applies an
+    /// override. Under that formula `desired` could never read `neutral` for a warm-tint config, so
+    /// the plan's own must-have — *"mid fade-out, desired reads neutral while applied still reads
+    /// warm"* — would have been **unreachable at runtime**, and the roadmap's success criterion for
+    /// RESILIENCE-4 would have shipped unmeetable.
     ///
-    /// ⚠️ **THE FIELD PAIRS ARE READ FROM DIFFERENT SOURCES ON PURPOSE.** `desired` comes from the
-    /// engine's TARGET; `applied` comes from `last_committed`, the last frame the reconciler
-    /// actually wrote. Reading `applied` from `engine.snapshot().current` instead would make the two
-    /// fields equal by construction and the distinction the roadmap's success criterion asks for —
-    /// observable disagreement mid fade-out — would be unobservable.
+    /// ## WHAT IS READ INSTEAD, AND WHY IT IS THE SAME ENGINE'S OWN TABLE
+    ///
+    /// Two public fields, no `src/core/` change, and each is already loop-owned:
+    ///
+    /// - **`Snapshot::phase`** — the engine's own `schedule.phase_at(last_utc)`, the same read
+    ///   `snap_after_discontinuity` uses to decide `self.fade.snap_to(night, self.tint_target)`. G-5
+    ///   fixes the phase to flip exactly when the fade BEGINS, so this is what "the engine wants warm
+    ///   right now" means on the wire.
+    /// - **`AppState::override_state`** — the loop's own copy, and `Engine::retarget`'s decided table
+    ///   (`src/core/engine.rs:776-780`) is literally `Override::None => tint_target`,
+    ///   `OffForNow | Disabled => Mat3::IDENTITY`. Mirroring that table is what keeps `desired` from
+    ///   claiming a tint the engine has already been told to stop applying.
+    ///
+    /// ⚠️ **THIS IS A RESTATEMENT OF A TABLE THAT LIVES IN `src/core/`, AND THAT IS A DRIFT RISK.** It
+    /// is recorded here rather than hidden, because the alternative — an unreachable field — is worse.
+    /// A new override variant must be added here too, and `status_honesty`'s state enumeration is what
+    /// would notice: it walks four override/phase combinations and asserts each field's word.
+    pub fn desired_matrix(&self) -> Mat3 {
+        let snapshot = self.engine.snapshot();
+        match (self.override_state, snapshot.phase) {
+            (Override::None, crate::core::phase::Phase::Night) => snapshot.target,
+            _ => Mat3::IDENTITY,
+        }
+    }
+
+    /// RESILIENCE-4 / RESILIENCE-5's three honest strings, built in ONE place.
+    ///
+    /// 🔴 **THIS IS A PURE READ OF LOOP STATE.** It reads no clock, spawns nothing and touches no
+    /// backend — `ControlPlane::status_extras` reaches it by posting [`CoreMsg::StatusExtras`], and
+    /// `handle_core_msg` answers from the loop thread like `Snapshot` and `OverrideQuery` do. That is
+    /// LIFECYCLE-1's rule: if a handler cannot reach the state, the answer is a channel.
+    ///
+    /// ⚠️ **THE FIELD PAIRS ARE READ FROM DIFFERENT SOURCES ON PURPOSE.** `desired` comes from
+    /// [`AppState::desired_matrix`] — what the engine is aiming at NOW. `applied` comes from
+    /// `last_committed`, the last frame the reconciler actually WROTE. Reading `applied` from
+    /// `engine.snapshot().current` instead would make the two fields equal by construction and the
+    /// distinction the roadmap's success criterion asks for — observable disagreement mid fade-out
+    /// — would be unobservable.
     pub fn status_extras(&self) -> StatusExtras {
-        let desired = describe_matrix(&self.engine.snapshot().target).to_string();
+        let desired = describe_matrix(&self.desired_matrix()).to_string();
         let applied = self
             .last_committed
             .map(|m| describe_matrix(&m).to_string())
