@@ -53,6 +53,8 @@
 
 pub mod fake; // 02-06  FakeBackend — records the per-commit (output, payload) sequence
 
+pub mod niri; // 08-01  NiriBackend — the fifth adapter, and the second that moves pixels
+
 #[cfg(feature = "backend-hyprland")]
 pub mod hyprland; // 02-03  the one adapter that moves pixels
 
