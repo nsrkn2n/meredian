@@ -30,6 +30,9 @@ use meredian::config;
 // PHASE 4's control client. It lives in the crate, not in `adapters`, because CONTROL-3
 // says no control path may call adapter code; the import itself is the whole coupling.
 use meredian::control;
+// RESILIENCE-1's DE half (plan 07-01). The module is unconditional, so this import is
+// valid in every feature combination — a no-`dbus` build simply answers `Unknown`.
+use meredian::conflict;
 use meredian::detect;
 use meredian::status::{self, ChosenCapability, FamilySignals, StatusView};
 
@@ -971,8 +974,16 @@ Wayland session to probe. This is an environment error, not a missing capability
         return ExitCode::from(4);
     }
 
-    let (report, conflict) = graded_probe();
+    // ⚠️ ONE `detect_here()` read per command, and it is ABOVE `graded_probe`: the kind
+    // the DE conflict check reads (RESILIENCE-1, plan 07-01) must be the SAME detection
+    // the capability report prints, so two reads cannot disagree. 07-04 extends this
+    // same call with `status::surface_line(kind)` as the absent detail.
     let detection = detect::detect_here();
+    // 🔴 `surface_kind`, not `detection.kind`: the probe's kind is `Hyprland` or `Unknown`
+    // only — `detect()`'s three-pass match has no other arm — so a GNOME session's kind
+    // is Unknown, and the hint is the only signal that can name the DE. See
+    // `conflict::surface_kind`'s doc for the measurement.
+    let (report, conflict) = graded_probe(conflict::surface_kind(detection.kind, detection.hint));
     let chosen = chosen_capability(&detection);
 
     print_report(&report, &chosen);
@@ -994,14 +1005,20 @@ Wayland session to probe. This is an environment error, not a missing capability
 /// not sharing, and the count is what makes the difference checkable. A mutation that inlined this
 /// body into both callers was run: the **entire suite stayed green** and only the count went from
 /// 1 to 2. The guarantee is therefore a `grep` count and never a test.
-fn graded_probe() -> (probe::ProbeReport, bool) {
+///
+/// 🔴 07-01: `kind` is the CALLER's SURFACE kind — `conflict::surface_kind(detection.kind,
+/// detection.hint)` — passed in rather than read here, so each command still performs exactly
+/// ONE detection and the DE conflict check reads the same surface the capability report
+/// describes. 07-04 extends this same signature with the absent detail for the non-Hyprland
+/// surfaces (`status::surface_line(kind)`).
+fn graded_probe(kind: detect::CompositorKind) -> (probe::ProbeReport, bool) {
     let settings = inspect::HyprctlGetOption::new();
     let monitors = inspect::HyprctlMonitors::new();
 
     // A `None` backend means the compositor does not expose the CTM protocol at all. That is
     // `ProbeResult::Absent`, i.e. exit 2 — "no capability" is precisely what it is. Reserving 4
     // for a genuine environment/config failure is the whole point of the exit-code contract.
-    let (report, conflict) = match hyprland_backend() {
+    let (mut report, hyprland_conflict) = match hyprland_backend() {
         Some(mut backend) => {
             let report = probe::run_probe(probe::ProbeInput {
                 backend: Some(&mut *backend),
@@ -1025,7 +1042,23 @@ fn graded_probe() -> (probe::ProbeReport, bool) {
             (absent, false)
         }
     };
-    (report, conflict)
+
+    // RESILIENCE-1's DE half (plan 07-01): the GNOME/KDE night-light read folds into the SAME
+    // report and the SAME `exit_for` as the Hyprland conflict — `exit_for` already returns
+    // `exit_code_for_conflict()` (3) when the flag is set, and this must NOT re-derive a second
+    // exit mapping. `read_conflict` returns `Inactive` for `Hyprland` BY CONSTRUCTION (no bus
+    // read at all), so no branch is needed here and a Hyprland session never touches the DE
+    // reads.
+    //
+    // ⚠️ The two predicates stay SEPARATE: `probe::is_conflict`'s needle ("another client
+    // already owns the CTM") is false on GNOME, where there is no CTM — so the DE half ORs its
+    // own answer in rather than routing through that predicate.
+    let de_conflict = conflict::read_conflict(kind);
+    if let Some(note) = de_conflict.report_note() {
+        report.notes.push(note);
+    }
+
+    (report, hyprland_conflict || de_conflict.is_active())
 }
 
 /// The ONE mapping from a probe outcome to a process exit code, shared by both surfaces.
@@ -1145,8 +1178,11 @@ fn run_status(args: &[std::ffi::OsString]) -> ExitCode {
         return ExitCode::from(4);
     }
 
-    let (report, conflict) = graded_probe();
+    // ⚠️ ONE `detect_here()` read, hoisted ABOVE `graded_probe` for the same reason `run_probe`
+    // hoists it: the DE conflict check and the capability report must read the same detection.
+    // `surface_kind` (not `detection.kind`) — see `run_probe`'s note and `conflict::surface_kind`.
     let detection = detect::detect_here();
+    let (report, conflict) = graded_probe(conflict::surface_kind(detection.kind, detection.hint));
     let chosen = chosen_capability(&detection);
 
     // Already formatted by the SAME `format_settings` the probe prints, so the two surfaces cannot

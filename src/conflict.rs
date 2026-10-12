@@ -195,6 +195,37 @@ pub fn read_conflict(kind: CompositorKind) -> ConflictState {
     read_conflict_with(kind, &SessionBus)
 }
 
+/// Which DE surface the conflict check should read, given detection's answer.
+///
+/// 🔴 **WHY THIS EXISTS — A MEASURED FIX, NOT A PREFERENCE.** `detect::detect()`'s probe
+/// is the decider, and the `kind`s it can actually RETURN are `Hyprland` (the probe
+/// bound the CTM global) or `Unknown` (it looked and found none, or could not look) —
+/// `src/detect.rs`'s three-pass match has no other arm. A desktop name from
+/// `XDG_CURRENT_DESKTOP` lands in [`crate::detect::Detection::hint`] and NEVER in
+/// `kind`, because BACKEND-12 forbids trusting it alone. So on a real GNOME session
+/// `detection.kind` is `Unknown`, and passing it straight to [`read_conflict`] would
+/// make the GNOME/KDE arms unreachable from `meredian probe` — the plan's own
+/// must-have ("on a GNOME session … names the concrete competing tool") could never
+/// fire. The hint is the only signal that can name the DE here.
+///
+/// The rule:
+/// * a `Hyprland` KIND is never overridden — the probe bound the CTM global, and the
+///   Hyprland conflict arrives through the adapter's `blocked` event, not a bus read;
+/// * otherwise the HINT wins when it names a compositor (GNOME/KDE on Wayland today,
+///   and GNOME/KDE on X11 once the X11 kind exists) — it is the only signal that can
+///   name them;
+/// * otherwise the kind stands (`Unknown`, `Sway`, `Wlroots` — all `Inactive`).
+///
+/// ⚠️ A wrong hint is bounded by the three-state answer: the service it names is
+/// absent on a session that is not that DE, so the read comes back `Unknown` — never
+/// a fabricated conflict.
+pub fn surface_kind(kind: CompositorKind, hint: Option<CompositorKind>) -> CompositorKind {
+    match kind {
+        CompositorKind::Hyprland => CompositorKind::Hyprland,
+        _ => hint.unwrap_or(kind),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The real read
 // ---------------------------------------------------------------------------
@@ -454,5 +485,23 @@ mod tests {
             assert_eq!(read_conflict_with(kind, &fake), ConflictState::Inactive, "{kind:?}");
             assert_eq!(calls(&rx).len(), 0, "{kind:?} must not read any bus");
         }
+    }
+
+    // ── The surface-kind derivation (the measured fix for CLI reachability) ─────
+
+    #[test]
+    fn surface_kind_prefers_the_hint_but_never_overrides_hyprland() {
+        use CompositorKind::{Gnome, Hyprland, Kde, Sway, Unknown};
+
+        assert_eq!(surface_kind(Unknown, Some(Gnome)), Gnome, "a GNOME session's kind is Unknown");
+        assert_eq!(surface_kind(Unknown, Some(Kde)), Kde, "a KDE session's kind is Unknown");
+        assert_eq!(surface_kind(Unknown, None), Unknown, "no hint and no probe answer: Unknown");
+        assert_eq!(surface_kind(Unknown, Some(Sway)), Sway);
+        assert_eq!(
+            surface_kind(Hyprland, Some(Gnome)),
+            Hyprland,
+            "the probe BOUND the CTM global — the DE reads must not run on a Hyprland session"
+        );
+        assert_eq!(surface_kind(Hyprland, None), Hyprland);
     }
 }
