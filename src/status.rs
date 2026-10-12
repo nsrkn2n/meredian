@@ -102,11 +102,31 @@ pub struct ChosenCapability {
 /// `PROJECT.md` **[Scope]**, as a string the user is shown. Not a comment: `render` must print it
 /// verbatim, which is what stops "there is no write path" from being a claim in a code review
 /// rather than something the binary says out loud.
-pub const MUTTER_CTM_IS_A_NO_OP: &str = "mutter's SetOutputCTM is a verified silent no-op, so there \
-is no colour matrix to write; meredian reports this and never writes it";
+/// 🔴 **07-04 / RESILIENCE-5, THE ROADMAP SUCCESS CRITERION LITERALLY:** `meredian probe` on mutter
+/// prints a line containing `SetOutputCTM is a no-op on this mutter` and exits **2**.
+///
+/// ⚠️ **THIS IS ONE STRING SERVING TWO PURPOSES, AND THAT IS THE POINT.** It is both the
+/// [`WritePath::ProbeOnly`] reason `chosen_capability` reports and — through [`surface_line`] — the
+/// absent detail `meredian probe` prints. A second copy of the sentence could drift from the first
+/// and a user would be told two different things about the same session by two surfaces; the
+/// "one string per surface" witness is `tests/honest_surfaces.rs::one_string_per_surface_and_no_second_copy`.
+///
+/// "never ships the write path" is the load-bearing half (Q-3/Q-6/G-8): the mutter write path is
+/// not a feature this build forgot to enable, it is one that will not exist in v0.1.
+pub const MUTTER_CTM_IS_A_NO_OP: &str = "SetOutputCTM is a no-op on this mutter, so there is no \
+colour matrix to write; meredian reports this and never ships the write path";
 
-pub const KWIN_IS_KELVIN_ONLY: &str = "KWin exposes a Kelvin-only gamma LUT, not a colour matrix, \
-so there is no 3x3 to write; meredian reports this and never writes it";
+/// 🔴 **07-04 / RESILIENCE-5, THE ROADMAP SUCCESS CRITERION LITERALLY:** `meredian probe` on KDE
+/// reports `capability: Temperature` and this line says what that capability actually is.
+///
+/// ⚠️ **THE WORDS CHANGED AND THE MEANING DID NOT.** The earlier text said "Kelvin-only gamma
+/// LUT"; this one names the `Temperature` capability 02-05 actually reports and the 15-second
+/// preview expiry, because "gamma LUT" invites the reading that KWin exposes a settable ramp — it
+/// does not, and a user who believed the old wording would go looking for a colour matrix that is
+/// never going to appear. `Temperature` + "not a 3x3 matrix" + an expiry that undoes itself is the
+/// whole truth; see 07-CONTEXT.md's locked decision for this surface.
+pub const KWIN_IS_KELVIN_ONLY: &str = "KWin exposes a Kelvin-only Temperature control (not a 3x3 \
+matrix), and its preview() auto-expires after 15 s; meredian reports this and never writes it";
 
 /// 🔴 **07-04 / RESILIENCE-5: WHY X11 IS A *DECLINED* SURFACE AND NOT AN UNKNOWN ONE.**
 ///
@@ -124,6 +144,20 @@ pub const X11_GAMMA_DECLINED: &str = "X11 exposes no colour-matrix RandR propert
 on (Q-15), so the X11 gamma surface is declined in v0.1; meredian reports this and never writes it";
 
 pub const NO_SURFACE: &str = "this compositor exposes no colour-control surface meredian drives";
+
+/// 🔴 **07-04: THE HYPRLAND ABSENT DETAIL, MOVED HERE SO THERE IS EXACTLY ONE COPY OF IT.**
+///
+/// Until 07-04 this sentence was a string literal inside `src/main.rs`'s `graded_probe`. It is a
+/// message to a user — it is the whole of what `meredian probe` tells a Hyprland user whose CTM
+/// global is missing — and a user-facing string living in a call site is a user-facing string with
+/// no home. It is a `&'static str` here for the same reason the other four are: [`surface_line`]
+/// hands it out, and every caller reads it from there.
+///
+/// ⚠️ The text is BYTE-IDENTICAL to what shipped. Moving a message is a refactor; rewording it in
+/// the same commit would be two decisions wearing one, and `tests/honest_surfaces.rs` pins the
+/// bytes so the move cannot quietly become an edit.
+pub const HYPRLAND_CTM_NOT_IN_REGISTRY: &str =
+    "hyprland_ctm_control_manager_v1 is not in this compositor's wl_registry";
 
 /// The ONE session-bus name that means "KWin". Measured on this host's niri: `org.kde.KWin` is
 /// **absent** while `org.kde.StatusNotifierWatcher` and
@@ -398,6 +432,37 @@ fn notes_for(e: &CapabilityEvidence) -> Vec<String> {
 /// `text.contains("capability: None")`, so column-aligned padding here would stop matching.
 pub fn capability_line(c: &ChosenCapability) -> String {
     format!("capability: {:?}", c.tint)
+}
+
+/// 🔴 **07-04 / RESILIENCE-5: THE ONE ABSENT DETAIL PER SURFACE, AS A VALUE.**
+///
+/// This is what `meredian probe` prints as the absent detail — the `detail` argument of
+/// [`crate::adapters::probe::ProbeReport::absent`], which lands in `report.notes` and reaches the
+/// user as `meredian: note: …` on stderr. `src/main.rs` holds no surface sentence of its own
+/// (before 07-04 it held one, which is why it moved here), so the probe and the status report
+/// cannot disagree about WHY there is nothing to drive.
+///
+/// ## WHY A FUNCTION AND NOT A `match` AT THE CALL SITE
+///
+/// The rule this file's own module doc states for every other renderer — two format strings for one
+/// value is how a divergence starts — applies to prose exactly as it applies to numbers. Four of
+/// the five arms return an existing `&'static str` constant that is ALSO the [`WritePath::ProbeOnly`]
+/// reason, which is what makes "one string per surface" a property rather than a convention.
+///
+/// ## AND WHY THE GROUPED ARM IS GROUPED
+///
+/// `Sway | Wlroots | Unknown` share [`NO_SURFACE`] because they genuinely share one answer: there
+/// is no colour-control surface meredian drives on any of them. X11 does **not** join them, and
+/// the difference is the point of the whole plan — see [`X11_GAMMA_DECLINED`]. A reader who merged
+/// them would have put "meredian found nothing" on a session whose surface is known and declined.
+pub fn surface_line(kind: CompositorKind) -> &'static str {
+    match kind {
+        CompositorKind::Hyprland => HYPRLAND_CTM_NOT_IN_REGISTRY,
+        CompositorKind::Gnome => MUTTER_CTM_IS_A_NO_OP,
+        CompositorKind::Kde => KWIN_IS_KELVIN_ONLY,
+        CompositorKind::X11 => X11_GAMMA_DECLINED,
+        CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => NO_SURFACE,
+    }
 }
 
 /// 🔴 **05-05 / LOCATION-7: the location block's DATA, and this file formats it and nothing else.**
@@ -687,9 +752,9 @@ fn ctm_word(r: &ProbeResult) -> &'static str {
 mod tests {
     use super::{
         LIVE_WINDOW_S, LocationStatus, capability_line, chosen_capability, location_age, location_km,
-        notes_for, render, signal_lines, temperature_for, CapabilityEvidence, ChosenCapability,
-        FamilySignals, Signal, StatusView, WritePath, KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP,
-        NO_SURFACE,
+        notes_for, render, signal_lines, surface_line, temperature_for, CapabilityEvidence,
+        ChosenCapability, FamilySignals, Signal, StatusView, WritePath, HYPRLAND_CTM_NOT_IN_REGISTRY,
+        KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE, X11_GAMMA_DECLINED,
     };
     use crate::backend::{ProbeResult, TintCapability};
     use crate::detect::{CompositorKind, DetectError, Detection, NameSource, ProcessTree};
@@ -725,10 +790,16 @@ mod tests {
     }
 
     /// The full enumeration every table test below walks, so "exhaustive" means one list.
-    const ALL_KINDS: [CompositorKind; 6] = [
+///
+/// 🔴 07-04: seven kinds. The array is the file's single source of truth for "every kind", and a
+/// sixth entry that is missing from it is invisible — the table would still pass, one kind at a
+/// time, while the guarantee it is there to provide quietly shrank. `the_two_tables_walk_every_kind`
+/// is the witness for the array itself.
+const ALL_KINDS: [CompositorKind; 7] = [
         CompositorKind::Hyprland,
         CompositorKind::Gnome,
         CompositorKind::Kde,
+        CompositorKind::X11,
         CompositorKind::Sway,
         CompositorKind::Wlroots,
         CompositorKind::Unknown,
@@ -1080,8 +1151,45 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 4 * 9, "the table must be walked in full, not sampled");
+        assert_eq!(rows, 7 * 4 * 9, "the table must be walked in full, not sampled");
         println!("rows checked: {rows}");
+    }
+
+    /// 🔴 **07-04: THE ENUMERATION ITSELF, PINNED — THE `ALL_KINDS` ARRAY IS A CLAIM ABOUT THE
+    /// TYPE AND NOT ABOUT A LIST SOMEONE MAINTAINED.**
+    ///
+    /// `CompositorKind` derives `Clone, Copy, Debug, PartialEq, Eq` and nothing else, so there is
+    /// no iterator over its variants to compare against; a seventh kind added without being added
+    /// here would leave every table test passing while walking six of seven surfaces. This test
+    /// fails the moment the two disagree — in BOTH directions, so a kind that was removed and a
+    /// stale array entry are equally visible.
+    #[test]
+    fn the_two_tables_walk_every_kind() {
+        // The array, spelled out by hand. A generation loop over the array cannot detect a missing
+        // entry, which is the whole failure mode, so the second list is written independently.
+        let by_hand: Vec<CompositorKind> = vec![
+            CompositorKind::Hyprland,
+            CompositorKind::Gnome,
+            CompositorKind::Kde,
+            CompositorKind::X11,
+            CompositorKind::Sway,
+            CompositorKind::Wlroots,
+            CompositorKind::Unknown,
+        ];
+        assert_eq!(
+            ALL_KINDS.to_vec(),
+            by_hand,
+            "`ALL_KINDS` and the enum must agree; a kind missing from the array is a kind the \
+             table tests silently stopped covering"
+        );
+        // And the assertion that would catch a NINTH kind: the short names are unique, so a kind
+        // sharing one with another would show up here even if both lists were edited together.
+        let mut names: Vec<&str> = ALL_KINDS.iter().map(|k| k.short_name()).collect();
+        let before = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), before, "two kinds share a short name: {names:?}");
+        println!("kinds walked: {}", ALL_KINDS.len());
     }
 
     #[test]
@@ -1220,6 +1328,13 @@ mod tests {
                             let named = match kind {
                                 CompositorKind::Gnome => reason == MUTTER_CTM_IS_A_NO_OP,
                                 CompositorKind::Kde => reason == KWIN_IS_KELVIN_ONLY,
+                                // 🔴 07-04: X11's reason names the DECLINE, and it is a different
+                                // string from the "no surface" one a genuinely unknown compositor
+                                // gets. Asserting equality rather than containment is deliberate:
+                                // `NO_SURFACE` and `X11_GAMMA_DECLINED` are both reasons this kind
+                                // could have been given, and picking the generic one is the exact
+                                // silent-omission failure 07-04 exists to close.
+                                CompositorKind::X11 => reason == X11_GAMMA_DECLINED,
                                 other => panic!("{other:?} reported a temperature capability"),
                             };
                             assert!(named, "{kind:?}'s reason must name its own family: {reason:?}");
@@ -1585,6 +1700,15 @@ mod tests {
                 ),
                 KWIN_IS_KELVIN_ONLY,
             ),
+            // 🔴 07-04: X11's case, with the DE features compiled in so the only thing under test is
+            // the X11 arm's own reason.
+            (
+                chosen_capability(CompositorKind::X11, &["hyprland", "gnome", "kwin"], FamilySignals {
+                    gnome_shell: Signal::Present,
+                    kwin_bus_name: Signal::Present,
+                }),
+                X11_GAMMA_DECLINED,
+            ),
             (
                 chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals::default()),
                 NO_SURFACE,
@@ -1614,5 +1738,126 @@ mod tests {
             !lines.iter().any(|l| l.chars().any(|c| c.is_ascii_digit())),
             "a count in here would make two identical sessions render differently: {lines:?}"
         );
+    }
+
+    // ── 07-04 / RESILIENCE-5: the honest surface lines ───────────────────────────────────────────
+
+    /// 🔴 **THE ROADMAP'S OWN SENTENCES, AS PINNED VALUES.** The plan's must-have is that
+    /// `meredian probe` prints a line containing `SetOutputCTM is a no-op on this mutter` on
+    /// mutter, and the `Temperature` control on KDE; this is where those two claims live as
+    /// assertions over the constants `surface_line` hands out.
+    ///
+    /// ⚠️ **CONTAINS, NOT EQUALS, FOR THE ROADMAP LITERALS, AND EQUALS FOR EVERYTHING ELSE.** The
+    /// two roadmap sentences are substrings of longer honest sentences, so `contains` is what pins
+    /// the requirement without freezing prose that a later wording decision should be free to
+    /// change. The mapping itself is compared with `assert_eq!` because THAT is a decision, not
+    /// prose: swapping which surface gets which sentence is a bug, rewording one is not.
+    #[test]
+    fn surface_line_returns_each_surfaces_own_honest_line() {
+        assert_eq!(surface_line(CompositorKind::Hyprland), HYPRLAND_CTM_NOT_IN_REGISTRY);
+        assert_eq!(surface_line(CompositorKind::Gnome), MUTTER_CTM_IS_A_NO_OP);
+        assert_eq!(surface_line(CompositorKind::Kde), KWIN_IS_KELVIN_ONLY);
+        assert_eq!(surface_line(CompositorKind::X11), X11_GAMMA_DECLINED);
+        for kind in [CompositorKind::Sway, CompositorKind::Wlroots, CompositorKind::Unknown] {
+            assert_eq!(surface_line(kind), NO_SURFACE, "{kind:?} has no surface to drive");
+        }
+
+        assert!(
+            surface_line(CompositorKind::Gnome).contains("SetOutputCTM is a no-op on this mutter"),
+            "the roadmap's literal must survive verbatim: {:?}",
+            surface_line(CompositorKind::Gnome)
+        );
+        let kde = surface_line(CompositorKind::Kde);
+        assert!(kde.contains("Temperature"), "KDE's line must name the capability: {kde:?}");
+        assert!(kde.contains("15 s"), "KDE's line must name the preview expiry: {kde:?}");
+        assert!(
+            kde.contains("not a 3x3"),
+            "KDE's line must say it is NOT a matrix, which is BACKEND-2's clause: {kde:?}"
+        );
+        let x11 = surface_line(CompositorKind::X11);
+        assert!(x11.contains("declined"), "X11's line must say DECLINED, not merely absent: {x11:?}");
+        assert!(
+            x11 != surface_line(CompositorKind::Unknown),
+            "🔴 A DECLINED SURFACE AND AN UNKNOWN ONE MUST NOT SHARE A SENTENCE. If these are \
+             equal, `meredian probe` on X11 is telling a user it could not find a surface, which \
+             is a claim about meredian's knowledge standing in for a claim about meredian's decision."
+        );
+    }
+
+    /// 🔴 **THE FIVE DISTINCT ANSWERS, AS A COUNT — THE PROPERTY `assert_eq!` ABOVE CANNOT SEE.**
+    ///
+    /// Two kinds can be individually correct while the SET is wrong: the wlroots/sway/unknown group
+    /// legitimately shares one line, and X11 legitimately differs from it. A map arm that put the
+    /// KDE and GNOME sentences on the same compositor would still pass the per-kind assertions
+    /// above, because each arm is checked against the constant its own doc names. This is the
+    /// cross-product check: the four named surfaces must yield four DIFFERENT strings.
+    #[test]
+    fn the_four_named_surfaces_produce_four_different_lines() {
+        let named = [
+            CompositorKind::Hyprland,
+            CompositorKind::Gnome,
+            CompositorKind::Kde,
+            CompositorKind::X11,
+        ];
+        let mut seen: Vec<&str> = Vec::new();
+        for kind in named {
+            let line = surface_line(kind);
+            assert!(!seen.contains(&line), "{kind:?} shares a line with another surface: {line:?}");
+            seen.push(line);
+        }
+        assert_eq!(seen.len(), 4, "four named surfaces, four sentences");
+        // ⚠️ **NO FULL STOP, AND THAT IS MEASURED FROM THE LOCKED WORDING — NOT AN OMISSION.**
+        // 07-04's "wording fixed here" block spells all three probe-only reasons without terminal
+        // punctuation, and they are rendered after `write path: probe only — ` / interpolated into
+        // `ProbeReport::absent`'s own sentence, so a trailing stop would be read as a fragment of
+        // somebody else's sentence. Two earlier drafts of this test asserted a full stop and failed
+        // on correct code — instance #N of a planned assertion that was a hypothesis.
+        //
+        // What IS load-bearing is the single line: a newline inside any of these would split one
+        // user-visible sentence across two stderr lines and the prefix would be printed twice.
+        for line in seen {
+            assert!(!line.is_empty(), "every absent detail reaches a user-visible sentence");
+            assert!(!line.contains('\n'), "a detail must be one line: {line:?}");
+            assert!(!line.trim().is_empty(), "and not whitespace: {line:?}");
+        }
+    }
+
+    /// 🔴 **ONE STRING PER SURFACE: `surface_line` IS THE ONLY PRODUCER, AND IT PRODUCES THE
+    /// SAME CONSTANTS `WritePath::ProbeOnly` USES.**
+    ///
+    /// This is the property that makes `chosen_capability`'s reason and `meredian probe`'s absent
+    /// detail the same sentence rather than two sentences that happen to agree today. It is
+    /// asserted over VALUES, not over source text: a second literal in `src/main.rs` could not be
+    /// seen from here, so the source-shape half of the guarantee lives in
+    /// `tests/honest_surfaces.rs::one_string_per_surface_and_no_second_copy`.
+    #[test]
+    fn a_probe_only_reason_and_the_probe_detail_are_the_same_constant() {
+        for kind in ALL_KINDS {
+            let c = chosen_capability(kind, &["hyprland", "gnome", "kwin", "x11"], FamilySignals {
+                gnome_shell: Signal::Present,
+                kwin_bus_name: Signal::Present,
+            });
+            match c.write_path {
+                WritePath::ProbeOnly(reason) => {
+                    // Hyprland is the one kind with a write path, and its probe line is the
+                    // registry-absence sentence rather than a reason — so it is excluded HERE and
+                    // pinned separately below.
+                    if kind == CompositorKind::Hyprland {
+                        assert_eq!(reason, HYPRLAND_CTM_NOT_IN_REGISTRY);
+                        continue;
+                    }
+                    assert_eq!(
+                        reason,
+                        surface_line(kind),
+                        "{kind:?}'s status reason and its probe line must be ONE string"
+                    );
+                }
+                WritePath::Available => assert_eq!(
+                    kind,
+                    CompositorKind::Hyprland,
+                    "only Hyprland has a write path, and every other kind must carry a reason"
+                ),
+            }
+        }
     }
 }
