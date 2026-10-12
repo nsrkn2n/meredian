@@ -65,11 +65,12 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::backend::AdapterError;
+use crate::backend::{AdapterError, BackendEvent, OutputInfo, SelectorQuality};
 
 /// 🔴 **OUR OWN APPLICATION BUDGET, NOT A NIRI GUARANTEE (D3).**
 ///
@@ -355,14 +356,40 @@ pub struct NiriBackend {
     socket: PathBuf,
     /// The live connection, or `None` when the last request failed (D4).
     conn: Option<Conn>,
+    /// 🔴 **D6: THE ENUMERATED SET IS THE ADAPTER'S OWN CACHE.** One `Outputs` roundtrip per
+    /// commit, held here, so a frame is one socket roundtrip rather than several — and so
+    /// [`CtmBackend::outputs`] can hand back a `&[OutputInfo]` from `&self`, which is the only
+    /// shape the trait offers.
+    info: Vec<OutputInfo>,
+    /// The output-name set of the last successful enumeration, in the same order as `info`.
+    /// A difference is the only topology signal there is: niri's `EventStream` would need a second
+    /// connection that stops reading requests (D6), so every-commit enumeration IS the hotplug
+    /// mechanism and this field is what makes a change observable.
+    seen: Vec<String>,
+    events_tx: Sender<BackendEvent>,
+    /// Taken by the first `events()` call — `Receiver` is not `Clone`, which is exactly
+    /// why the trait takes `&mut self`.
+    ///
+    /// 🔴 **ALLOWED DEAD UNTIL THE TRAIT IMPL LANDS, AND THAT IS RECORDED RATHER THAN SUPPRESSED
+    /// SILENTLY.** Task 2 wires `refresh`'s sender; the receiver is handed out by
+    /// `CtmBackend::events`, which is Task 3. Until then nothing in production reads it, so the
+    /// field is `dead_code` — an honest state, not a defect to paper over. The tolerance is scoped
+    /// to this one field, with this reason, rather than spread over the module.
+    #[allow(dead_code)]
+    events_rx: Option<Receiver<BackendEvent>>,
 }
 
 impl NiriBackend {
     /// A backend that has not dialled anything yet (D3: connect lazily, on first use).
     pub fn new(socket: &Path) -> Self {
+        let (events_tx, events_rx) = channel();
         Self {
             socket: socket.to_path_buf(),
             conn: None,
+            info: Vec::new(),
+            seen: Vec::new(),
+            events_tx,
+            events_rx: Some(events_rx),
         }
     }
 
@@ -403,10 +430,16 @@ impl NiriBackend {
     /// `niri_outputs_is_the_exact_json_form_and_never_the_rust_ism` asserts on the bytes the
     /// fixture received so no later reader "corrects" it back.
     ///
-    /// Returns the raw map, because D17's shape (keyed by output name, `serial` nullable) is the
-    /// adapter's own concern and a caller should not have to re-parse it.
+    /// Returns the INNER map, not the frame that carries it: `parse_reply` unwraps the `Ok`, and
+    /// this unwraps the `"Outputs"` key it was already holding — so a caller gets exactly the map
+    /// keyed by output name (D17) and never a one-key object named after the request.
     pub fn outputs_map(&mut self) -> Result<Value, NiriIpcError> {
-        self.request(&json!({ "Outputs": null }))
+        let reply = self.request(&json!({ "Outputs": null }))?;
+        reply.get("Outputs").cloned().ok_or_else(|| {
+            NiriIpcError::unknown(format!(
+                "the Outputs reply carried no Outputs field: {reply}"
+            ))
+        })
     }
 
     /// Write the quantised matrix to one output (D10, D18).
@@ -437,6 +470,137 @@ impl NiriBackend {
         }
         reply
     }
+
+    /// One `Outputs` roundtrip, rebuilding [`Self::info`] and reporting a topology change (D6).
+    ///
+    /// 🔴 **THIS IS THE EVERY-COMMIT ENUMERATION**, reused verbatim from Phase 6's `06-04`: the
+    /// commit path lists the adapter's live outputs at call time and the newcomer is framed by the
+    /// very next commit. There is no `EventStream` subscription — it would need a second
+    /// connection that stops reading requests — so the change is OBSERVED at each enumeration
+    /// rather than pushed.
+    fn refresh(&mut self) -> Result<(), NiriIpcError> {
+        let map = self.outputs_map()?;
+        let infos = infos_from_outputs(&map).map_err(|e| NiriIpcError::unknown(e.to_string()))?;
+        self.info = infos;
+        let names: Vec<String> = self.info.iter().map(|o| o.output_name.clone()).collect();
+        if self.seen != names {
+            // A closed receiver is not an error worth propagating: the runtime simply asked for the
+            // events after they were produced, and dropping them is better than panicking here.
+            let _ = self
+                .events_tx
+                .send(BackendEvent::OutputsChanged(self.info.clone()));
+            self.seen = names;
+        }
+        Ok(())
+    }
+}
+// ---------------------------------------------------------------------------
+// D7/D8/D17: enumeration into `OutputInfo`
+// ---------------------------------------------------------------------------
+
+/// Turn the `Outputs` map into `OutputInfo`s, in **name-sorted** order.
+///
+/// 🔴 **D7: `registry_name` IS A STABLE INDEX IN NAME-SORTED ORDER, REBUILT AT EACH ENUMERATION.**
+/// `OutputInfo::registry_name` is "the only handle the adapter holds" and every selection keys on
+/// it, so it has to be deterministic across processes and forks (a hash is not), can never collide
+/// (a truncated hash can), and must not require the name-only change that would rip through every
+/// existing selection plumbing. A sorted index is re-derived from an authoritative list, so an
+/// output that disappears and returns lands on its old slot.
+///
+/// 🔴 **D17: THE REPLY IS A MAP KEYED BY OUTPUT NAME, NOT AN ARRAY.** The server happens to send
+/// it alphabetically, and that is a property of the server rather than a contract — so the order is
+/// re-derived here rather than trusted, and `niri_enumeration_is_name_sorted_regardless_of_the_
+/// order_the_fixture_serves` drives the reversed fixture through the real bytes.
+///
+/// A malformed map yields an [`AdapterError`] and never a panic and never a partially-filled
+/// vector: the list is built locally and only moved into place by the caller on success.
+fn infos_from_outputs(value: &Value) -> Result<Vec<OutputInfo>, AdapterError> {
+    let map = value.as_object().ok_or_else(|| AdapterError::Unavailable {
+        detail: format!("the Outputs reply is not a map keyed by output name: {value}"),
+    })?;
+
+    // Sort the KEYS and assign 0..n. Rebuilt on every enumeration — D7.
+    let mut names: Vec<&String> = map.keys().collect();
+    names.sort();
+
+    let mut infos = Vec::with_capacity(names.len());
+    for (registry_name, name) in names.into_iter().enumerate() {
+        let entry = &map[name];
+        let object = entry.as_object().ok_or_else(|| AdapterError::Unavailable {
+            detail: format!("the Outputs entry for {name} is not an object: {entry}"),
+        })?;
+        let make = optional_string(object, "make")?;
+        let model = optional_string(object, "model")?;
+        infos.push(OutputInfo {
+            registry_name: registry_name as u32,
+            // 🔴 D8: ZERO, DELIBERATELY. niri's IPC has no `wl_output` version to bind, so the
+            // Index/BestEffort machinery and the sub-v4 warning are UNREACHABLE BY CONSTRUCTION.
+            // That is honest — it is not a fake version claim, because no version is being claimed.
+            bound_version: 0,
+            // The map key. `niri` also carries an inner `name` field, and it agrees; the key is the
+            // authority because it is what the server addresses the output by.
+            output_name: name.clone(),
+            description: describe(make.as_deref(), model.as_deref(), name),
+            // 🔴 D8: a NAME match on niri is `Stable`. The IPC reports connector names, which match
+            // meredian's model exactly.
+            selector_quality: SelectorQuality::Stable,
+            // 🔴 D8: ALWAYS `None`. niri's Outputs JSON carries no mirroring data at all, and the
+            // field's own warning reads "None MEANS 'NOT KNOWN TO BE MIRRORED', NEVER 'NOT
+            // MIRRORED'" — which is precisely the state a compositor that reports no mirrors puts
+            // every output in.
+            mirror_of: None,
+        });
+    }
+    Ok(infos)
+}
+
+/// A string field that may be absent, `null`, or a string.
+///
+/// 🔴 **`serial` IS NEVER REQUIRED, AND THIS IS WHY THE HELPER RETURNS `Option`.** D17 measured
+/// `eDP-1`'s `serial` as `null` on this very host — one of the two live outputs has none — so a
+/// field that required it would be blank on a live panel. A PRESENT-but-non-string field is a
+/// malformed reply rather than an absent one, and that distinction is the whole job.
+fn optional_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, AdapterError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(AdapterError::Unavailable {
+            detail: format!("the Outputs field {key} is not a string: {other}"),
+        }),
+    }
+}
+
+/// `"<make> - <model>"`, degrading rather than inventing (D9/D17).
+///
+/// 🔴 **`serial` IS NEVER INTERPOLATED.** It is not an argument to this function at all, which is
+/// how "never interpolate serial" is made structural rather than a rule someone has to remember.
+/// `model` degrades to the make alone when absent or empty; with neither, the output's own name is
+/// the last honest description — a blank one would be a report that says nothing.
+fn describe(make: Option<&str>, model: Option<&str>, name: &str) -> String {
+    let make = make.map(str::trim).filter(|m| !m.is_empty());
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    match (make, model) {
+        (Some(make), Some(model)) => format!("{make} - {model}"),
+        (Some(make), None) => make.to_string(),
+        (None, Some(model)) => model.to_string(),
+        (None, None) => name.to_string(),
+    }
+}
+
+/// The CTM-free enumeration entry point, for a report that must not construct a backend.
+///
+/// 🔴 **WHY THIS EXISTS AND WHAT IT DOES NOT DO (06-05's pattern, D13).** `meredian outputs` has to
+/// list the live outputs on a compositor and make no CTM request, so it needs the enumeration
+/// without the write path. This does exactly that: dial, one `Version` roundtrip, one `Outputs`
+/// roundtrip, done. It binds no manager, writes no matrix, and starts no daemon. 08-02 wires it
+/// into the report; this task only provides and tests it.
+pub fn enumerate(socket: &Path) -> Result<Vec<OutputInfo>, AdapterError> {
+    let mut backend = NiriBackend::connect(socket)?;
+    backend.refresh().map_err(|e| e.into_adapter_error())?;
+    Ok(backend.info)
 }
 
 #[cfg(test)]
@@ -460,8 +624,158 @@ mod tests {
     use niri_ipc::{FakeNiri, Matcher, Rule};
     use std::time::Instant;
 
+    use crate::adapters::niri;
+    use crate::backend::{AdapterError, BackendEvent, SelectorQuality};
+
     fn fixture(rules: &[Rule]) -> FakeNiri {
         FakeNiri::start(rules)
+    }
+
+    // -- Task 2: enumeration into OutputInfo — D7's index, D8's honesty ----------------
+
+    /// The two live outputs from this host, in **name-sorted** order regardless of the order the
+    /// fixture serves them.
+    #[test]
+    fn niri_enumeration_is_name_sorted_and_registry_names_follow_the_sort() {
+        // The fixture serves eDP-1 FIRST — the opposite of what the real socket does — so the
+        // assertion below cannot be satisfied by the server's own ordering.
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs_line(&niri_ipc::live_two_outputs_reversed_line()),
+        ]);
+        let infos = niri::enumerate(fx.path()).expect("the reversed map enumerates");
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].output_name, "HDMI-A-1");
+        assert_eq!(infos[1].output_name, "eDP-1");
+        assert_eq!(
+            infos.iter().map(|o| o.registry_name).collect::<Vec<_>>(),
+            vec![0, 1],
+            "D7: registry_name is the index in name-sorted order"
+        );
+    }
+
+    /// The D17 payload verbatim: `serial` is null for eDP-1 and a string for HDMI-A-1, and neither
+    /// reaches the description.
+    #[test]
+    fn niri_enumeration_never_interpolates_serial_into_the_description() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::live_two_outputs()),
+        ]);
+        let infos = niri::enumerate(fx.path()).expect("the live map enumerates");
+        let find = |name: &str| {
+            infos
+                .iter()
+                .find(|o| o.output_name == name)
+                .unwrap()
+                .clone()
+        };
+        let hdmi = find("HDMI-A-1");
+        let edp = find("eDP-1");
+        assert_eq!(hdmi.description, "LG Electronics - LG FULL HD");
+        // The one whose serial is null must not produce a blank, a "null", or a dash.
+        assert_eq!(edp.description, "Lenovo Group Limited - 0x40BA");
+        for info in &infos {
+            assert!(
+                !info.description.contains("null"),
+                "a null serial must never reach the description: {:?}",
+                info.description
+            );
+        }
+    }
+
+    /// D8's three honesty constants, in one witness.
+    #[test]
+    fn niri_enumeration_is_honest_by_construction_on_version_and_mirroring() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::live_two_outputs()),
+        ]);
+        let infos = niri::enumerate(fx.path()).expect("the live map enumerates");
+        for info in &infos {
+            assert_eq!(info.bound_version, 0, "D8: no wl_output version is claimed");
+            assert_eq!(info.mirror_of, None, "D8: mirroring is NEVER known here");
+            assert_eq!(
+                info.selector_quality,
+                SelectorQuality::Stable,
+                "D8: niri's IPC reports connector names"
+            );
+        }
+    }
+
+    /// The degrading description: a `model` that is absent entirely degrades to the make alone.
+    #[test]
+    fn niri_enumeration_degrades_the_description_when_model_is_absent() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::one_output_without_model()),
+        ]);
+        let infos = niri::enumerate(fx.path()).expect("the single-output map enumerates");
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].output_name, "DP-1");
+        assert_eq!(infos[0].description, "Unknown Manufacturer");
+        assert_eq!(infos[0].registry_name, 0);
+    }
+
+    /// A malformed `Outputs` value is an [`AdapterError`], never a panic and never a partial list.
+    #[test]
+    fn niri_enumeration_refuses_a_malformed_outputs_map() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::malformed_outputs()),
+        ]);
+        let err = niri::enumerate(fx.path()).expect_err("an array is not the map");
+        assert!(matches!(err, AdapterError::Unavailable { .. }), "{err:?}");
+        // …and the same for a well-formed frame that refused the request outright.
+        let fx = fixture(&[Rule::version("v"), Rule::outputs_refused_err()]);
+        let err = niri::enumerate(fx.path()).expect_err("an Err frame is a refusal");
+        assert!(matches!(err, AdapterError::InvalidMatrix { .. }), "{err:?}");
+    }
+
+    /// The `{"Outputs":null}` byte form is what goes out, asserted on the fixture's own record.
+    #[test]
+    fn niri_the_enumeration_sends_the_json_form_and_not_the_rust_ism() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::live_two_outputs()),
+        ]);
+        let _ = niri::enumerate(fx.path()).expect("enumerate");
+        let sent = fx.requests();
+        assert!(
+            sent.iter().any(|l| l.contains(r#"{"Outputs":null}"#)),
+            "the fixture received {sent:?}"
+        );
+    }
+
+    /// D6: a change in the live set is OBSERVED at the enumeration, because there is no
+    /// `EventStream` to subscribe to.
+    ///
+    /// 🔴 **THE EVENT IS READ THROUGH THE PRIVATE `events()` TASK 3 WILL PROMOTE TO THE TRAIT
+    /// METHOD**, so this witness uses `super::` rather than the public trait. That is deliberate:
+    /// the sender half ships here, the receiver half ships with the impl, and a witness that only
+    /// exercised the sender could not tell a live channel from a drop.
+    #[test]
+    fn niri_a_topology_change_is_reported_as_an_outputs_changed_event() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::live_two_outputs()),
+        ]);
+        let mut backend = NiriBackend::new(fx.path());
+        let rx = backend
+            .events_rx
+            .take()
+            .expect("a fresh backend holds a receiver");
+        backend.refresh().expect("the first enumeration");
+        match rx.try_recv() {
+            Ok(BackendEvent::OutputsChanged(list)) => assert_eq!(list.len(), 2),
+            other => panic!("the first enumeration reports the live set: {other:?}"),
+        }
+        // …and an unchanged set reports nothing: the event names a CHANGE, not every tick.
+        backend.refresh().expect("the second enumeration");
+        assert!(
+            rx.try_recv().is_err(),
+            "an unchanged enumeration must not re-fire the event"
+        );
     }
     // -- D13 fixture 1: a Version roundtrip -------------------------------------------
 

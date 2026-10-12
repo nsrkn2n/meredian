@@ -143,6 +143,20 @@ impl Rule {
         )
     }
 
+    /// `Outputs` answered with a line assembled by the caller — the only way to serve the map in an
+    /// order `serde_json` itself would never produce. See [`live_two_outputs_reversed_line`].
+    pub fn outputs_line(line: &str) -> Self {
+        Self::new(Matcher::Outputs, Reply::Line(line.to_string()))
+    }
+
+    /// `Outputs` answered with a well-formed `{"Err": …}` frame.
+    pub fn outputs_refused_err() -> Self {
+        Self::new(
+            Matcher::Outputs,
+            Reply::Json(json!({ "Err": "error parsing request" })),
+        )
+    }
+
     /// A `ColorMatrix` request answered with the fork's success frame. There is no read-back
     /// anywhere in the protocol (D9), so `Applied` is the whole of what the compositor will say.
     pub fn output_config_changed() -> Self {
@@ -328,9 +342,10 @@ pub fn one_output_without_model() -> Value {
     })
 }
 
-/// An `Outputs` reply that is not a map keyed by output name — the malformed fixture.
+/// An `Outputs` payload that is not a map keyed by output name — the malformed fixture. It is the
+/// INNER value: `Rule::outputs` wraps it in the `Ok`/`Outputs` envelope itself.
 pub fn malformed_outputs() -> Value {
-    json!({ "Ok": { "Outputs": ["eDP-1", "HDMI-A-1"] } })
+    json!(["eDP-1", "HDMI-A-1"])
 }
 
 /// A `{"Err": …}` frame for `Outputs`, the shape a compositor that will not enumerate gives.
