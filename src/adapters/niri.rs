@@ -70,7 +70,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::backend::{AdapterError, BackendEvent, OutputInfo, SelectorQuality};
+use crate::backend::{
+    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
+    SelectorQuality,
+};
+use crate::core::engine::Frame;
+use crate::core::mat3::{ColorDomain, Mat3, clamp_non_negative};
 
 /// 🔴 **OUR OWN APPLICATION BUDGET, NOT A NIRI GUARANTEE (D3).**
 ///
@@ -369,14 +374,9 @@ pub struct NiriBackend {
     events_tx: Sender<BackendEvent>,
     /// Taken by the first `events()` call — `Receiver` is not `Clone`, which is exactly
     /// why the trait takes `&mut self`.
-    ///
-    /// 🔴 **ALLOWED DEAD UNTIL THE TRAIT IMPL LANDS, AND THAT IS RECORDED RATHER THAN SUPPRESSED
-    /// SILENTLY.** Task 2 wires `refresh`'s sender; the receiver is handed out by
-    /// `CtmBackend::events`, which is Task 3. Until then nothing in production reads it, so the
-    /// field is `dead_code` — an honest state, not a defect to paper over. The tolerance is scoped
-    /// to this one field, with this reason, rather than spread over the module.
-    #[allow(dead_code)]
     events_rx: Option<Receiver<BackendEvent>>,
+    /// The wire codec. `S24_8` is BACKEND-3's unit struct, so the initialiser is bare.
+    marshal: S24_8,
 }
 
 impl NiriBackend {
@@ -390,6 +390,7 @@ impl NiriBackend {
             seen: Vec::new(),
             events_tx,
             events_rx: Some(events_rx),
+            marshal: S24_8,
         }
     }
 
@@ -490,6 +491,83 @@ impl NiriBackend {
                 .events_tx
                 .send(BackendEvent::OutputsChanged(self.info.clone()));
             self.seen = names;
+        }
+        Ok(())
+    }
+
+    /// 🔴 **A `#[doc(hidden)]` TEST-ONLY ACCESSOR, AND WHY IT IS NOT A `pub fn refresh`.** The
+    /// trait exposes enumeration only through `probe` and `apply_selection`; widening `refresh` to
+    /// `pub` would make the adapter's internal cadence part of its contract. A hidden method keeps
+    /// the production surface exactly as narrow as the trait's, and `tests/niri_adapter.rs`'s
+    /// `RefreshForTest` shim is what drives it from a separate crate.
+    ///
+    /// Harmless in production: nothing in `src/` calls it.
+    #[doc(hidden)]
+    pub fn test_refresh(&mut self) {
+        let _ = self.refresh();
+    }
+
+    /// The two payloads one commit writes: the frame's quantised target and the complement's
+    /// identity, both round-tripped through the repo's own codec.
+    ///
+    /// 🔴 **WHY `decode(encode(…))` AND NOT THE `i32`s DIRECTLY (06-06).** The reconciler diffs
+    /// QUANTISED payloads, so what goes on the wire must be the bytes it diffed. Handing the
+    /// compositor `decode(encode(m))` gives exactly the `f64`s whose `(x * 256.) as i32`
+    /// reproduces the payload, and the identity half goes through the SAME route — so "the bytes
+    /// on the wire are the bytes the reconciler diffed" holds for the complement too, not only for
+    /// the selected outputs.
+    fn payloads(&self, frame: &Frame) -> ([f64; 9], [f64; 9]) {
+        // Clamp here, in the adapter, before the codec — the same belt-and-braces
+        // `HyprlandBackend::apply_selection` carries. `S24_8::encode` clamps independently; doing
+        // it twice is what makes the guarantee this file's own.
+        let clamped = Mat3 {
+            c: std::array::from_fn(|i| clamp_non_negative(frame.matrix.c[i])),
+        };
+        let target = self.marshal.decode(&self.marshal.encode(&clamped));
+        let identity = self.marshal.decode(&self.marshal.encode(&Mat3::IDENTITY));
+        (target, identity)
+    }
+
+    /// Write `live`'s outputs, target or identity, in the order given (D7/D10).
+    ///
+    /// `live` is a parameter rather than a `self.info` re-read so `apply` and `apply_selection` can
+    /// agree on ONE enumeration while the daemon's per-tick path pays exactly one roundtrip.
+    fn write_live(
+        &mut self,
+        frame: &Frame,
+        selected: &[u32],
+        live: &[OutputInfo],
+    ) -> Result<(), AdapterError> {
+        if live.is_empty() {
+            // Nothing to write means no commit either: a frame that addresses no output is not a
+            // frame the compositor can act on, and writing nothing is the honest reading.
+            return Ok(());
+        }
+        let (target, identity) = self.payloads(frame);
+        for info in live {
+            // The SELECTION decides the PAYLOAD; the ENUMERATION decides the WRITE SET. A name in
+            // `selected` that is not live is therefore ignored — the write set is never the
+            // selection.
+            let payload = if selected.contains(&info.registry_name) {
+                target
+            } else {
+                identity
+            };
+            match self.set_matrix(&info.output_name, payload) {
+                // `Applied` is the ONLY thing the fork ever says back, and there is no read-back
+                // to confirm it with (D9): `verify` answers `false` for exactly that reason.
+                Ok(_applied) => {}
+                // D18: a well-formed Err frame on a matrix write. The compositor processed the
+                // request and refused, and per the protocol's own contract its stored matrix is
+                // left untouched — so the previous frame's value still stands, which is why this
+                // is `InvalidMatrix` and not a softer refusal.
+                Err(NiriIpcError::Refused { message }) => {
+                    return Err(AdapterError::InvalidMatrix { detail: message });
+                }
+                // D4: anything else is OUTCOME-UNKNOWN. `into_adapter_error` refuses, and the
+                // next tick re-dials and re-drives from the top.
+                Err(other) => return Err(other.into_adapter_error()),
+            }
         }
         Ok(())
     }
@@ -601,6 +679,147 @@ pub fn enumerate(socket: &Path) -> Result<Vec<OutputInfo>, AdapterError> {
     let mut backend = NiriBackend::connect(socket)?;
     backend.refresh().map_err(|e| e.into_adapter_error())?;
     Ok(backend.info)
+}
+
+// ---------------------------------------------------------------------------
+// D3/D4/D6/D10: the every-output write seam
+// ---------------------------------------------------------------------------
+
+impl CtmBackend for NiriBackend {
+    /// A graded answer derived from what the socket actually established.
+    ///
+    /// 🔴 **WHAT THIS DOES NOT DECIDE: WHETHER THE FORK'S `ColorMatrix` ACTION ACTUALLY LANDS.**
+    /// That is D9's honesty and 08-02's to own: the probe answers "can I talk to this compositor
+    /// and does it have outputs to tint", which is a different and much weaker claim than "the
+    /// tint is on screen". Nothing here reads back a matrix, because there is no read-back to read
+    /// (D9).
+    ///
+    /// The three answers, ordered by how much they tell the user:
+    ///
+    /// * the socket is absent, unconnectable, or the roundtrip fails ⇒ `Absent`. This protocol is
+    ///   not here, and a host running upstream niri rather than the fork lands here too.
+    /// * `Version` succeeds and the enumeration is non-empty ⇒ `Present`.
+    /// * `Version` succeeds but the enumeration is EMPTY ⇒ `Absent`, not `PresentButDisabled`. An
+    ///   empty output set means there is nothing to tint, which is genuinely `Absent` — the exact
+    ///   reading `HyprlandBackend::probe` takes for an empty `wl_output` set.
+    /// * `Version` succeeds and `Outputs` is REFUSED ⇒ `PresentButDisabled`: the socket answers,
+    ///   so the compositor is reachable, but it will not enumerate. That is the "here and being
+    ///   ignored" case `ProbeResult`'s own doc names, and collapsing it into `Absent` would claim
+    ///   the protocol is missing when it is merely unhelpful.
+    fn probe(&mut self) -> ProbeResult {
+        let Ok(version) = self.version() else {
+            return ProbeResult::Absent;
+        };
+        match self.refresh() {
+            Ok(()) if self.info.is_empty() => ProbeResult::Absent,
+            Ok(()) => ProbeResult::Present,
+            Err(NiriIpcError::Refused { message }) => ProbeResult::PresentButDisabled {
+                reason: format!(
+                    "the socket answered Version ({version}) but refused the Outputs request: \
+                     {message}"
+                ),
+                remediation: "this compositor is reachable but will not enumerate its outputs, so \
+                              there is nothing to warm. If it is upstream niri rather than the CTM \
+                              fork, run meredian on the fork; if it is the fork, the socket may be \
+                              busy — the next probe re-dials"
+                    .into(),
+            },
+            // D4: every other failure is OUTCOME-UNKNOWN, and an unknown compositor is not a
+            // present one. The next probe re-dials from scratch.
+            Err(_) => ProbeResult::Absent,
+        }
+    }
+
+    fn outputs(&self) -> &[OutputInfo] {
+        &self.info
+    }
+
+    /// D10 / BACKEND-6 / 06-06: write EVERY live output, target or identity, in one name-sorted
+    /// sequence over the one persistent connection.
+    ///
+    /// 🔴 **ONE COMMIT PER FRAME TO EVERY LIVE OUTPUT — NOT ATOMIC, AND THAT IS THE CORRECT
+    /// SHAPE.** Perplexity confirms multiple requests are explicitly NOT an atomic batch on niri:
+    /// time passes between them. So the ordering is deterministic — name-sorted, matching D7's
+    /// index — and a mid-sequence failure drops the connection, refuses, and lets the next tick
+    /// reconnect and re-drive from the top. The reconciler's per-output diff already tolerates
+    /// exactly that, because a refused commit records nothing as applied.
+    ///
+    /// 🔴 **THE COMPLEMENT IS NEVER OMITTED: BACKEND-6.** An output outside the selection is
+    /// written `Mat3::IDENTITY` in the same sequence, never skipped. The protocol equivalent of
+    /// Hyprland's reset rule is a `Reset` request the adapter never sends here: this path writes
+    /// IDENTITY through the SAME codec route as the target, so the bytes on the wire are the bytes
+    /// the reconciler diffed for the complement too.
+    fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError> {
+        // P-11 / CORE-1: this protocol operates on LINEAR RGB. A gamma-encoded frame is REFUSED,
+        // never reinterpreted — reinterpreting it is precisely the failure the `ColorDomain`
+        // marker on the matrix exists to make impossible. `HyprlandBackend` refuses identically.
+        if frame.domain != ColorDomain::LinearLight {
+            return Err(AdapterError::UnsupportedDomain { got: frame.domain });
+        }
+
+        // 🔴 D6: ONE ENUMERATION PER COMMIT, AND IT IS THE WRITE SET. Read at call time, never a
+        // cached snapshot — the exact rule `daemon::commit_all`'s doc states.
+        self.refresh().map_err(|e| e.into_adapter_error())?;
+        // Cloned so the borrow of `self.info` ends before the writes need `&mut self`.
+        let live = self.info.clone();
+        self.write_live(frame, selected, &live)
+    }
+
+    /// The named all-selected case: [`Self::apply_selection`] with every live output.
+    ///
+    /// 🔴 **`apply` REFRESHES FIRST AND `apply_selection` REFRESHES AGAIN, SO THIS PAYS TWO
+    /// ENUMERATIONS.** That is deliberate and it is what `HyprlandBackend` does too — except there
+    /// the second refresh is a free local rebuild, while here it is a socket roundtrip. The
+    /// alternative — handing `apply_selection` a pre-built list — would make the two paths pay
+    /// different amounts and drift apart in what they actually write. Two roundtrips on a path the
+    /// daemon calls at the re-assert cadence, not per tick, is the cheaper of the two mistakes.
+    fn apply(&mut self, frame: &Frame) -> Result<(), AdapterError> {
+        self.refresh().map_err(|e| e.into_adapter_error())?;
+        let all: Vec<u32> = self.info.iter().map(|o| o.registry_name).collect();
+        self.apply_selection(frame, &all)
+    }
+
+    /// Hand the caller the event stream.
+    ///
+    /// 🔴 **THE RECEIVER IS HANDED OUT ONCE, AND A SECOND CALL OPENS A FRESH CHANNEL.**
+    /// `std::sync::mpsc::Receiver` is deliberately not `Clone`, which is exactly why the trait
+    /// takes `&mut self` — so this cannot return the same stream twice. A later call therefore
+    /// rotates the sender and drops whatever was queued in the gap: a caller that asks twice has
+    /// said it wants a new stream, and an unbounded replay buffer is not this adapter's problem.
+    /// [`crate::adapters::hyprland::HyprlandBackend::events`] takes the same shape.
+    ///
+    /// 🔴 **NO NEW CHANNEL IS CREATED HERE, AND NONE IS NEEDED.** The pair was built by `new`,
+    /// alongside the sender `refresh` sends on; this is the plain `std::sync::mpsc` channel
+    /// `CtmBackend::events` has always returned, and NOT a `calloop` event source. The single
+    /// executable `calloop::channel::channel()` in `src/daemon.rs` is untouched.
+    fn events(&mut self) -> Receiver<BackendEvent> {
+        match self.events_rx.take() {
+            Some(rx) => rx,
+            None => {
+                let (tx, rx) = channel();
+                self.events_tx = tx;
+                rx
+            }
+        }
+    }
+
+    /// P-5: a behavioural read-back, **never a declaration of success**.
+    ///
+    /// 🔴 **ALWAYS `false`, AND THAT IS THE HONEST ANSWER RATHER THAN A STUB.** niri's IPC has no
+    /// CTM read-back anywhere: the `Outputs` map has no CTM field, and there is no protocol-level
+    /// CTM query — `Set`/`Reset` and the `OutputConfigChanged: "Applied"` ack are the whole
+    /// surface (D9). So there is nothing to OBSERVE, and a `true` here would claim an observation
+    /// this adapter cannot make. This is the state BACKEND-9's `applied, not verifiable` wording
+    /// exists to describe, and `src/probe.rs` renders it.
+    fn verify(&mut self, _probe: &Frame) -> bool {
+        false
+    }
+
+    // `resync` is deliberately NOT overridden: the default `false` is the correct answer. There is
+    // no CTM manager to re-bind — the socket is the whole surface and a lost connection is simply
+    // re-dialled by the next request — so a rebind has nothing to do. Re-asserting is the
+    // reconciler's per-output diff (D6), and the 300 s re-assert (07-02) is the recovery for a
+    // forgotten temporary output change.
 }
 
 #[cfg(test)]

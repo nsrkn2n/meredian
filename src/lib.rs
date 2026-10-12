@@ -117,3 +117,9 @@ pub mod outputs;
 // `Unknown` (never a false `Inactive`) rather than failing to compile. The Hyprland half of
 // RESILIENCE-1 is SEEDED in `src/adapters/probe.rs` and deliberately untouched here.
 pub mod conflict;
+
+// ⚠️ 08-01 added NO top-level module, and none is needed: `adapters/niri.rs` is a SUBMODULE of the
+// existing `adapters` map, so `lib.rs` needs no declaration at all. This line is the one-line
+// pointer the plan asks for rather than a new paragraph — 08-01 shipped the fifth `CtmBackend`
+// (the niri fork's newline-framed JSON IPC, ungated, no protocol crate) and `src/core/` is
+// UNTOUCHED. The existing EIGHTH/NINTH/TENTH/ELEVENTH/TWELFTH notes above are NOT renumbered.
