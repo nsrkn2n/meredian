@@ -549,6 +549,61 @@ fn a_clean_diff_still_records_the_frame_as_applied() {
     );
 }
 
+/// 🔴 **THE ZERO-OUTPUT DAEMON IS WHERE THE `Ok(0)` HALF IS LOAD-BEARING — AND IT IS THE ONE
+/// CASE A `written > 0` GUARD SILENTLY CHANGES.**
+///
+/// ## WHY THIS TEST EXISTS AT ALL: IT CLOSED A MUTATION THAT SURVIVED
+///
+/// The mutation campaign for this plan ran `if written > 0 { state.last_committed = … }` — "only
+/// remember a frame if something was actually written" — and **every other test in this file stayed
+/// green**. That looked like a no-op, and it very nearly was recorded as one. It is not: with at
+/// least one live output the FIRST reconcile always writes, so a `written > 0` guard and the
+/// unconditional store are indistinguishable there. With **zero** live outputs the very first
+/// commit returns `Ok(0)` — MEASURED here, `written == 0` on the first AND the second call — and the
+/// two forms part company immediately.
+///
+/// ⚠️ **AND THIS IS A GENUINE DISAGREEMENT ABOUT HONESTY, SO IT IS NAMED.** The plan's rule
+/// (`applied` = the last successfully reconciled frame; `"nothing yet"` before the first) says
+/// `"warm"` here, because the reconcile SUCCEEDED. A reading that says a tint was applied to a
+/// screen that does not exist is also arguable. The plan's rule is what ships, and this test pins it
+/// so that a later "fix" of either kind is a deliberate, visible change rather than a drive-by.
+#[test]
+fn a_commit_with_no_live_outputs_still_records_the_frame_it_reconciled() {
+    let mut state = AppState::new(
+        Engine::new(core_config_at(3500.0)),
+        Box::new(FakeBackend::mirrored(&[])),
+        fade_duration(),
+    );
+    assert_eq!(
+        state.backend.outputs().len(),
+        0,
+        "🔴 the premise: this fixture is the NO-OUTPUT daemon, and it is the only state where the \
+         first reconcile can be a clean one"
+    );
+
+    let first = daemon::commit_all(&mut state, &warm_frame()).expect("an empty write set is not an error");
+    assert_eq!(first, 0, "🔴 MEASURED: with no live output the reconciler writes nothing");
+
+    let extras = state.status_extras();
+    assert_eq!(
+        extras.applied, "warm",
+        "🔴 the reconcile SUCCEEDED, so the frame it reconciled IS the applied one — a `written > 0` \
+         guard would report `nothing yet` here and nothing else in this file would notice"
+    );
+    assert!(
+        extras.verified.starts_with("applied, not verifiable"),
+        "🔴 and the verification claim must move with it, rather than staying on `nothing applied \
+         yet` for a frame the reconciler accepted. Got {:?}",
+        extras.verified
+    );
+
+    // 🔴 AND THE SECOND PASS IS STILL `Ok(0)`, so the row above is about the FIRST clean diff and
+    // not about a state that had already been recorded.
+    let second = daemon::commit_all(&mut state, &warm_frame()).expect("still an empty write set");
+    assert_eq!(second, 0);
+    assert_eq!(state.status_extras().applied, "warm");
+}
+
 // ---------------------------------------------------------------------------
 // The three strings — enumerated, never a bare success
 // ---------------------------------------------------------------------------
