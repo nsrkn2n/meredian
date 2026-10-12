@@ -198,15 +198,39 @@ pub fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override {
     }
 }
 
-/// The exact key set `Status()` emits, so a test asserts the SET rather than five separate greps.
+/// The exact key set `Status()` emits, so a test asserts the SET rather than eight separate greps.
 ///
-/// `04-CONTEXT.md` fixes these five names. A sixth key is a silent interface change.
-pub const STATUS_KEYS: [&str; 5] = [
+/// ## 🔴 `04-CONTEXT.md` FIXED FIVE NAMES. `07-CONTEXT.md` DELIBERATELY EXTENDED THE SET TO EIGHT.
+///
+/// **RECORDED, NOT DELETED — and the reason this paragraph still exists is that the NEXT addition
+/// has to be recorded too.** The sentence this replaced read: *"A sixth key is a silent interface
+/// change."* That sentence was true when it was written and this phase is the recorded exception:
+///
+/// - **07-03 / RESILIENCE-4 + RESILIENCE-5** appends `desired`, `applied` and `verified` — the
+///   three HONEST-STATUS strings. They are appended AFTER the original five, never interleaved:
+///   the ORDER is the contract, because `StatusDocument`'s field order mirrors this array and the
+///   ROADMAP's exit gate `meredian status --json | jq '{desired, applied, verified}'` reads them
+///   by name from the rendered line.
+/// - **The name `verified` is deliberate and so is its TYPE.** It is a STRING carrying BACKEND-9's
+///   `applied, not verifiable (…)` literal family, not a boolean: P-5 requires the status surface
+///   to SAY that read-back is impossible, and a boolean can only say true or false — one of which
+///   is the bare success this phase exists to forbid.
+/// - **What is still forbidden is an UNRECORDED key.** A ninth key added without a `07-CONTEXT.md`
+///   entry of this shape is the silent interface change this constant was built to make visible,
+///   and `tests/control_interface.rs` asserts the whole set — count AND names — so the addition
+///   cannot land quietly. The three new names travel together: the daemon producer
+///   (`CoreMsg::StatusExtras`), the D-Bus reply (`dbus_iface::status`) and the client renderer
+///   (`control::client::render_status_json`) all move in one task, because `status_json` rejects a
+///   reply missing ANY entry of this array.
+pub const STATUS_KEYS: [&str; 8] = [
     "enabled",
     "override",
     "t",
     "transitioning",
     "next_transition",
+    "desired",
+    "applied",
+    "verified",
 ];
 
 /// What `Status()` reports.
@@ -227,11 +251,33 @@ pub struct StatusReport {
     /// The next scheduled transition, or `None` when the schedule will not fire one — which is
     /// exactly what `Override::Disabled` means.
     pub next_transition: Option<chrono::DateTime<chrono::Utc>>,
+    /// 🔴 **RESILIENCE-4: WHAT THE ENGINE IS AIMING AT**, as the same two words
+    /// `daemon::describe_matrix` gives every matrix.
+    ///
+    /// ⚠️ **`desired` AND `applied` CAN DISAGREE, AND THAT IS THE POINT.** Mid fade-out `desired`
+    /// has already gone `neutral` while `applied` still reads `warm` until the last frame lands —
+    /// the exact window in which a single "is it warm?" field would be lying. A report that merged
+    /// them could not express the state it exists to describe.
+    pub desired: String,
+    /// 🔴 **RESILIENCE-4: WHAT THE LAST SUCCESSFULLY RECONCILED FRAME WAS**, or `"nothing yet"`
+    /// before the daemon has committed one.
+    ///
+    /// ⚠️ It is HISTORY, not a cache of now: the daemon records the frame a successful
+    /// `commit_all` wrote, and a frame that could not be written leaves it unchanged — because an
+    /// unwritten frame is not applied.
+    pub applied: String,
+    /// 🔴 **RESILIENCE-5: A VERIFICATION-CAPABILITY STRING, NEVER A BOOLEAN.**
+    ///
+    /// Where read-back is impossible the daemon reports BACKEND-9's literal family —
+    /// `applied, not verifiable (<reason>)` — because P-5 forbids reporting a silent no-op as
+    /// success and a `true` here would be exactly that. No value this field can hold is a bare
+    /// success word.
+    pub verified: String,
 }
 
 impl StatusReport {
-    /// The five documented keys, in `STATUS_KEYS` order, so a serialiser cannot invent one.
-    pub fn keys(&self) -> [&'static str; 5] {
+    /// The eight documented keys, in `STATUS_KEYS` order, so a serialiser cannot invent one.
+    pub fn keys(&self) -> [&'static str; 8] {
         STATUS_KEYS
     }
 }
@@ -256,6 +302,34 @@ pub trait ControlDispatch: Send + Sync + 'static {
         arg: Option<bool>,
         reply: crate::daemon::Reply<(Override, bool, f64, bool)>,
     );
+
+    /// 🔴 **RESILIENCE-4 + RESILIENCE-5: THE THREE HONEST STATUS STRINGS, READ FROM THE LOOP.**
+    ///
+    /// Returns `(desired, applied, verified)` — see [`STATUS_KEYS`] for what the three names mean
+    /// and why `verified` is a string carrying BACKEND-9's literal rather than a boolean.
+    ///
+    /// ⚠️ **IT ASKS THE LOOP AND KEEPS NO CACHE**, for exactly the reason [`ControlDispatch::current`]
+    /// does: LIFECYCLE-1 forbids shared mutable state near `AppState`, and a cache of the last
+    /// answered triple could disagree with the loop. A `Cache` here would be a status surface lying
+    /// about the daemon — the defect P-5 exists to prevent, introduced by the fix for it.
+    ///
+    /// 🔴 **RETURNS `("unknown", "unknown", "unknown")` WHEN THE LOOP CANNOT ANSWER — NEVER A
+    /// FABRICATED SUCCESS.** A dead loop must not become `"applied, not verifiable (…)"` for a
+    /// daemon that applied nothing, and it certainly must not become a bare success word. The
+    /// honest-unknown triple is the same posture [`ControlDispatch::current`] takes when its own
+    /// bounded read times out.
+    ///
+    /// ⚠️ **THE DEFAULT IS THE ANSWER FOR "CANNOT ANSWER", NOT A PLACEHOLDER.** A dispatcher that
+    /// has no loop to ask — the inert one in `tests/control_interface.rs`, or any implementor in a
+    /// build with no loop at all — genuinely has no state to report, and `"unknown"` is the honest
+    /// reading. An implementation that CAN ask overrides this with a real round trip
+    /// (`daemon::ControlPlane` does, in `src/daemon.rs`). The alternative — no default — would make
+    /// every future implementor spell the unknown triple, and one that spelled it as `"warm"`
+    /// would be a silent lie with no type to catch it.
+    fn status_extras(&self) -> (String, String, String) {
+        let unknown = || String::from("unknown");
+        (unknown(), unknown(), unknown())
+    }
 }
 
 /// CONTROL-2's fixed interface, plus the RECORDED AMENDMENT that adds the `Override` property.
@@ -296,7 +370,7 @@ pub mod dbus_iface {
     use std::collections::HashMap;
     use std::sync::Arc;
     use zbus::names::InterfaceName;
-    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::zvariant::{OwnedValue, Str, Value};
 
     /// The exported interface object. It holds ONLY a dispatcher — never an `AppState`, never a
     /// `Mutex` over one. Anything else would be the shared-interior-mutability defect
@@ -489,6 +563,18 @@ pub mod dbus_iface {
         /// change and cannot itself change state. The three `t`/`transitioning`/`next_transition`
         /// values below are placeholders filled in by `04-03`, which is the only layer that can read
         /// the engine's `Snapshot`; until then they are honest zeros rather than invented numbers.
+        ///
+        /// 🔴 **RESILIENCE-4 / RESILIENCE-5: THE LAST THREE INSERTS ARE THE HONEST-STATUS HALF, AND
+        /// THEY ARE `D-Bus` STRINGS BECAUSE A BOOLEAN CANNOT SAY WHAT P-5 REQUIRES.** `desired` and
+        /// `applied` are the engine's target and the last reconciled frame, and they are allowed to
+        /// disagree — mid fade-out `desired` is already `neutral` while `applied` is still `warm`.
+        /// `verified` carries BACKEND-9's `applied, not verifiable (<reason>)` literal, so the
+        /// surface SAYS that read-back is impossible instead of returning a `true` that would be
+        /// indistinguishable from the success it is not.
+        ///
+        /// ⚠️ `status_extras()` is a bounded round trip to the loop, exactly like `current()`. It is
+        /// still a READ: it posts nothing that changes state, and a loop that cannot answer yields
+        /// the honest `"unknown"` triple rather than a fabricated one.
         async fn status(&mut self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
             let now = self.dispatch.current();
             let mut map = HashMap::new();
@@ -504,6 +590,22 @@ pub mod dbus_iface {
                 "next_transition".to_string(),
                 OwnedValue::from(zbus::zvariant::Optional::<i64>::from(None)),
             );
+            // 🔴 APPENDED, NEVER INTERLEAVED: the insertion order here mirrors `STATUS_KEYS` because
+            // that array IS the contract and `control::client::render_status_json` reads its three
+            // fields in this order. A key inserted between two of the original five would move every
+            // downstream reader's field order without any recorded decision.
+            //
+            // ⚠️ `OwnedValue::from(String)` DOES NOT EXIST — MEASURED against the vendored zvariant
+            // 5.15.0 (`owned_value.rs`'s `to_value!` list is u8/bool/i16/u16/i32/u32/i64/u64/f64/
+            // `Str`/`ObjectPath`, plus `HashMap`, `Optional` and `Signature`). The plan's literal
+            // spelling fails with E0277. The working one goes through `Str`, which `zvariant` uses
+            // for exactly this wire type, and which has `From<String>` (`zcheapstr-1.1.0`
+            // `str.rs:148`). On the READ side the client's `downcast_ref::<String>()` works because
+            // `from_value.rs:133` has `impl TryFrom<&Value<'_>> for String`.
+            let (desired, applied, verified) = self.dispatch.status_extras();
+            map.insert("desired".to_string(), OwnedValue::from(Str::from(desired)));
+            map.insert("applied".to_string(), OwnedValue::from(Str::from(applied)));
+            map.insert("verified".to_string(), OwnedValue::from(Str::from(verified)));
             Ok(map)
         }
 

@@ -168,16 +168,68 @@ fn set_enabled_true_clears_any_ephemeral_override() {
     );
 }
 
+/// 🔴 THE STATUS KEY SET IS **EIGHT**, AND THE COUNT IS PART OF THE CONTRACT.
+///
+/// ## ⚠️ WHY THIS WAS FIVE AND IS NOW EIGHT — RECORDED, NOT DISCOVERED
+///
+/// The sentence this assertion replaced read *"a sixth key is a silent interface change"*, and it
+/// was TRUE when `04-CONTEXT.md` wrote it. `07-CONTEXT.md` (RESILIENCE-4 / RESILIENCE-5, plan
+/// 07-03) deliberately extends the set with `desired`, `applied` and `verified` — the three
+/// honest-status strings — and the comment above [`STATUS_KEYS`] now records that addition BY NAME.
+///
+/// The rule that survived the change is the one this test enforces: the set is whole-set-equal to
+/// the documented names, so an **unrecorded** ninth key fails here instead of shipping. The message
+/// below says so in the same words the old one used, because the next reader is the one who has to
+/// record the next addition.
 #[test]
-fn status_key_set_is_exactly_the_five_documented_keys() {
-    assert_eq!(STATUS_KEYS.len(), 5, "the status key count is itself part of the contract");
+fn status_key_set_is_exactly_the_eight_documented_keys() {
+    assert_eq!(
+        STATUS_KEYS.len(),
+        8,
+        "🔴 the status key count is itself part of the contract. 04-CONTEXT fixed five; 07-CONTEXT \
+         recorded `desired`/`applied`/`verified` as the deliberate 5 -> 8 extension (RESILIENCE-4 + \
+         RESILIENCE-5). An UNRECORDED ninth key is a silent interface change."
+    );
     let mut got = STATUS_KEYS.to_vec();
     got.sort_unstable();
-    let mut want = vec!["enabled", "override", "t", "transitioning", "next_transition"];
+    let mut want = vec![
+        // 04-CONTEXT's five.
+        "enabled",
+        "override",
+        "t",
+        "transitioning",
+        "next_transition",
+        // 07-CONTEXT's three, recorded in `src/control/mod.rs` above the constant.
+        "desired",
+        "applied",
+        "verified",
+    ];
     want.sort_unstable();
     assert_eq!(
         got, want,
-        "Status() must emit EXACTLY these five keys — a sixth is a silent interface change"
+        "🔴 Status() must emit EXACTLY these eight keys — a ninth is a silent interface change"
+    );
+
+    // 🔴 ORDER IS THE CONTRACT TOO, and the whole-set comparison above cannot see it: `got` and
+    // `want` are both sorted. `render_status_json` emits its fields in declaration order and the
+    // ROADMAP gate reads `{desired, applied, verified}` by NAME from the rendered line, so an
+    // interleaved append would silently move every downstream reader's field order. Asserted on the
+    // UNSORTED array so the first five positions are demonstrably untouched by the 07-03 extension.
+    assert_eq!(
+        STATUS_KEYS.to_vec(),
+        vec![
+            // 04-CONTEXT's five, in their recorded positions — 07-03 did not interleave.
+            "enabled",
+            "override",
+            "t",
+            "transitioning",
+            "next_transition",
+            // 07-CONTEXT's three, appended in the order it records them.
+            "desired",
+            "applied",
+            "verified",
+        ],
+        "🔴 STATUS_KEYS order IS the contract: 07-03 appended three keys, it did not interleave them"
     );
 }
 
@@ -220,6 +272,17 @@ mod method_set {
             _arg: Option<bool>,
             _reply: meredian::daemon::Reply<(Override, bool, f64, bool)>,
         ) {
+        }
+        /// 🔴 RESILIENCE-4: the unknown triple, SPELLED OUT HERE rather than left to the trait's
+        /// default, so this impl is a complete statement of what "a dispatcher with no loop" says.
+        ///
+        /// ⚠️ The override is load-bearing as a WITNESS, not as a requirement: the trait's own
+        /// default already returns exactly this, so the two agree by construction today — and the
+        /// point is that a dispatcher with nothing to read must say `unknown`, never a success
+        /// word. `daemon::ControlPlane` overrides it with a real round trip; see `src/daemon.rs`.
+        fn status_extras(&self) -> (String, String, String) {
+            let unknown = || String::from("unknown");
+            (unknown(), unknown(), unknown())
         }
     }
 
