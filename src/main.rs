@@ -1053,10 +1053,20 @@ fn graded_probe(kind: detect::CompositorKind) -> (probe::ProbeReport, bool) {
             // why `render:non_shader_cm` reads `unknown` rather than `0` on a machine without
             // `hyprctl`, which `tests/probe_cli.rs` asserts.
             let read = probe::RenderSettingsReader::render_settings(&settings);
-            let absent = probe::ProbeReport::absent(
-                &read,
-                "hyprland_ctm_control_manager_v1 is not in this compositor's wl_registry",
-            );
+            // 🔴 07-04 / RESILIENCE-5: the absent detail is the SURFACE's own sentence, read from
+            // `status::surface_line` rather than written here. This call site used to hardcode the
+            // Hyprland string, so on mutter, KDE, X11 and wlroots a user was told the protocol was
+            // missing from a registry that was never the surface in question — the same generic
+            // answer for four different situations, which is precisely the silent-omission failure
+            // this plan exists to close.
+            //
+            // ⚠️ The kind is the CALLER's `surface_kind(detection.kind, detection.hint)`, NOT
+            // `detection.kind`: see the note on the parameter above and `conflict::surface_kind`.
+            // On a GNOME-on-X11 session the hint names mutter and the mutter sentence is the true
+            // one there; on a session that names no desktop the kind stands and the X11 sentence is
+            // returned. Either way it is ONE string per surface, and the same constant
+            // `chosen_capability` puts in `WritePath::ProbeOnly` for that kind.
+            let absent = probe::ProbeReport::absent(&read, status::surface_line(kind));
             (absent, false)
         }
     };
@@ -1106,9 +1116,25 @@ fn chosen_capability(detection: &detect::Detection) -> ChosenCapability {
         gnome_shell: FamilySignals::from_tree(&detect::ProcTree).gnome_shell,
         kwin_bus_name: FamilySignals::from_names(&detect::BusctlNames).kwin_bus_name,
     };
+    // 🔴 07-04: the SURFACE kind, not `detection.kind` — the same expression the probe half uses.
+    //
+    // Before this the capability half read `detection.kind` while the probe half read
+    // `conflict::surface_kind(detection.kind, detection.hint)`, and the two could name DIFFERENT
+    // surfaces in ONE report: on a GNOME-on-X11 session the probe's absent detail is mutter's
+    // sentence (the hint names the DE) while the capability line said `Gamma` +
+    // `ProbeOnly(X11_GAMMA_DECLINED)` from the X11 kind. Two surfaces, one session, one report.
+    //
+    // It is also D7-2's recorded root cause: `detect()` can return `Unknown` on a real GNOME/KDE
+    // session (the desktop name never reaches `kind`), so `capability:` read `None` where BACKEND-2
+    // requires `Temperature`. Reading the surface kind here does not weaken BACKEND-12's rule —
+    // `status::temperature_for`'s `Unreadable` branch answers `DesktopHintOnly` and labels the
+    // report UNCONFIRMED, so the hint can choose WHICH question is asked and the corroborating read
+    // still decides the confidence. That is the same trade `conflict::read_conflict` already makes.
+    //
     // The runtime feature gate, handed from the ONE place that knows the cfg keys. `status` is NOT
     // where a `#[cfg]` would go — see `src/status.rs`'s module doc.
-    status::chosen_capability(detection.kind, &meredian::backend_gate::compiled_backends(), signals)
+    let surface = conflict::surface_kind(detection.kind, detection.hint);
+    status::chosen_capability(surface, &meredian::backend_gate::compiled_backends(), signals)
 }
 
 // ---------------------------------------------------------------------------
