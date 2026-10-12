@@ -310,11 +310,21 @@ pub fn live_two_outputs() -> Value {
 
 /// The same two entries as [`live_two_outputs`], serialized with **`eDP-1` first**.
 ///
-/// 🔴 **WHY THIS EXISTS.** D17 records that the real server sends the map alphabetically
-/// (`HDMI-A-1` before `eDP-1`) and that this is a property of the SERVER, not a contract — so the
-/// adapter must re-derive its own ordering (D7) rather than trust the reply's. `serde_json`'s
-/// default map is itself sorted, so building the value again cannot produce the reversed order;
-/// the entries are therefore re-assembled as TEXT, which is what actually crosses the socket.
+/// 🔴 **WHY THIS EXISTS, AND THE MEASURED LIMIT ON WHAT IT CAN PROVE.** D17 records that the real
+/// server sends the map alphabetically (`HDMI-A-1` before `eDP-1`) and that this is a property of
+/// the SERVER, not a contract — so the adapter is expected to re-derive its own ordering (D7)
+/// rather than trust the reply's. The entries are re-assembled as TEXT because building the
+/// `Value` again cannot produce the reversed order.
+///
+/// ⚠️ **MEASURED, AND IT BOUNDS WHAT THIS FIXTURE CAN WITNESS:** `serde_json`'s default `Map` is a
+/// `BTreeMap`, so `from_str` RE-SORTS the map and the reversed order never reaches
+/// `infos_from_outputs`. The fixture therefore proves that the reversed BYTES parse into the right
+/// two outputs with the right descriptions — not that the adapter sorts something it was handed
+/// unsorted. The ordering contract itself is pinned by the `registry_name` assertions in
+/// `src/adapters/niri.rs`'s own test and by `tests/niri_adapter.rs`'s
+/// `the_published_outputs_are_honest`, and mutation M2' (reversing the index) is what goes red.
+/// Deleting `names.sort()` from the adapter is a NO-OP for the same reason, and that is recorded in
+/// the adapter's own doc rather than smoothed over.
 pub fn live_two_outputs_reversed_line() -> String {
     let map = live_two_outputs();
     let edp = serde_json::to_string(&map["eDP-1"]).expect("a Value always serializes");
@@ -498,10 +508,20 @@ fn serve(stream: std::os::unix::net::UnixStream, script: &[Rule], requests: &Mut
             return; // nothing in the script matches: the connection is dropped
         };
         let rule = &script[index];
+        // 🔴 **A SILENT REPLY KEEPS THE CONNECTION OPEN.** The first draft RETURNED here, which
+        // dropped the stream and gave the client an immediate EOF — so the "silent socket" fixture
+        // was really a closed one, and every deadline witness it was supposed to prove was instead
+        // measuring the EOF path. MEASURED: with `return`, mutation M6c (both timeout sites
+        // removed) still passed, because the read never had to wait for anything. Continuing the
+        // loop instead blocks the handler on the next `read_line`, so the client's read genuinely
+        // waits — and the handler self-terminates after its own generous server-side timeout.
+        if matches!(rule.reply, Reply::Silent) {
+            continue;
+        }
         let mut bytes = match &rule.reply {
             Reply::Json(value) => serde_json::to_vec(value).expect("a Value always serializes"),
             Reply::Line(text) => text.clone().into_bytes(),
-            Reply::Silent => return, // accepted, and never answered — the deadline fixture
+            Reply::Silent => unreachable!("handled above"),
         };
         // 🔴 THE FRAMING NEWLINE IS THE FIXTURE'S JOB TO SEND, AND THE ADAPTER'S JOB TO REQUIRE.
         // The protocol is one JSON value per line (D2), so a reply without the terminator is a

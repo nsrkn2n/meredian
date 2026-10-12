@@ -589,6 +589,39 @@ fn the_module_map_declares_five_modules_and_claims_no_count() {
         "niri is declared, and ungated: {modules:?}"
     );
 
+    // 🔴 **THE UNGATED CLAIM IS A SOURCE-SHAPE ASSERTION, AND IT HAS TO BE.** `cargo check --lib
+    // --no-default-features --features backend-x11` cannot distinguish an ungated module from one
+    // that is simply ABSENT — both exit 0 — so the only falsifiable witness is that no `#[cfg]`
+    // line gates the niri declaration. MEASURED: gating it on `backend-hyprland` turns this red
+    // while the `--lib` check stays green, which is exactly why the check lives here.
+    let lines: Vec<&str> = src.lines().map(str::trim).collect();
+    let niri_at = lines
+        .iter()
+        .position(|l| l.starts_with("pub mod niri;"))
+        .expect("niri is declared");
+    let cfg_directly_above = lines[..niri_at]
+        .iter()
+        .rev()
+        .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('*'))
+        .is_some_and(|l| l.starts_with("#[cfg"));
+    assert!(
+        !cfg_directly_above,
+        "D12: niri must be UNGATED — it imports no protocol crate; found a cfg above it"
+    );
+    // And the contrast, so the check above is not vacuous: hyprland IS gated.
+    let hypr_at = lines
+        .iter()
+        .position(|l| l.starts_with("pub mod hyprland;"))
+        .expect("hyprland is declared");
+    assert!(
+        lines[..hypr_at]
+            .iter()
+            .rev()
+            .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('*'))
+            .is_some_and(|l| l.starts_with("#[cfg")),
+        "the contrast must hold, or the check above is measuring nothing"
+    );
+
     // D12's second half: the prose must not claim a count.
     let doc_lines: Vec<&str> = src
         .lines()

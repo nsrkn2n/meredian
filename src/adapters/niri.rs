@@ -598,6 +598,16 @@ fn infos_from_outputs(value: &Value) -> Result<Vec<OutputInfo>, AdapterError> {
     })?;
 
     // Sort the KEYS and assign 0..n. Rebuilt on every enumeration — D7.
+    //
+    // 🔴 **MEASURED: THE SORT IS DEFENCE-IN-DEPTH, NOT THE LOAD-BEARING STEP, AND THE MUTATION
+    // CAMPAIGN PROVED IT.** Deleting this line changes nothing, because `serde_json`'s default
+    // `Map` is a `BTreeMap` and `keys()` is already sorted — so the ordering guarantee is
+    // serde_json's as much as it is this function's. Recorded rather than papered over: the
+    // alternative is a test that appears to prove order-independence while the ORDER of the reply
+    // is discarded by the parser before this function sees it. The witness
+    // `niri_enumeration_is_name_sorted_and_registry_names_follow_the_sort` pins the RESULT
+    // contract (0..n in name-sorted order), and mutation M2' — reversing the index assignment —
+    // is what goes red.
     let mut names: Vec<&String> = map.keys().collect();
     names.sort();
 
@@ -854,6 +864,13 @@ mod tests {
 
     /// The two live outputs from this host, in **name-sorted** order regardless of the order the
     /// fixture serves them.
+    ///
+    /// 🔴 **WHAT THIS WITNESS DOES AND DOES NOT PROVE, MEASURED.** It pins the RESULT contract —
+    /// `registry_name` is 0..n in name-sorted order — which mutation M2' (reversing the index)
+    /// breaks and which a hash or a stable-per-process id would break differently. It does NOT
+    /// prove that the adapter sorts an UNSORTED map, because `serde_json`'s default `Map` is a
+    /// `BTreeMap` that re-sorts on parse; see `infos_from_outputs`'s own note. The two halves are
+    /// deliberately separated rather than claimed together.
     #[test]
     fn niri_enumeration_is_name_sorted_and_registry_names_follow_the_sort() {
         // The fixture serves eDP-1 FIRST — the opposite of what the real socket does — so the
