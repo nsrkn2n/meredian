@@ -144,6 +144,18 @@ impl PrivateBus {
 
         Ok(Self { child, address: line.trim().to_string() })
     }
+
+    /// The bus's own address, so an including target can point a PRODUCTION connection at
+    /// this daemon without spawning a second one.
+    ///
+    /// 🔴 07-01 NEEDED THIS AND NOTHING ELSE NEW. The conflict-detection live tests drive the
+    /// REAL `SessionBus`, which resolves `DBUS_SESSION_BUS_ADDRESS` itself — there is no address
+    /// parameter in the shipped API — so the test must know the address this daemon owns.
+    /// [`Fixture`] already has an accessor for the same reason (`Fixture::address`); this is the
+    /// same one method on the daemon that serves it.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
 }
 
 impl Drop for PrivateBus {
