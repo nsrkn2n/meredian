@@ -145,6 +145,29 @@ on (Q-15), so the X11 gamma surface is declined in v0.1; meredian reports this a
 
 pub const NO_SURFACE: &str = "this compositor exposes no colour-control surface meredian drives";
 
+/// 🔴 07-04 / D7-6 — THE HONESTY LINE `meredian status` (the TEXT form) has always been missing.
+///
+/// `render` prints it verbatim. It is a `const` rather than an inline literal for the reason the
+/// four surface sentences above are: a message to a user belongs somewhere a test can pin it, and
+/// `src/status.rs`'s own witness asserts on this constant rather than on a string duplicated into
+/// the test. Two copies of a disclaimer is how a disclaimer drifts.
+///
+/// ⚠️ The count is a DIGIT ("all 8 keys") and not a word, and that is a load-bearing choice: the
+/// witness builds `format!("all {} keys", STATUS_KEYS.len())` and compares, so a NINTH key added
+/// to `Status()` without updating this sentence turns the claim into a lie and goes red. The
+/// spelled-out form would have made that invariant uncheckable.
+///
+/// ⚠️ The names `desired`, `applied` and `verified` are the three 07-03 appended to
+/// [`crate::control::STATUS_KEYS`], spelled here in the report's own label grammar — one space
+/// after the colon, exactly like every other line — so a reader can find them in the `--json`
+/// output they are told to run.
+pub const DAEMON_NOT_CONTACTED_LINE: &str = "daemon: not contacted — this is a LOCAL summary of \
+the compositor, so the daemon's desired, applied and verified are not in it; `meredian status \
+--json` reports all 8 keys\n";
+
+/// The continuation line's indent, so it aligns under `DAEMON_NOT_CONTACTED_LINE`'s value.
+pub const DAEMON_CONTACTED_INDENT: usize = 8;
+
 /// 🔴 **07-04: THE HYPRLAND ABSENT DETAIL, MOVED HERE SO THERE IS EXACTLY ONE COPY OF IT.**
 ///
 /// Until 07-04 this sentence was a string literal inside `src/main.rs`'s `graded_probe`. It is a
@@ -663,6 +686,36 @@ pub fn render(v: &StatusView<'_>) -> String {
         None => out.push_str("verify: not run\n"),
     }
 
+    // 🔴 07-04 / D7-6 — **THE DAEMON'S THREE KEYS, NAMED SO THEY CANNOT BE SILENTLY ABSENT.**
+    //
+    // MEASURED, and it was a silent omission until this line shipped: `meredian status` — the
+    // HUMAN-readable form, and the one a user is likeliest to type — is a LOCAL assembler. It
+    // reads the config file, the location cache and the compositor, and it never contacts the
+    // daemon at all (`src/control/client.rs`'s own doc says as much of the `--json` reader: a
+    // pure D-Bus client). 07-03 extended `Status()` from five keys to EIGHT, and the three new
+    // ones are all DAEMON state, so this surface carried none of them and said nothing about
+    // their absence. A user who typed `status` and got a complete-looking report had no way to
+    // learn that the honesty half of the interface was one flag away.
+    //
+    // ⚠️ **THIS LINE IS NOT A WIDENING OF THE LOCAL REPORT, AND THAT IS DELIBERATE.** The honest
+    // shape of "give the text form the three keys" is a daemon read, and a daemon read belongs to
+    // `--json`: this half of `status` MUST keep working on a box with no daemon at all (05-05's
+    // recorded decision, and the reason `--json` is a separate branch). So the choice made here
+    // is the other one the plan allowed — say plainly what this report is, and name what it is
+    // not together with the command that answers the question. LOCATION-7's "never a blank
+    // field" rule governs a field that HAS an answer; a key that cannot be answered locally must
+    // be SAID, not filled with an `n/a` that reads like a measurement of zero.
+    //
+    // The wording names all three keys, so a reader learns they exist, and names the command
+    // that reports them.
+    out.push_str(DAEMON_NOT_CONTACTED_LINE);
+    out.push_str(&format!(
+        "{indent}(the `verify:` line above is THIS report's probe self-test, which answers a \
+         different question from the daemon's `verified`)\n",
+        indent = " "
+            .repeat(DAEMON_CONTACTED_INDENT)
+    ));
+
     out.push_str(&format!("settings: {}\n", v.settings_line));
 
     // 🔴 05-05 / LOCATION-7's block, appended after the `settings:` line in the same shape as
@@ -751,12 +804,14 @@ fn ctm_word(r: &ProbeResult) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        LIVE_WINDOW_S, LocationStatus, capability_line, chosen_capability, location_age, location_km,
-        notes_for, render, signal_lines, surface_line, temperature_for, CapabilityEvidence,
-        ChosenCapability, FamilySignals, Signal, StatusView, WritePath, HYPRLAND_CTM_NOT_IN_REGISTRY,
+        DAEMON_CONTACTED_INDENT, DAEMON_NOT_CONTACTED_LINE, LIVE_WINDOW_S, LocationStatus,
+        capability_line, chosen_capability, location_age, location_km, notes_for, render,
+        signal_lines, surface_line, temperature_for, CapabilityEvidence, ChosenCapability,
+        FamilySignals, Signal, StatusView, WritePath, HYPRLAND_CTM_NOT_IN_REGISTRY,
         KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE, X11_GAMMA_DECLINED,
     };
     use crate::backend::{ProbeResult, TintCapability};
+    use crate::control::STATUS_KEYS;
     use crate::detect::{CompositorKind, DetectError, Detection, NameSource, ProcessTree};
 
     // A private local stand-in is needed because `detect`'s own fakes live in its private test
@@ -1510,6 +1565,83 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 capability_line(&c)
             );
         }
+    }
+
+    /// 🔴 07-04 / D7-6 — **THE WITNESS THAT THE TEXT FORM SAYS WHAT IT DOES NOT KNOW.**
+    ///
+    /// `meredian status` (the TEXT form) never contacts the daemon: it is a local assembler over
+    /// the config, the location cache and the compositor. So the three keys 07-03 added to
+    /// `Status()` — `desired`, `applied`, `verified` — are absent from it, and until this line
+    /// shipped nothing said so. The test has three jobs, and they are the three ways this could
+    /// silently regress:
+    ///
+    /// 1. the line is PRINTED, so a reader learns the daemon half exists;
+    /// 2. the three key names it names are REAL members of `STATUS_KEYS`, so the sentence cannot
+    ///    point at keys that do not exist (the drift that turns a helpful line into a lie);
+    /// 3. no `desired:` / `applied:` / `verified:` LINE is rendered, so the text form does not
+    ///    grow a value for a key it cannot answer — which would look like a measurement.
+    #[test]
+    fn the_text_form_names_the_daemon_keys_it_cannot_answer() {
+        let c = chosen_capability(
+            CompositorKind::Gnome,
+            &["gnome"],
+            FamilySignals { gnome_shell: Signal::Present, kwin_bus_name: Signal::Absent },
+        );
+        let ctm = ProbeResult::Absent;
+        let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
+        let text = render(&view(&d, &c, &ctm, &NO_LOC));
+
+        // (1) The line is there, verbatim, in the report's own label grammar.
+        assert!(text.contains(DAEMON_NOT_CONTACTED_LINE), "{text}");
+        assert!(
+            text.contains("daemon: not contacted"),
+            "one space after the colon, like every other label in this report: {text}"
+        );
+        assert!(text.contains("--json"), "and it must name the command that answers: {text}");
+
+        // (2) Every key the sentence names is a real key. Read out of the line rather than
+        // restated, so the assertion is about what was SHIPPED and not about what a test author
+        // remembered.
+        for key in ["desired", "applied", "verified"] {
+            assert!(
+                DAEMON_NOT_CONTACTED_LINE.contains(key),
+                "the line must name `{key}`, or a reader never learns the key exists"
+            );
+            assert!(
+                STATUS_KEYS.contains(&key),
+                "the line names `{key}`, which is not in STATUS_KEYS — the sentence has drifted \
+                 from the interface it describes"
+            );
+        }
+        // The count must be TRUE, and that makes it a real assertion rather than decoration: the
+        // sentence promises "all eight keys" and 07-03 shipped exactly eight. A ninth key added
+        // without updating this line turns the claim into a lie, and only this catches it. ⚠️
+        // Assembled from the constant rather than spelled literally, so the test measures the
+        // interface and not a test author's memory of it.
+        assert!(
+            DAEMON_NOT_CONTACTED_LINE.contains(&format!("all {} keys", STATUS_KEYS.len())),
+            "the line says `--json` reports all {} keys; STATUS_KEYS now has {} — the sentence must \
+             be updated with the interface, or it is promising something untrue",
+            STATUS_KEYS.len(),
+            STATUS_KEYS.len()
+        );
+
+        // (3) No value line for any of the three. `n/a` here would read as a measurement of zero
+        // rather than the absence of a daemon, which is the silent-omission failure in a new shape.
+        for key in ["desired", "applied", "verified"] {
+            let label = format!("{key}:");
+            assert!(
+                !text.lines().any(|l| l.starts_with(&label)),
+                "the text form must not render a `{label}` line — it has no daemon to read"
+            );
+        }
+        // The continuation line aligns under the value, so the block reads as one statement.
+        let cont = " ".repeat(DAEMON_CONTACTED_INDENT);
+        assert!(
+            text.lines().any(|l| l.starts_with(&cont) && l.contains("verify:")),
+            "the continuation must be indented to DAEMON_CONTACTED_INDENT and point at the probe \
+             self-test: {text}"
+        );
     }
 
     #[test]

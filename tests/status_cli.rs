@@ -251,6 +251,49 @@ fn usage_lists_the_status_subcommand() {
     assert_eq!(code(&out), 0, "--help is a success: {}", stderr(&out));
 }
 
+/// 🔴 07-04 / D7-6 — **THE TEXT FORM MUST SAY THAT IT DOES NOT KNOW WHAT IT DOES NOT KNOW.**
+///
+/// `meredian status` is a LOCAL assembler: it reads the config file, the location cache and the
+/// compositor, and it never contacts the daemon. 07-03 extended `Status()` from five keys to EIGHT,
+/// and the three new ones are all daemon state — so this surface carried none of them and said
+/// nothing about their absence. A user who typed `status` and got a complete-looking report had no
+/// way to learn that the honesty half of the interface was one flag away. The unit witness for this
+/// is `src/status.rs::the_text_form_names_the_daemon_keys_it_cannot_answer`; this one is the
+/// PROCESS-level check that the shipped binary really prints it.
+///
+/// ⚠️ **It does NOT assert a value for the three keys, and that is the point.** A `desired:` line
+/// with `n/a` in it would read like a measurement of zero — the silent omission in a new shape.
+/// What must appear is the SENTENCE naming the keys and the command that answers, and what must
+/// NOT appear is any `desired:`/`applied:`/`verified:` line.
+#[test]
+fn the_text_form_of_status_names_the_daemon_keys_it_does_not_report() {
+    assert!(
+        wayland_env_present(),
+        "NEEDS A LIVE WAYLAND SESSION — see the module doc; this fails rather than skips."
+    );
+    let out = run(&["status"]);
+    let text = stdout(&out);
+    assert!(text.contains("compositor:"), "the report must still be the report: {text}");
+
+    // The sentence, from the shipped constant — not a copy in this file.
+    assert!(
+        text.contains(meredian::status::DAEMON_NOT_CONTACTED_LINE.trim_end()),
+        "the TEXT form must state plainly that it never contacted the daemon: {text}"
+    );
+    for key in ["desired", "applied", "verified"] {
+        assert!(text.contains(key), "the sentence must name `{key}`: {text}");
+        let label = format!("{key}:");
+        assert!(
+            !text.lines().any(|l| l.starts_with(&label)),
+            "this surface has no daemon to read, so it must not render a `{label}` value line"
+        );
+    }
+    assert!(text.contains("--json"), "and it must name the reader that answers: {text}");
+
+    // The exit code is unchanged: adding a line to a report is not a change to the verdict.
+    assert_eq!(code(&out), code(&run(&["probe"])), "status and probe share ONE exit mapping");
+}
+
 /// Two runs of the same session must produce byte-identical stdout.
 ///
 /// \u26a0\ufe0f If this ever fails, the cause is a **nondeterministic signal in the rendered
