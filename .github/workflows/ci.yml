@@ -79,6 +79,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The floor `rust-version = "1.88"` claims (STACK.md: edition 2024 → 1.85, zbus → 1.87,
       # wayland-protocols → 1.86, tzf-rs/geo → 1.88 — kept at 1.88 for distro reach).
+      #
+      # ⚠️ MEASURED LOCALLY, so this floor is not aspirational: `rustup toolchain install 1.88.0`
+      # succeeds from this host and `cargo +1.88.0 check --all-features` exits 0.
+      # 07-CONTEXT records the 1.88 toolchain as unavailable; that was true before anyone tried
+      # installing it and is no longer true, which is why it is noted here rather than left as a
+      # needs-human "unverifiable locally" entry.
       - run: cargo check --all-features
 
   policy:
