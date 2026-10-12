@@ -55,9 +55,27 @@
 //!
 //! | plan says | 0.14.5 has |
 //! |---|---|
-//! | `calloop::timer::Timeout` | **nothing** — no `Timeout`, no `TimerHandle`. The one-shot/perodic wakeup is `ping::Ping` + `ping::PingSource`, from `ping::make_ping()` |
+//! | `calloop::timer::Timeout` | **nothing** — no `Timeout`, no `TimerHandle`. The one-shot/perodic wakeup is `ping::Ping` + `ping::PingSource`, from `ping::make_ping()` — **or** `calloop::timer::Timer`, which the crate DOES have: see below |
 //! | `calloop::channel::oneshot` | **nothing** — `grep -c oneshot sources/channel.rs` is **0**. Replies use `std::sync::mpsc` |
 //! | `calloop::channel::Channel::attach` | `Channel<T>` **is** the `EventSource` (`type Metadata = ()`), inserted directly; the free fn is `calloop::channel::channel()` |
+//!
+//! ### ⚠️ SUPERSEDED IN PART BY 07-02: `calloop::timer::Timer` EXISTS, AND THE CRATE NOW USES IT
+//!
+//! The first row above is still true **as written** — `calloop::timer::Timeout` really is nothing,
+//! and `TimerHandle` really does not exist — but the *conclusion* drawn from it ("the one-shot/
+//! periodic wakeup is `Ping` + `PingSource`") stopped being the whole truth in 07-02.
+//! `calloop 0.14.5` also ships `calloop::timer::Timer::from_duration`, whose callback returns a
+//! `calloop::timer::TimeoutAction`: `ToDuration(d)` re-arms the same timer `d` from now,
+//! `Drop` removes it. **That is the crate's first `Timer` in this codebase, and it is the
+//! re-assert backstop's** (`resilience.reassert_secs`).
+//!
+//! Why a real `Timer` there and `Ping` elsewhere, when both can be periodic:
+//! a `Ping` source must be re-pinged by its own callback, so it needs an owned handle kept alive
+//! — which is why `fade_tick` is a SLOT on `AppState` with a field doc explaining why. A `Timer`
+//! re-arms from its own callback with no handle, so it needs nothing on the state at all, and the
+//! configuration (`reassert_secs`) is a bare `u64` rather than a fourth timer slot. **It is still
+//! NOT a channel**: the executable `calloop::channel::channel()` count stays at exactly 1, and
+//! `tests/location_thread.rs` proves it.
 //!
 //! The two timer slots keep DIFFERENT TYPES anyway — `Option<Ping>` for the one-shot transition and a
 //! bare `Ping` for the always-present periodic fade tick — so "conflating them is a compile error"
@@ -1010,6 +1028,96 @@ fn current_frame(state: &AppState, at: DateTime<Utc>) -> Frame {
 }
 
 // ---------------------------------------------------------------------------
+// reassert — RESILIENCE-2/3, the periodic backstop
+// ---------------------------------------------------------------------------
+
+/// 🔴 **RESILIENCE-2: HOW MANY SECONDS THE RE-ASSERT BACKSTOP IS, OR WHETHER IT EXISTS AT ALL.**
+///
+/// `0` is the DISABLED value and it is a first-class answer rather than a missing one — a user
+/// who does not want the periodic pass says so explicitly, in the config file, where a reviewer
+/// can see it. Every other value is a real interval.
+///
+/// ⚠️ **THIS IS THE RAW MAPPING AND NOT THE VALIDATION.** There is deliberately NO floor here:
+/// the floor lives in `config::validate_resilience`, where the error message can name
+/// `resilience.reassert_secs`, the offending value and `MIN_REASSERT_SECS` together. A second
+/// clamp here would be a second rule with no error message, and it would silently turn a typo into
+/// a different interval instead of rejecting it. `reassert_interval(1) == Some(1s)` is therefore
+/// the CORRECT answer and `tests/reassert.rs` pins it.
+///
+/// A pure function over a `u64` with no clock and no state — which is what makes the whole
+/// enable/disable decision testable without an `EventLoop`.
+pub fn reassert_interval(secs: u64) -> Option<StdDuration> {
+    match secs {
+        0 => None,
+        n => Some(StdDuration::from_secs(n)),
+    }
+}
+
+/// 🔴 **RESILIENCE-2: ONE RE-ASSERT PASS — RE-RESOLUTION + RE-ENUMERATION + RECONCILE.**
+///
+/// P-7 is that the CTM resets SILENTLY on DPMS/modeset/compositor restart, and only Hyprland
+/// tells us anything. So the backstop does the only three things that can answer it: ask the
+/// adapter what happened, re-derive what should be true, and reconcile the difference.
+///
+/// # ⚠️ THE DIFF IS THE SKIP
+///
+/// **This function never forces a write.** There is no "force", no "rewrite everything", and no
+/// unconditional commit in this body: the reconcile goes through [`commit_all`], so a clean diff
+/// (`desired == applied` for every live output) writes NOTHING and commits NOTHING. That is not an
+/// optimisation — it IS RESILIENCE-2's "skips when `desired == applied`", implemented as the
+/// reconciler's own behaviour rather than as a second code path that could disagree with it. A
+/// re-assert that forced writes would put a full commit on the wire every 300 s forever, to a
+/// screen that is already correct.
+///
+/// # THE THREE STEPS, AND WHY THAT ORDER
+///
+/// 1. **The manager-loss path FIRST.** [`CtmBackend::resync`] dispatches whatever the compositor
+///    has already sent — that round trip is the ONLY thing that can deliver a `global_remove` —
+///    and re-binds a manager that went away. A reported reset means the compositor's applied
+///    state went with it, so the reconciler's applied map is a lie and must be dropped
+///    ([`Reconciler::invalidate`]). This is 06-04's rule on a second signal, and it is the SAME
+///    invalidation a topology change already performs — one mechanism, two callers.
+///
+/// 2. **Re-enumeration**, by exactly the comparison [`tick`] uses. A manager rebind also refreshes
+///    the adapter's published output list, so the same `outputs_changed()` comparison now answers
+///    HONESTLY about the post-resync world. A changed set re-resolves the selection and drops the
+///    applied map (06-04 again, one call site each).
+///
+/// 3. **Re-resolution + reconcile through the ONE commit path.** `current_frame` is the same
+///    never-stored derivation [`tick`] uses, so a re-assert cannot commit a frame that differs
+///    from what the next tick would have committed.
+///
+/// ⚠️ **IT IS NOT [`tick`], AND THAT IS DELIBERATE.** `tick` samples the ENGINE (`Input::FadeTick`),
+/// which is the 20 Hz fade driver; a re-assert must not become a second fade driver, and it must
+/// not consume or advance the engine's transition state. This pass reads the engine's CURRENT
+/// matrix — what the screen should already be holding — and reconciles against it. Calling `tick`
+/// here would also publish fade boundaries on a 300 s cadence, which is a lie about cadence.
+pub fn reassert(state: &mut AppState, sample: TimeSample) -> TickOutcome {
+    // 1. Manager-loss path FIRST: resync dispatches pending registry events and re-binds a lost
+    //    manager. A reported reset forgets the applied map.
+    let manager_reset = state.backend.resync();
+    if manager_reset {
+        state.reconciler.invalidate();
+    }
+    // 2. Re-enumeration: after resync, the adapter's published list is fresh, so the SAME
+    //    comparison tick() uses answers honestly. A change re-resolves the selection and drops
+    //    the applied map (the 06-04 rule, one call site each).
+    let topology_changed = state.outputs_changed();
+    if topology_changed {
+        state.reselect(WarningTarget::ResolvedSetChanged);
+        state.reconciler.invalidate();
+    }
+    // 3. Re-resolution + reconcile through the ONE commit path. `current_frame` is the same
+    //    never-stored derivation tick() uses.
+    let frame = current_frame(state, sample.utc_now);
+    let committed = commit_all(state, &frame);
+    // ⚠️ `shadow_dropped` is FALSE and is not derived: this pass performs NO hand-off, so the field
+    // would have no honest value to carry. `TickOutcome` is the shape the loop already consumes,
+    // and an explicitly-wrong `true` would be worse than an honest `false`.
+    TickOutcome { committed, shadow_dropped: false }
+}
+
+// ---------------------------------------------------------------------------
 // CoreMsg — LIFECYCLE-1's inward/outward contract
 // ---------------------------------------------------------------------------
 
@@ -1853,6 +1961,48 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
         }
     };
     kicker.ping();
+
+    // 🔴 RESILIENCE-2: ONE SELF-REARMING CALLOOP TIMER, AND IT IS **NOT** A NEW CHANNEL.
+    //
+    // The `calloop::channel::channel()` count above stays exactly 1 — this source writes nothing
+    // into the loop, because it CALLS the pass directly, on the loop thread. That is the whole
+    // difference between a timer and a ping-backed periodic source: a `Timer` is armed ONCE and
+    // re-arms itself from its own callback through `TimeoutAction::ToDuration`, whereas a `Ping`
+    // source must be re-pinged by its own callback and therefore needs an owned handle to do it
+    // (which is why `fade_tick` is a slot and this is not).
+    //
+    // ⚠️ THE TIMER LIVES IN THE LOOP, NOT ON `AppState`, for the same reason `AppState::reassert_secs`
+    // is a bare `u64`: a `Timer` field would be a FOURTH timer slot on the daemon's state, and
+    // `transition_timer`/`fade_tick`/`watchdog` already carry a three-way explanation that this
+    // field's own doc points at. The configuration travels in; the mechanism stays in the loop.
+    if let Some(interval) = reassert_interval(state.reassert_secs) {
+        let timer = calloop::timer::Timer::from_duration(interval);
+        let _reassert_token: RegistrationToken = match loop_handle.insert_source(
+            timer,
+            move |_, _, state| {
+                let sample = sample_now(state.engine.snapshot().offset);
+                let _ = reassert(state, sample);
+                // Re-arm for the NEXT interval from NOW, not from the scheduled instant: a pass
+                // that took longer than the interval must not schedule the next one in the past,
+                // which is how a periodic source becomes a busy loop.
+                calloop::timer::TimeoutAction::ToDuration(interval)
+            },
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("meredian: cannot arm the re-assert backstop ({e})");
+                return 1;
+            }
+        };
+    } else {
+        // ⚠️ NOT AN ERROR. `0` is the documented disable value and a user chose it, so this is one
+        // line naming the choice — never a warning, never a failure, and never a silent no-op that
+        // would let a user believe a backstop is running when it is not.
+        eprintln!(
+            "meredian: `resilience.reassert_secs = 0`, so the periodic re-assert backstop is \
+             disabled by configuration"
+        );
+    }
 
     // Thread 2: started, named, and carrying nothing. See the module doc for why.
     // ⚠️ `_outward` is the sender built at the `calloop::channel::channel()` line above — the loop's
