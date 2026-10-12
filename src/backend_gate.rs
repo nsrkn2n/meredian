@@ -19,17 +19,22 @@
 //! exited **0**, i.e. the gate was genuinely absent, so its absence is observable rather than
 //! merely claimed.
 //!
-//! # `cargo-hack` IS NOT INSTALLED HERE, AND WHAT IS RUN INSTEAD
+//! # `cargo-hack`: INSTALLABLE, AND NOW IN CI
 //!
-//! BACKEND-11's named command is `cargo hack check --feature-powerset`. It cannot run on this
-//! machine (`command -v cargo-hack` finds nothing), so plan 02-05 runs the full 16-combination
-//! powerset as a shell loop and records the per-combination exit codes in `02-05-SUMMARY.md`. That
-//! is a substitute for how the command runs here, not a change to what the command is.
+//! BACKEND-11's named command is `cargo hack check --feature-powerset`. It was not on this
+//! machine's PATH when 02-05 ran, so plan 02-05 runs the full 16-combination powerset as a shell
+//! loop and records the per-combination exit codes in `02-05-SUMMARY.md`. That loop was a
+//! substitute for how the command runs HERE, not a change to what the command is — and the
+//! substitute is now the fallback rather than the only option: cargo-hack 0.6.45 is reachable via
+//! `nix shell nixpkgs#cargo-hack` (measured), so
+//! `cargo hack --feature-powerset check --no-dev-deps` runs locally as well as in CI's `features`
+//! job (`.github/workflows/ci.yml`, installed by `taiki-e/install-action@v2`).
 //!
-//! The substitute has a specific trap recorded in this phase's `deferred-items.md` (D13): the
-//! feature list must be a shell ARRAY. As a space-joined STRING it word-splits, so
-//! `"${FEATS[0]}"` yields the same first element on every iteration and a "16/16" result is one
-//! build repeated sixteen times.
+//! The offline substitute is kept because the Nix path is a network fetch and a git checkout
+//! without it has nothing to run, and it carries a specific trap recorded in this phase's
+//! `deferred-items.md` (D13): the feature list must be a shell ARRAY. As a space-joined STRING it
+//! word-splits, so `"${FEATS[0]}"` yields the same first element on every iteration and a "16/16"
+//! result is one build repeated sixteen times.
 
 #[cfg(not(any(
     feature = "backend-hyprland",

@@ -1,0 +1,10 @@
+# The toolchain is PINNED so that `cargo fmt` is reproducible: the rustfmt adoption in this phase
+# is ONE mechanical commit whose exact output depends on the rustfmt version, and `style_edition`
+# depends on the edition. A contributor on a different stable would produce a different diff.
+#
+# `rustfmt` is listed as a component so the pin carries it (a toolchain pin without the component
+# is the classic reason `cargo fmt` silently vanishes). `clippy` for the same reason.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

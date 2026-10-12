@@ -1,0 +1,78 @@
+# RESILIENCE-7 + RESILIENCE-8 — the build matrix and the licence policy, from day one.
+#
+# Four jobs, deliberately:
+#   test    — fmt, clippy, nextest, and the core-boundary gate as a VISIBLE step
+#   features— every backend feature combination compiles (`cargo hack --feature-powerset`)
+#   msrv    — the `rust-version = "1.88"` floor is enforced, not aspirational
+#   policy  — licences, advisories and bans (`cargo deny`)
+#
+# Every action is pinned to a MAJOR, and there is no `pull_request_target` anywhere: a workflow
+# that runs untrusted code with a token is how supply chains get taken over.
+name: ci
+
+on: [push, pull_request]
+
+env:
+  CARGO_TERM_COLOR: always
+  # Deny-by-default warnings, so a `deny`-level lint cannot be introduced by accident.
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The repo's own exit gate, in CI order: fmt, clippy, nextest.
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-features --all-targets -- -D warnings
+      - run: cargo nextest run --all-features
+      # Not optional and not folded into nextest: `tests/core_boundary.rs` is the gate that keeps
+      # `src/core/` protocol-free and clock-free, and it must be a step a reader can SEE fail.
+      - run: cargo run --quiet --bin meredian-ci -- core-boundary
+
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+          fallback: none
+      # Proves every backend feature combination compiles — essential now that `cfg`-gating
+      # exists in `src/backend_gate.rs` (BACKEND-11 wants the POWER set, not a pairwise subset).
+      # `--no-dev-deps`: dev-dependencies are not part of what ships, so their feature unions
+      # would only add combinations nobody can produce in a release build.
+      - run: cargo hack --feature-powerset check --no-dev-deps
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+      - uses: Swatinem/rust-cache@v2
+      # The floor `rust-version = "1.88"` claims (STACK.md: edition 2024 → 1.85, zbus → 1.87,
+      # wayland-protocols → 1.86, tzf-rs/geo → 1.88 — kept at 1.88 for distro reach).
+      - run: cargo check --all-features
+
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+          fallback: none
+      # `--warn unmaintained`, not `unmaintained = "warn"` in `deny.toml`: the field is a SCOPE
+      # selector since cargo-deny 0.18.2 and rejects the severity spelling. See `deny.toml`.
+      - run: cargo deny check --warn unmaintained

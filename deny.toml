@@ -1,0 +1,64 @@
+# cargo-deny (EmbarkStudios) — the whole licence / advisory / ban policy in one file.
+#
+# ⚠️ THERE IS DELIBERATELY NO `version` FIELD. cargo-deny 0.20.x dropped it from the schema; a
+# `version = "2"` line is `error[unexpected-key]` at parse time. The tool version is pinned by CI
+# (`taiki-e/install-action@v2` → `{ tool: cargo-deny }`), not by this file.
+#
+# Local run: `cargo deny check --warn unmaintained` (see the `--warn` note under `[advisories]`).
+[licenses]
+# Five licences, and ONLY these five. STACK.md's reasoning: a GPL-3.0-or-later project that
+# discovers an incompatible transitive licence at release time has a problem, so the allowlist is
+# closed from day one rather than opened later.
+#
+# - MIT / Apache-2.0 — the ecosystem's default pair.
+# - Unicode-3.0 — the crates behind chrono's time-zone data (`iana-time-zone` family).
+# - BSD-2-Clause — `protocols/hyprland-ctm-control-v1.xml` (© Vaxry) and the wayland-rs family.
+# - BSD-3-Clause — the BSD family's three-clause form, allowed alongside the two-clause one.
+#
+# 🔴 BSD-3-Clause and BSD-2-Clause are currently UNUSED: cargo-deny reports them as
+# `warning[license-not-encountered]`. That is exactly what `unused-allowed-license = "warn"` below
+# is for — it keeps the allowance honest without failing the build.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "BSD-2-Clause"]
+confidence-threshold = 0.8
+
+# An allowance for a licence that never appears is a warning, not an error. See the note above.
+unused-allowed-license = "warn"
+
+# MEASURED, and the reason this is not the whole answer: `meredian` is the WORKSPACE ROOT and it is
+# not `publish = false`, so cargo-deny treats it as a published crate and `ignore = true` does NOT
+# cover it — without the `[[licenses.exceptions]]` entry below, `check licenses` fails with
+# `license GPL-3.0-or-later ... meredian v0.1.0` and exit code 4. This section is kept for the
+# transitive dependencies' own internal/private crates, which it does cover.
+[licenses.private]
+ignore = true
+
+# The workspace crate's OWN licence, which the five-license allowlist would otherwise reject.
+# The allowlist is for DEPENDENCIES; the project is GPL-3.0-or-later (`Cargo.toml`), so it needs an
+# explicit exception rather than a widened allowlist — the point of the exercise is to keep the
+# dependency allowlist at five.
+[[licenses.exceptions]]
+crate = "meredian"
+allow = ["GPL-3.0-or-later"]
+
+[advisories]
+# ⚠️ `unmaintained` is a SCOPE SELECTOR, not a severity — and it has been since cargo-deny 0.18.2.
+# `unmaintained = "warn"` is INVALID config:
+#   error[unexpected-value]: expected '["all", "workspace", "transitive", "none"]'
+# The severity moved to the CLI, so CI runs `cargo deny check --warn unmaintained`. Writing "warn"
+# here to express the severity is the trap this comment exists to prevent.
+unmaintained = "all"
+
+# A yanked dependency in the resolve graph means the lockfile is stale; warn rather than deny.
+yanked = "warn"
+
+[bans]
+# Banning duplicate versions behind a deny would fail on transitive copies cargo has no control
+# over (see the `multiple-versions` tree cargo-deny prints for the chrono/zbus graph), so the
+# duplicate report is advisory.
+multiple-versions = "warn"
+
+# A wildcard version requirement makes the build non-reproducible; never allow one.
+wildcards = "deny"
+
+# …except in paths we do not ship (the Nix/devenv story owns those), which is what this is for.
+allow-wildcard-paths = true

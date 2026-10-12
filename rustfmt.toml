@@ -1,0 +1,11 @@
+# rustfmt's own layout control, independent of the LANGUAGE edition in `Cargo.toml`.
+#
+# ⚠️ `style_edition` is NOT the same knob as `edition`. The language edition is already 2024; the
+# style edition is which rustfmt formatting dialect to apply, and it is the one that changed
+# behaviour (import granularity, `where`-clause placement, string formatting) between 2015/2018/2021
+# and 2024. Pinning it here means a rustfmt from a different era cannot silently reformat the tree.
+#
+# Nothing unstable is set on purpose: unstable rustfmt options need `+nightly`, print a warning and
+# DO NOTHING on stable — a config file that looks like it configures something but does not is
+# worse than no config file.
+style_edition = "2024"
