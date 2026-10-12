@@ -1,0 +1,458 @@
+//! RESILIENCE-1's desktop-environment half: a READ-ONLY check for a competing night
+//! light on GNOME and KDE.
+//!
+//! # Why this module exists
+//!
+//! P-4: a user whose screen never tints must be told *which other tool* owns the
+//! surface, not left guessing. Hyprland's half is SEEDED — the compositor's own
+//! `blocked` event becomes [`crate::backend::BackendEvent::Conflict`], which
+//! `probe::is_conflict` turns into exit 3 naming the holder
+//! (`src/adapters/probe.rs`, `src/backend.rs:185`). GNOME and KDE expose no such
+//! event to a client, so their half has to be a read: one boolean property per DE,
+//! read passively, at probe time. This module owns ONLY those two surfaces — the ones
+//! meredian writes nothing to.
+//!
+//! # The three states, and why UNKNOWN is not INACTIVE
+//!
+//! [`ConflictState`] answers with three arms, and the third is the load-bearing one:
+//! a bus that cannot be reached, a property that is missing, a service that is not
+//! running, or a build without the `dbus` feature all produce
+//! [`ConflictState::Unknown`]. Collapsing any of them into
+//! [`ConflictState::Inactive`] would report "nothing else owns the surface" from a
+//! check that never happened — the exact false negative RESILIENCE-1 exists to
+//! prevent.
+//!
+//! # No D-Bus service may ever be started by this read
+//!
+//! The read is a `Get` call carrying
+//! [`zbus::proxy::MethodFlags::NoAutoStart`](https://docs.rs/zbus/5/zbus/proxy/enum.MethodFlags.html).
+//! Without that flag the bus would LAUNCH `gnome-settings-daemon`/`kwin_wayland` for a
+//! destination that is not running — a side effect a read-only probe must never
+//! cause, and one a user would never connect to `meredian probe`. The flag is
+//! therefore carried by [`zbus::proxy::Proxy::call_with_flags`]; zbus's generated
+//! property accessor has no way to carry it, which is the whole reason this read is
+//! spelled as an explicit `Get`.
+//!
+//! # Why the proxy is built on `org.freedesktop.DBus.Properties`
+//!
+//! A `Get` call's interface field must name the interface that IMPLEMENTS `Get` —
+//! the standard Properties interface. The interface being asked about (e.g.
+//! `org.gnome.SettingsDaemon.Color`) travels as the call's FIRST ARGUMENT, exactly as
+//! it does for every other Properties client. Sending `Get` with the night-light
+//! interface in the header would reach no method at all on a real service.
+//!
+//! # Cadence
+//!
+//! Probe-time only. There is no daemon-side polling and no `PropertiesChanged`
+//! subscription in v0.1: there is nothing to fight over on a surface meredian cannot
+//! write to, and Hyprland — the one write path — stays event-driven. See
+//! 07-CONTEXT.md.
+
+use crate::detect::CompositorKind;
+
+// ---------------------------------------------------------------------------
+// The vocabulary
+// ---------------------------------------------------------------------------
+
+/// The machine token the GNOME conflict carries into the status surface.
+pub const GNOME_CONFLICT_TOKEN: &str = "gnome-night-light-active";
+
+/// The machine token the KDE conflict carries into the status surface.
+pub const KDE_CONFLICT_TOKEN: &str = "kde-night-light-active";
+
+/// The human name the GNOME conflict reports — the concrete competing tool.
+pub const GNOME_CONFLICT_TOOL: &str = "GNOME Night Light";
+
+/// The human name the KDE conflict reports — the concrete competing tool.
+pub const KDE_CONFLICT_TOOL: &str = "KDE Night Light";
+
+/// The three-state answer. `Unknown` is NEVER `Inactive`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictState {
+    /// A competing tool is ACTIVE on this surface. `tool` is the human name
+    /// ("GNOME Night Light"), `token` the machine token ("gnome-night-light-active").
+    Active { tool: &'static str, token: &'static str },
+    /// Looked, and nothing else owns the surface.
+    Inactive,
+    /// Could not look (bus unreachable, property missing, service absent, build
+    /// without `dbus`). NEVER collapsed into `Inactive`.
+    Unknown { reason: String },
+}
+
+impl ConflictState {
+    /// Whether a competing tool is ACTIVE. `Unknown` is not a conflict — but it is
+    /// also not a clearance, which is why callers must read the reason rather than
+    /// treat "not active" as "nothing there".
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// The report note when ACTIVE: names the tool, carries the token, and tells the
+    /// user to disable the DE's night light. `None` for Inactive/Unknown — an
+    /// unreadable check is not a conflict and must not be reported as one.
+    pub fn report_note(&self) -> Option<String> {
+        match self {
+            Self::Active { tool, token } => Some(format!(
+                "{tool} is active on this session, so another tool already owns the colour \
+                 surface meredian would tint: disable the desktop environment's night light to \
+                 hand the surface back (conflict: {token})"
+            )),
+            Self::Inactive | Self::Unknown { .. } => None,
+        }
+    }
+
+    /// The token, when active.
+    pub fn token(&self) -> Option<&'static str> {
+        match self {
+            Self::Active { token, .. } => Some(token),
+            Self::Inactive | Self::Unknown { .. } => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The injected seam — the same shape `detect::NameSource` established
+// ---------------------------------------------------------------------------
+
+/// One read-only property read. Implemented over a real session bus, and faked in
+/// tests — the same shape [`crate::detect::NameSource`] already established, so the
+/// three-state decision is testable with no bus, no compositor and no environment.
+pub trait PropertyRead {
+    /// The boolean `property` of `interface` on `path` at `destination`, or an error
+    /// saying why the read could not be made. An error is UNKNOWN — never `false`.
+    fn bool_property(
+        &self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        property: &str,
+    ) -> Result<bool, String>;
+}
+
+// ---------------------------------------------------------------------------
+// The decision, over an injected read. PURE — no bus, no environment.
+// ---------------------------------------------------------------------------
+
+/// The decision, over an injected read. PURE — no bus, no environment.
+///
+/// Rules, one per match arm (each one is a test):
+///
+/// * `Gnome` reads `NightLightActive` on `org.gnome.SettingsDaemon.Color`; true is
+///   [`ConflictState::Active`] naming [`GNOME_CONFLICT_TOOL`], false is `Inactive`,
+///   an error is `Unknown`.
+/// * `Kde` reads **`running`, NOT `enabled`**, on `org.kde.KWin.NightLight`:
+///   `enabled` reports CONFIGURATION (what the user asked for), `running` reports
+///   RUNTIME ACTIVITY (what is actually owning the surface right now), and it is the
+///   property Plasma 6's own client code reads. 07-CONTEXT.md's Perplexity resolution
+///   fixed this. Same three arms.
+/// * `Hyprland` is `Inactive` BY CONSTRUCTION and no read is attempted: the Hyprland
+///   conflict arrives as [`crate::backend::BackendEvent::Conflict`] through the
+///   adapter's `blocked` event, NOT through a D-Bus read. This function owns only the
+///   DE surfaces where meredian writes nothing.
+/// * `Sway | Wlroots | Unknown` are `Inactive`: there is no night-light service to
+///   fight with on a surface meredian cannot write to.
+pub fn read_conflict_with(kind: CompositorKind, read: &dyn PropertyRead) -> ConflictState {
+    match kind {
+        CompositorKind::Gnome => {
+            match read.bool_property(
+                "org.gnome.SettingsDaemon.Color",
+                "/org/gnome/SettingsDaemon/Color",
+                "org.gnome.SettingsDaemon.Color",
+                "NightLightActive",
+            ) {
+                Ok(true) => ConflictState::Active {
+                    tool: GNOME_CONFLICT_TOOL,
+                    token: GNOME_CONFLICT_TOKEN,
+                },
+                Ok(false) => ConflictState::Inactive,
+                Err(reason) => ConflictState::Unknown { reason },
+            }
+        }
+        CompositorKind::Kde => {
+            match read.bool_property(
+                "org.kde.KWin",
+                "/org/kde/KWin/NightLight",
+                "org.kde.KWin.NightLight",
+                "running",
+            ) {
+                Ok(true) => ConflictState::Active {
+                    tool: KDE_CONFLICT_TOOL,
+                    token: KDE_CONFLICT_TOKEN,
+                },
+                Ok(false) => ConflictState::Inactive,
+                Err(reason) => ConflictState::Unknown { reason },
+            }
+        }
+        CompositorKind::Hyprland => ConflictState::Inactive,
+        CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => {
+            ConflictState::Inactive
+        }
+    }
+}
+
+/// The production entry point: the decision over the real session bus.
+pub fn read_conflict(kind: CompositorKind) -> ConflictState {
+    read_conflict_with(kind, &SessionBus)
+}
+
+// ---------------------------------------------------------------------------
+// The real read
+// ---------------------------------------------------------------------------
+
+/// The interface `Get` lives on. The proxy is built on THIS interface — not on the
+/// night-light interface — because a `Get` call's interface field must name the
+/// interface that implements `Get`; the interface being asked about travels as the
+/// call's first argument. See the module doc.
+#[cfg(feature = "dbus")]
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+
+/// The real session-bus read. A unit struct: the probe process is short-lived, so
+/// there is no connection to cache and no state to own.
+pub struct SessionBus;
+
+#[cfg(feature = "dbus")]
+impl PropertyRead for SessionBus {
+    fn bool_property(
+        &self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        prop: &str,
+    ) -> Result<bool, String> {
+        let conn = zbus::blocking::Connection::session()
+            .map_err(|e| format!("the session bus is unreachable ({e})"))?;
+        // ⚠️ The blocking `Proxy::new` constructor rather than the generic builder: the
+        // builder's `T` cannot be inferred at this call site (E0282, measured), and the
+        // constructor is the same destination/path/interface triple with nothing to
+        // annotate. The load-bearing half — `call_with_flags` below — is unchanged.
+        let proxy = zbus::blocking::Proxy::new(
+            &conn,
+            dest.to_string(),
+            path.to_string(),
+            PROPERTIES_INTERFACE,
+        )
+        .map_err(|e| format!("no proxy for {dest} ({e})"))?;
+        // 🔴 THE NoAutoStart FLAG IS THE POINT: without it the bus would LAUNCH a
+        // service for a destination that is not running, which is a side effect a
+        // read-only probe must never cause. `call_with_flags` is the only zbus entry
+        // point that can carry it.
+        let reply = proxy
+            .call_with_flags::<_, _, zbus::zvariant::OwnedValue>(
+                "Get",
+                zbus::proxy::MethodFlags::NoAutoStart.into(),
+                &(iface, prop),
+            )
+            .map_err(|e| format!("{dest} did not answer a read of {iface}.{prop} ({e})"))?;
+        let value = reply.ok_or_else(|| format!("{dest} answered an empty reply for {prop}"))?;
+        value
+            .downcast_ref::<bool>()
+            .map_err(|e| format!("{iface}.{prop} is not a boolean ({e})"))
+    }
+}
+
+/// The no-`dbus` arm: the same three-state contract, with `Unknown` as the honest
+/// answer. This is what keeps `src/conflict.rs` compiling in every BACKEND-11 feature
+/// combination — the real read is behind the feature, the DECISION is not.
+#[cfg(not(feature = "dbus"))]
+impl PropertyRead for SessionBus {
+    fn bool_property(&self, _d: &str, _p: &str, _i: &str, _pr: &str) -> Result<bool, String> {
+        Err("this build has no D-Bus support (feature `dbus` is off)".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — the file's own fast suite, no bus
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// One recorded read: the exact quadruple the production read would have sent.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Call {
+        destination: String,
+        path: String,
+        interface: String,
+        property: String,
+    }
+
+    /// The injected reader: answers every read with the SAME scripted result and
+    /// posts the call to the test's receiver — so the call list needs no interior
+    /// mutability in the fake and no bus anywhere.
+    struct FakeRead {
+        answer: Result<bool, String>,
+        calls: std::sync::mpsc::Sender<Call>,
+    }
+
+    impl FakeRead {
+        fn scripted(answer: Result<bool, String>) -> (Self, Receiver<Call>) {
+            let (tx, rx) = channel();
+            (Self { answer, calls: tx }, rx)
+        }
+    }
+
+    impl PropertyRead for FakeRead {
+        fn bool_property(
+            &self,
+            destination: &str,
+            path: &str,
+            interface: &str,
+            property: &str,
+        ) -> Result<bool, String> {
+            let _ = self.calls.send(Call {
+                destination: destination.to_string(),
+                path: path.to_string(),
+                interface: interface.to_string(),
+                property: property.to_string(),
+            });
+            self.answer.clone()
+        }
+    }
+
+    /// Every call the fake recorded, in order.
+    fn calls(rx: &Receiver<Call>) -> Vec<Call> {
+        rx.try_iter().collect()
+    }
+
+    fn gnome_call() -> Call {
+        Call {
+            destination: "org.gnome.SettingsDaemon.Color".to_string(),
+            path: "/org/gnome/SettingsDaemon/Color".to_string(),
+            interface: "org.gnome.SettingsDaemon.Color".to_string(),
+            property: "NightLightActive".to_string(),
+        }
+    }
+
+    fn kde_call(property: &str) -> Call {
+        Call {
+            destination: "org.kde.KWin".to_string(),
+            path: "/org/kde/KWin/NightLight".to_string(),
+            interface: "org.kde.KWin.NightLight".to_string(),
+            property: property.to_string(),
+        }
+    }
+
+    // ── GNOME ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn gnome_true_is_active_and_names_the_tool_and_the_token() {
+        let (fake, rx) = FakeRead::scripted(Ok(true));
+        let state = read_conflict_with(CompositorKind::Gnome, &fake);
+
+        assert_eq!(
+            state,
+            ConflictState::Active { tool: GNOME_CONFLICT_TOOL, token: GNOME_CONFLICT_TOKEN }
+        );
+        assert!(state.is_active());
+        assert_eq!(state.token(), Some(GNOME_CONFLICT_TOKEN));
+
+        let note = state.report_note().expect("an active conflict must be reported");
+        assert!(note.contains(GNOME_CONFLICT_TOOL), "the note must NAME the tool: {note}");
+        assert!(note.contains(GNOME_CONFLICT_TOKEN), "the note must carry the token: {note}");
+        assert!(
+            note.contains("disable the desktop environment's night light"),
+            "the note must tell the user WHAT to turn off: {note}"
+        );
+
+        assert_eq!(calls(&rx), vec![gnome_call()]);
+    }
+
+    #[test]
+    fn gnome_false_is_inactive_and_silent() {
+        let (fake, _rx) = FakeRead::scripted(Ok(false));
+        let state = read_conflict_with(CompositorKind::Gnome, &fake);
+
+        assert_eq!(state, ConflictState::Inactive);
+        assert!(!state.is_active());
+        assert_eq!(state.report_note(), None, "no conflict means no note");
+        assert_eq!(state.token(), None);
+    }
+
+    #[test]
+    fn gnome_error_is_unknown_never_inactive() {
+        let (fake, _rx) = FakeRead::scripted(Err("the session bus is unreachable (no bus)".into()));
+        let state = read_conflict_with(CompositorKind::Gnome, &fake);
+
+        match &state {
+            ConflictState::Unknown { reason } => {
+                assert!(reason.contains("unreachable"), "the reason must be carried: {reason}")
+            }
+            other => panic!("an error must be Unknown, never {other:?}"),
+        }
+        assert!(
+            !matches!(state, ConflictState::Inactive),
+            "Unknown is NOT Inactive: a check that could not run is not a clearance"
+        );
+        assert!(!state.is_active());
+        assert_eq!(
+            state.report_note(),
+            None,
+            "an unreadable check is not a conflict and must not be reported as one"
+        );
+    }
+
+    // ── KDE ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn kde_reads_running_not_enabled() {
+        let (fake, rx) = FakeRead::scripted(Ok(true));
+        let state = read_conflict_with(CompositorKind::Kde, &fake);
+
+        assert_eq!(
+            state,
+            ConflictState::Active { tool: KDE_CONFLICT_TOOL, token: KDE_CONFLICT_TOKEN }
+        );
+        let recorded = calls(&rx);
+        assert_eq!(
+            recorded,
+            vec![kde_call("running")],
+            "KDE's ACTIVE state is `running`, on the /org/kde/KWin/NightLight object"
+        );
+        assert!(
+            recorded.iter().all(|c| c.property != "enabled"),
+            "`enabled` reports CONFIGURATION, `running` reports RUNTIME ACTIVITY — \
+             07-CONTEXT.md fixed `running`"
+        );
+    }
+
+    #[test]
+    fn kde_false_is_inactive_and_kde_error_is_unknown() {
+        let (fake, _rx) = FakeRead::scripted(Ok(false));
+        assert_eq!(read_conflict_with(CompositorKind::Kde, &fake), ConflictState::Inactive);
+
+        let (fake, _rx) = FakeRead::scripted(Err("org.kde.KWin is not running".into()));
+        let state = read_conflict_with(CompositorKind::Kde, &fake);
+        assert!(!matches!(state, ConflictState::Inactive));
+        assert!(!state.is_active());
+        assert_eq!(state.report_note(), None);
+    }
+
+    // ── The surfaces this function must NOT read ────────────────────────────────
+
+    #[test]
+    fn hyprland_is_inactive_and_never_reads_the_bus() {
+        // `Ok(true)` on purpose: if this arm ever made a read, the answer would look
+        // like a conflict — so a green test cannot be a read that happened to fail.
+        let (fake, rx) = FakeRead::scripted(Ok(true));
+        let state = read_conflict_with(CompositorKind::Hyprland, &fake);
+
+        assert_eq!(
+            state,
+            ConflictState::Inactive,
+            "Hyprland's conflict arrives as BackendEvent::Conflict through the adapter, \
+             never through a D-Bus read"
+        );
+        assert_eq!(calls(&rx).len(), 0, "the Hyprland arm must not touch the bus at all");
+    }
+
+    #[test]
+    fn sway_wlroots_and_unknown_are_inactive_and_never_read() {
+        for kind in [CompositorKind::Sway, CompositorKind::Wlroots, CompositorKind::Unknown] {
+            let (fake, rx) = FakeRead::scripted(Ok(true));
+            assert_eq!(read_conflict_with(kind, &fake), ConflictState::Inactive, "{kind:?}");
+            assert_eq!(calls(&rx).len(), 0, "{kind:?} must not read any bus");
+        }
+    }
+}

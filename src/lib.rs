@@ -107,3 +107,13 @@ pub mod topology;
 // behaviour it depends on (which outputs exist, what their quality is) is the adapter's job, and the
 // deliberate absence of the `zxdg_output_v1` step is recorded in the module's own doc.
 pub mod outputs;
+
+// ⚠️ `conflict` is a TWELFTH such departure (plan 07-01): RESILIENCE-1's GNOME/KDE half. A top-level
+// sibling of `core/`, NOT a member, declared UNCONDITIONALLY like `status` — and the load-bearing
+// detail is the same one `control` and `location` set: only the REAL session-bus read is
+// `#[cfg(feature = "dbus")]`, while `ConflictState`, `PropertyRead`, `read_conflict_with`,
+// `read_conflict` and `SessionBus` are unconditional. So the three-state decision stays testable in
+// the no-D-Bus closure that `tests/core_boundary.rs` guards, and a build without `dbus` answers
+// `Unknown` (never a false `Inactive`) rather than failing to compile. The Hyprland half of
+// RESILIENCE-1 is SEEDED in `src/adapters/probe.rs` and deliberately untouched here.
+pub mod conflict;
