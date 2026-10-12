@@ -129,7 +129,7 @@ use crate::control::{self, Override, Verb};
 use crate::location;
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
 use crate::core::fade::{Fade, FadeState};
-use crate::core::mat3::ColorDomain;
+use crate::core::mat3::{ColorDomain, Mat3};
 use crate::core::solar::Location;
 use crate::reconcile::Reconciler;
 
@@ -350,6 +350,30 @@ pub struct AppState {
     /// `0` means the backstop is DISABLED BY CONFIGURATION — a first-class choice, not an absent
     /// one; see `config::ResilienceSection`. The default is `config::DEFAULT_REASSERT_SECS`.
     pub reassert_secs: u64,
+
+    /// 🔴 **RESILIENCE-4: THE MATRIX OF THE LAST SUCCESSFULLY RECONCILED FRAME — HISTORY, NOT "NOW".**
+    ///
+    /// `None` until [`commit_all`] has returned `Ok` at least once. It is what the `applied` status
+    /// key reports, and the whole point of having it separately from `engine.snapshot().current` is
+    /// that the two answer DIFFERENT questions:
+    ///
+    /// ⚠️ **IT IS NOT A CACHE OF THE CURRENT FRAME.** The current frame is derived from the clock on
+    /// every tick and is deliberately never stored anywhere — that is the core's own rule, and
+    /// this field is not an exception to it. What lives here is the last frame the reconciler was
+    /// actually able to WRITE, which is a fact about the past and cannot be re-derived from a
+    /// snapshot.
+    ///
+    /// ⚠️ **AN UNWRITTEN FRAME IS NOT APPLIED, SO `Err` LEAVES IT ALONE.** `commit_all` records on
+    /// `Ok` — including `Ok(0)`, because a clean diff means the screen already holds the frame the
+    /// reconciler believes is applied, which is the one reading under which "nothing to do" and
+    /// "written" agree. An `Err` returns before the store, so a failed write can never make the
+    /// status surface claim a tint the compositor never received.
+    ///
+    /// ⚠️ **A PLAIN FIELD ON A SINGLE-OWNER STRUCT**, for the reason `location_last` is one: one
+    /// writer (the loop thread, inside `commit_all`) and one reader (the same thread, on the next
+    /// `StatusExtras` message). It spells none of the interior-mutability constructors
+    /// `tests/daemon_lifecycle.rs` counts by name.
+    pub last_committed: Option<Mat3>,
 }
 
 impl AppState {
@@ -417,6 +441,10 @@ impl AppState {
             // ⚠️ APPENDED, same reason. RESILIENCE-2's interval defaults to the config default so a
             // state built without a file behaves exactly like a file with no `[resilience]` table.
             reassert_secs: crate::config::DEFAULT_REASSERT_SECS,
+            // 🔴 RESILIENCE-4: nothing has been reconciled yet, so there is no "applied" to report.
+            // A daemon that had never committed says `"nothing yet"`, which is the honest answer —
+            // NOT a warm screen it never asked for.
+            last_committed: None,
         }
     }
 
@@ -862,7 +890,95 @@ pub fn commit_all(state: &mut AppState, frame: &Frame) -> Result<usize, AdapterE
     // writes every live output in one commit.
     let selected: Vec<u32> =
         state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
-    state.reconciler.reconcile(&mut *state.backend, frame, &selected)
+    // ⚠️ `?` BEFORE the bookkeeping, and that ORDER IS THE HONESTY CONTRACT. An `Err` returns here,
+    // so a frame the adapter could NOT write never reaches `last_committed` and can never be
+    // reported as `applied`. That is the whole difference between this field and a cache of "what
+    // the engine wanted": the wanted frame is a wish, and only the reconciled one is a fact.
+    let written = state.reconciler.reconcile(&mut *state.backend, frame, &selected)?;
+    // 🔴 ON `Ok` — **INCLUDING `Ok(0)`** — AND THE `Ok(0)` HALF IS THE SUBTLE ONE. Zero writes
+    // means the reconciler's diff found every live output already carrying this frame's payload:
+    // the screen DOES hold the frame the daemon believes is applied, so "applied" is true and
+    // recording it is correct. The reading where `Ok(0)` would mean "nothing happened, report
+    // nothing yet" would make `applied` a count of writes rather than a statement about the screen,
+    // and a daemon between two identical frames would flip back to `"nothing yet"` for no reason a
+    // user could see.
+    state.last_committed = Some(frame.matrix);
+    Ok(written)
+}
+
+// ---------------------------------------------------------------------------
+// RESILIENCE-4 / RESILIENCE-5 — the three honest status strings
+// ---------------------------------------------------------------------------
+
+/// 🔴 **WHY `verified` IS A `String` AND NOT A `bool`.** P-5 forbids reporting a silent no-op as
+/// success, and the only place a reader can learn that a write was NOT confirmed is the status
+/// surface itself. A boolean can say `true` or `false`; `true` is indistinguishable from the very
+/// success the requirement forbids, and `false` cannot name a reason. So the value carries BACKEND-9's
+/// literal family — `applied, not verifiable (<reason>)`, the same wording
+/// `src/adapters/probe.rs`'s `self_test` produces — and no value this type can hold is a bare
+/// success word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusExtras {
+    /// `"warm"` when the engine's TARGET matrix is non-identity, else `"neutral"`.
+    pub desired: String,
+    /// `"warm"` / `"neutral"` from the last successfully reconciled frame, or `"nothing yet"`.
+    pub applied: String,
+    /// BACKEND-9's `applied, not verifiable (<reason>)`, or `"nothing applied yet"`.
+    pub verified: String,
+}
+
+/// 🔴 **BACKEND-9'S REASON, AS A CONSTANT, AND IT NAMES WHAT TO RUN INSTEAD.**
+///
+/// P-17 forbids the daemon spawning a read-back process per tick, so continuous verification is
+/// not claimed and never implied. The probe's behavioural self-test IS the verification
+/// instrument, and its outcome is what `meredian probe`'s `verify:` line reports
+/// (`VerifyOutcome::summary()`, unchanged). A status string that said only "not verifiable" would
+/// leave a user with a dead end; this one names the command.
+pub const NOT_VERIFIABLE_REASON: &str =
+    "the daemon never spawns a read-back; run `meredian probe` for the behavioural self-test";
+
+/// "warm" when the matrix is not identity, "neutral" when it is.
+///
+/// ⚠️ **ONE FUNCTION, BOTH CALL SITES, AND THAT IS THE POINT.** `desired` and `applied` are read
+/// from two DIFFERENT matrices — the engine's target and the last reconciled frame — and if each
+/// spelled its own test they would eventually disagree about what "warm" means, which is precisely
+/// the disagreement a user would then read as a tint state. One predicate means the two fields are
+/// comparable by construction.
+pub fn describe_matrix(m: &Mat3) -> &'static str {
+    if m.is_identity() { "neutral" } else { "warm" }
+}
+
+/// The three strings `Status()` reports, built in ONE place.
+///
+/// 🔴 **THIS IS A PURE READ OF LOOP STATE.** It reads no clock, spawns nothing and touches no
+/// backend — `ControlPlane::status_extras` reaches it by posting [`CoreMsg::StatusExtras`], and
+/// `handle_core_msg` answers from the loop thread like `Snapshot` and `OverrideQuery` do. That is
+/// LIFECYCLE-1's rule: if a handler cannot reach the state, the answer is a channel.
+impl AppState {
+    /// RESILIENCE-4 / RESILIENCE-5's three honest strings.
+    ///
+    /// ⚠️ **THE FIELD PAIRS ARE READ FROM DIFFERENT SOURCES ON PURPOSE.** `desired` comes from the
+    /// engine's TARGET; `applied` comes from `last_committed`, the last frame the reconciler
+    /// actually wrote. Reading `applied` from `engine.snapshot().current` instead would make the two
+    /// fields equal by construction and the distinction the roadmap's success criterion asks for —
+    /// observable disagreement mid fade-out — would be unobservable.
+    pub fn status_extras(&self) -> StatusExtras {
+        let desired = describe_matrix(&self.engine.snapshot().target).to_string();
+        let applied = self
+            .last_committed
+            .map(|m| describe_matrix(&m).to_string())
+            // ⚠️ `"nothing yet"`, NOT `"neutral"`. A neutral screen and a screen nothing has ever
+            // been asked to tint are different facts, and collapsing them would make the very first
+            // `meredian status` of a fresh daemon claim the schedule had already faded out.
+            .unwrap_or_else(|| String::from("nothing yet"));
+        let verified = match self.last_committed {
+            Some(_) => format!("applied, not verifiable ({NOT_VERIFIABLE_REASON})"),
+            // ⚠️ `"nothing applied yet"`, NOT a bare success and NOT `"verified"`. Nothing was
+            // applied, so there is nothing to be unable to verify.
+            None => String::from("nothing applied yet"),
+        };
+        StatusExtras { desired, applied, verified }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1307,21 @@ pub enum CoreMsg {
     /// Every other variant carries a `TimeSample` because a variant without one is a variant whose
     /// handler must read a clock. This one reads no clock at all, so it carries none.
     OverrideQuery { reply: Reply<Override> },
+    /// 🔴 **RESILIENCE-4 / RESILIENCE-5: READ THE THREE HONEST STATUS STRINGS.**
+    ///
+    /// It is a READ, exactly like `Snapshot` and `OverrideQuery`: it mutates nothing, spawns
+    /// nothing, reads no clock and posts nothing onward, so it cannot be observed as a state change
+    /// and `Status()` remains a pure read. That is also why it carries no `TimeSample` — the rule's
+    /// real shape is "a variant without a sample is a variant whose handler must read a clock", and
+    /// this one reads only in-memory fields.
+    ///
+    /// ⚠️ **IT EXISTS AS A MESSAGE RATHER THAN A SHARED CACHE BECAUSE A CACHE WOULD BE THE LIE.**
+    /// `ControlPlane` could hold the last triple it saw and serve it without asking; that value
+    /// could then disagree with the loop — which is the same defect LIFECYCLE-1 forbids for
+    /// `OverrideQuery`, arriving on a field whose whole purpose is to report what the daemon
+    /// actually did. `ControlPlane::status_extras` asks, and a loop that cannot answer yields
+    /// `("unknown", "unknown", "unknown")` rather than a stale triple.
+    StatusExtras { reply: Reply<StatusExtras> },
     /// 🔴 04-06: the loop receiving a bus connection it can BROADCAST ON, so
     /// `publish_fade_boundary` can emit `StateChanged` from a thread that is not an async context.
     ///
@@ -1323,6 +1454,14 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         }
         CoreMsg::Snapshot { reply } => {
             let _ = reply.send(state.engine.snapshot());
+        }
+        CoreMsg::StatusExtras { reply } => {
+            // 🔴 A PURE READ, like `OverrideQuery` above and for the same reason: the answer is
+            // already the loop's, so routing it through `Input` would be inventing a transition.
+            //
+            // ⚠️ `let _ =` because a client that hung up is not an error worth a panic — a `panic!`
+            // in a D-Bus reply path takes the WHOLE daemon down over one caller that walked away.
+            let _ = reply.send(state.status_extras());
         }
         #[cfg(feature = "dbus")]
         CoreMsg::ControlReady { connection } => {
@@ -1604,6 +1743,37 @@ impl control::ControlDispatch for ControlPlane {
         // (its own timeout fired, or the client hung up) there is nobody to tell — and a `panic!`
         // in a D-Bus reply path would take the daemon DOWN over a client that walked away.
         let _ = reply.send((next, next.enabled(), t, transitioning));
+    }
+
+    /// 🔴 **RESILIENCE-4 / RESILIENCE-5: ONE BOUNDED ROUND TRIP, AND NO CACHE.**
+    ///
+    /// The shape is deliberately identical to [`ControlPlane::current`]: post one message, wait at
+    /// most [`REPLY_TIMEOUT`], and on no answer say something true rather than something
+    /// convenient. `ControlDispatch`'s own doc gives the reason a cache cannot be used — it could
+    /// disagree with the loop — and this field's entire purpose is to report what the daemon
+    /// actually did, so a stale copy here would be the defect rather than a performance win.
+    ///
+    /// ⚠️ **`("unknown", …)` IS THE ANSWER FOR A LOOP THAT CANNOT ANSWER, AND IT IS NOT A FALLBACK
+    /// FOR AN ERROR.** The alternative spellings were all worse: repeating the last known triple
+    /// would report a state the loop may have moved on from, and `"applied, not verifiable (…)"`
+    /// would claim an application that never happened. A status surface that cannot tell the
+    /// truth must say so.
+    fn status_extras(&self) -> (String, String, String) {
+        let unknown = || String::from("unknown");
+        let (tx, rx) = channel();
+        if self.inward.send(CoreMsg::StatusExtras { reply: tx }).is_err() {
+            eprintln!("meredian: the control loop is gone; reporting the status as unknown");
+            return (unknown(), unknown(), unknown());
+        }
+        match rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(extras) => (extras.desired, extras.applied, extras.verified),
+            Err(_) => {
+                eprintln!(
+                    "meredian: the control loop did not answer a status read within {REPLY_TIMEOUT:?}"
+                );
+                (unknown(), unknown(), unknown())
+            }
+        }
     }
 }
 
