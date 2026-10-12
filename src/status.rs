@@ -108,6 +108,21 @@ is no colour matrix to write; meredian reports this and never writes it";
 pub const KWIN_IS_KELVIN_ONLY: &str = "KWin exposes a Kelvin-only gamma LUT, not a colour matrix, \
 so there is no 3x3 to write; meredian reports this and never writes it";
 
+/// 🔴 **07-04 / RESILIENCE-5: WHY X11 IS A *DECLINED* SURFACE AND NOT AN UNKNOWN ONE.**
+///
+/// A third state, and the one the X11 kind exists to carry. Before 07-04 an X11-only session was
+/// [`CompositorKind::Unknown`], so the report said "this compositor exposes no colour-control
+/// surface meredian drives" — which is a claim about what meredian could not *find*, standing in
+/// for a claim about what meredian *decided*. The difference matters to a user debugging a screen
+/// that never tints: "I could not find a surface" sends them looking for a bug, and "I declined
+/// this surface, here is why" does not.
+///
+/// ⚠️ Q-15: the X11 gamma path is a SPIKE and is never a v0.1 implementation. Nothing in this crate
+/// writes an X11 gamma ramp, and nothing will in v0.1 — so this string is a description of a
+/// decision, not of an unimplemented feature that is merely switched off.
+pub const X11_GAMMA_DECLINED: &str = "X11 exposes no colour-matrix RandR property meredian can rely \
+on (Q-15), so the X11 gamma surface is declined in v0.1; meredian reports this and never writes it";
+
 pub const NO_SURFACE: &str = "this compositor exposes no colour-control surface meredian drives";
 
 /// The ONE session-bus name that means "KWin". Measured on this host's niri: `org.kde.KWin` is
@@ -249,6 +264,28 @@ pub fn chosen_capability(
             signals.kwin_bus_name,
             "org.kde.KWin on the session bus",
         ),
+        // 🔴 07-04: `Gamma`, WHICH IS A REPORTED SURFACE AND NOT A WORKING ONE.
+        //
+        // ⚠️ **THIS ARM IS NOT A CAPABILITY CLAIM.** `TintCapability::Gamma` exists in
+        // `src/backend.rs` and has been deliberately unimplemented since 02-02; naming it here says
+        // "an X11 session's colour-control surface is a gamma ramp, and meredian does not drive it",
+        // which is the honest description of a DECLINED surface. A reader who took it as "X11
+        // tinting works" would be wrong in exactly the way BACKEND-2's "never presented as a
+        // matrix" exists to prevent, and the `write_path` arm below — `ProbeOnly`, never
+        // `Available` — is the half that cannot be read past.
+        //
+        // `Unchecked`, not `Confirmed` and not `Contradicted`: nothing was read. A corroborating
+        // read would have to be a live RandR query, and inventing one to fill this variant would be
+        // fabricating a witness for a surface meredian has declined to touch. Q-15 names the
+        // reason so the report can point at the decision rather than at an absence.
+        CompositorKind::X11 => (
+            TintCapability::Gamma,
+            CapabilityEvidence::Unchecked(
+                "X11 is a declined surface in v0.1 (Q-15): RandR exposes no colour-matrix property \
+                 meredian can rely on, so nothing was read and nothing is claimed"
+                    .into(),
+            ),
+        ),
         // Sway and Wlroots have no Cargo feature at all (`CompositorKind::feature_key` returns
         // `None`), so there is nothing to select and nothing to report. `Unknown` is the niri case.
         CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => (
@@ -272,6 +309,12 @@ pub fn chosen_capability(
         CompositorKind::Hyprland => WritePath::Available,
         CompositorKind::Gnome => WritePath::ProbeOnly(MUTTER_CTM_IS_A_NO_OP),
         CompositorKind::Kde => WritePath::ProbeOnly(KWIN_IS_KELVIN_ONLY),
+        // 🔴 07-04: X11 gets its OWN arm rather than joining the `NO_SURFACE` group below, because
+        // those two answers are not the same. `NO_SURFACE` is "meredian found nothing to drive";
+        // this is "meredian found the surface and declined it". Merging them would put a generic
+        // unknownness claim on a session whose surface is known — the silent-omission failure 07-04
+        // exists to close.
+        CompositorKind::X11 => WritePath::ProbeOnly(X11_GAMMA_DECLINED),
         CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => {
             WritePath::ProbeOnly(NO_SURFACE)
         }

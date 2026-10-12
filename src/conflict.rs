@@ -151,6 +151,19 @@ pub trait PropertyRead {
 ///   DE surfaces where meredian writes nothing.
 /// * `Sway | Wlroots | Unknown` are `Inactive`: there is no night-light service to
 ///   fight with on a surface meredian cannot write to.
+/// * 🔴 07-04 `X11` is `Inactive`, and the reason is worth stating because it is a THIRD
+///   state rather than a repeat of the two above. meredian writes nothing on X11 (Q-15
+///   declines the gamma path in v0.1), so on the surface itself there is nothing to fight
+///   over. The GNOME night-light read applies only when detection says `Gnome`, and a
+///   `DISPLAY`-only session that is really GNOME-on-X11 has its KIND decided by the
+///   desktop-session signature first — `XDG_CURRENT_DESKTOP=GNOME` reaches
+///   [`surface_kind`] as a hint, which wins over every non-Hyprland kind. So this arm is
+///   reached only on a session that named no desktop at all, which is precisely the
+///   genuinely-unknown case, and "no D-Bus service was asked" is the honest answer for it.
+///   ⚠️ Reporting `Unknown` instead would be defensible too — a bus read was never attempted
+///   — so the choice made is the one that does not invent an unreadable check: `Inactive`
+///   here means "there is no night-light service on a session that named no desktop", not
+///   "meredian looked and found nothing".
 pub fn read_conflict_with(kind: CompositorKind, read: &dyn PropertyRead) -> ConflictState {
     match kind {
         CompositorKind::Gnome => {
@@ -184,6 +197,7 @@ pub fn read_conflict_with(kind: CompositorKind, read: &dyn PropertyRead) -> Conf
             }
         }
         CompositorKind::Hyprland => ConflictState::Inactive,
+        CompositorKind::X11 => ConflictState::Inactive,
         CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => {
             ConflictState::Inactive
         }
@@ -211,10 +225,11 @@ pub fn read_conflict(kind: CompositorKind) -> ConflictState {
 /// The rule:
 /// * a `Hyprland` KIND is never overridden — the probe bound the CTM global, and the
 ///   Hyprland conflict arrives through the adapter's `blocked` event, not a bus read;
-/// * otherwise the HINT wins when it names a compositor (GNOME/KDE on Wayland today,
-///   and GNOME/KDE on X11 once the X11 kind exists) — it is the only signal that can
+/// * otherwise the HINT wins when it names a compositor (GNOME/KDE on Wayland today, and
+///   GNOME/KDE on X11 now that the X11 kind exists) — it is the only signal that can
 ///   name them;
-/// * otherwise the kind stands (`Unknown`, `Sway`, `Wlroots` — all `Inactive`).
+/// * otherwise the kind stands (`Unknown`, `Sway`, `Wlroots`, `X11` — the last of which
+///   has no night-light service of its own and reaches no D-Bus read at all).
 ///
 /// ⚠️ A wrong hint is bounded by the three-state answer: the service it names is
 /// absent on a session that is not that DE, so the read comes back `Unknown` — never
@@ -485,6 +500,37 @@ mod tests {
             assert_eq!(read_conflict_with(kind, &fake), ConflictState::Inactive, "{kind:?}");
             assert_eq!(calls(&rx).len(), 0, "{kind:?} must not read any bus");
         }
+    }
+
+    /// 🔴 07-04: X11 joins the "no night-light service of its own" group, and the assertion that
+    /// matters is the CALL COUNT rather than the answer — `Ok(true)` is scripted, so if this arm
+    /// ever made a read the answer would come back `Active` and the test would go red for the right
+    /// reason.
+    ///
+    /// ⚠️ The companion property is in `surface_kind`: a GNOME-on-X11 session reaches the GNOME arm
+    /// because the desktop-name hint wins over this kind, and this arm is the genuinely-unknown
+    /// case. Asserting both halves separately is deliberate — either alone would pass on a
+    /// `surface_kind` that ignored the hint entirely.
+    #[test]
+    fn x11_is_inactive_and_never_reads_the_bus() {
+        let (fake, rx) = FakeRead::scripted(Ok(true));
+        let state = read_conflict_with(CompositorKind::X11, &fake);
+
+        assert_eq!(
+            state,
+            ConflictState::Inactive,
+            "meredian writes nothing on X11 (Q-15), so there is no surface here to fight over"
+        );
+        assert_eq!(calls(&rx).len(), 0, "the X11 arm must not touch the bus at all");
+        assert!(state.report_note().is_none(), "and an inactive surface has nothing to report");
+
+        // The half that makes this arm honest: a GNOME session on X11 is still GNOME, because the
+        // hint is the only signal that can name the DE — and `detect()`'s kind is X11 there.
+        assert_eq!(
+            surface_kind(CompositorKind::X11, Some(CompositorKind::Gnome)),
+            CompositorKind::Gnome,
+            "a desktop-name hint must win over X11, or GNOME-on-X11 loses its night-light read"
+        );
     }
 
     // ── The surface-kind derivation (the measured fix for CLI reachability) ─────

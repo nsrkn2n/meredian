@@ -109,11 +109,23 @@ pub trait SurfaceProbe {
 /// into `Unknown` because "the session says sway and I could not confirm it" is more useful to a
 /// user than a flat "unknown", and [`DetectError::NotCompiledIn`] gives that case an honest
 /// "there is no feature for this in v0.1" message instead of a confusing rebuild hint.
+///
+/// 🔴 **`X11` EXISTS SO THE PROBE CAN NAME A SURFACE MEREDIAN DECLINED — NOT BECAUSE IT CAN BE
+/// TINTED.** It was absent as a variant until 07-04, and the reason it is now present is that
+/// `meredian probe` on an X11-only session had nothing honest to say: it fell through to
+/// [`CompositorKind::Unknown`] and printed "this compositor exposes no colour-control surface
+/// meredian drives", which is a statement about *unknownness* standing in for a statement about a
+/// *known and deliberately declined* surface. Q-15 declines the X11 gamma path for v0.1 and the
+/// probe has to be able to say so by name. The variant changes nothing about what meredian writes:
+/// [`crate::status::chosen_capability`] maps it to `Gamma` + `WritePath::ProbeOnly`, and it is
+/// absent from [`AUTO_PRIORITY`] because nothing in v0.1 can drive an X11 colour matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompositorKind {
     Hyprland,
     Gnome,
     Kde,
+    /// An X11-only session: `DISPLAY` set with no `WAYLAND_DISPLAY`. Reportable, never writable.
+    X11,
     Sway,
     Wlroots,
     Unknown,
@@ -127,6 +139,7 @@ impl CompositorKind {
             Self::Hyprland => "hyprland",
             Self::Gnome => "gnome",
             Self::Kde => "kwin",
+            Self::X11 => "x11",
             Self::Sway => "sway",
             Self::Wlroots => "wlroots",
             Self::Unknown => "unknown",
@@ -140,6 +153,10 @@ impl CompositorKind {
             "hyprland" => Self::Hyprland,
             "gnome" => Self::Gnome,
             "kwin" => Self::Kde,
+            // 🔴 07-04: this arm is what turns a `backend = "x11"` config key into a reportable
+            // kind instead of `Unknown`. Before it existed, naming X11 was indistinguishable from
+            // naming a compositor nobody has heard of.
+            "x11" => Self::X11,
             "sway" => Self::Sway,
             "wlroots" => Self::Wlroots,
             _ => Self::Unknown,
@@ -156,11 +173,14 @@ impl CompositorKind {
             Self::Hyprland => Some("backend-hyprland"),
             Self::Gnome => Some("backend-gnome"),
             Self::Kde => Some("backend-kwin"),
-            // `backend-x11` exists as a FEATURE, but `CompositorKind` deliberately has no `X11`
-            // variant: X11/RandR never exposed a colour matrix at all, so there is nothing to
-            // select. `choose_auto` therefore cannot return it, and `select(None)` in an
-            // x11-only build is an honest `UnsupportedEnvironment` rather than a backend that
-            // cannot tint anything.
+            // 🔴 07-04 — THE FACTUAL RECORD, WHICH HAS NOT CHANGED: X11/RandR never exposed a
+            // colour matrix meredian can rely on, so there is NO WRITE PATH and there never will be
+            // one in v0.1 (Q-15). What changed is that the VARIANT now exists, so `meredian probe`
+            // can NAME the declined surface instead of reporting a generic "unknown", and the
+            // `backend-x11` Cargo feature already existed — which is why this arm is `Some` and not
+            // `None`. A feature key is not a capability claim: it names a rebuild flag, and
+            // rebuilding with `--features backend-x11` adds no code that can tint a screen.
+            Self::X11 => Some("backend-x11"),
             Self::Sway | Self::Wlroots | Self::Unknown => None,
         }
     }
@@ -283,21 +303,39 @@ pub struct EnvReport {
     pub hint: Option<CompositorKind>,
     /// Every one of [`REPORTED_VARS`], as `name -> value`, for the report.
     pub reported: Vec<(&'static str, Option<String>)>,
+    /// 🔴 07-04: `DISPLAY` set AND `WAYLAND_DISPLAY` unset — the X11-ONLY signature.
+    ///
+    /// ⚠️ **NOT A DESKTOP NAME AND NOT DECISIVE IN THE USUAL SENSE.** BACKEND-12's guard clause is
+    /// that `XDG_CURRENT_DESKTOP` is never trusted alone; this is a different kind of claim, because
+    /// it is not a NAME at all — it is the absence of a name. On a pure X11 session there is no
+    /// Wayland display to advertise, and that absence is observable, unlike the truth about which
+    /// compositor is running.
+    ///
+    /// ⚠️ **`DISPLAY` ALONE IS NOT THE SIGNAL, AND THIS IS THE POINT OF THE CONJUNCTION.** Measured
+    /// on this machine: an ordinary, NON-nested niri session carries `DISPLAY=:0` *alongside*
+    /// `WAYLAND_DISPLAY=wayland-1`, because XWayland sets it — which is exactly why the module doc
+    /// records BACKEND-13's "`WAYLAND_DISPLAY` **and** `DISPLAY`" nesting mechanism as detecting
+    /// nothing. The `WAYLAND_DISPLAY`-absent half is what makes this a discriminator instead of a
+    /// constant, and it is the half that cannot be faked by XWayland: XWayland sets `DISPLAY`, it
+    /// does not unset the Wayland display its host is already on.
+    pub x11_only: bool,
 }
 
 /// Pass 1: read the environment.
 ///
-/// The only rule encoded here is "the Hyprland signature present means Hyprland". Everything else is
-/// collected and handed back as [`EnvReport::reported`] so a caller can print why a decision went
-/// the way it did — a detector that cannot explain itself is a detector nobody trusts.
+/// The only rules encoded here are "the Hyprland signature present means Hyprland" and "an X display
+/// with no Wayland display means an X11-only session". Everything else is collected and handed back
+/// as [`EnvReport::reported`] so a caller can print why a decision went the way it did — a detector
+/// that cannot explain itself is a detector nobody trusts.
 pub fn env_pass(env: &dyn Environment) -> EnvReport {
     let reported: Vec<(&'static str, Option<String>)> =
         REPORTED_VARS.iter().map(|k| (*k, env.var(k))).collect();
 
     let decisive = env.var(HYPRLAND_SIGNATURE_VAR).map(|_| CompositorKind::Hyprland);
     let hint = env.var("XDG_CURRENT_DESKTOP").and_then(|v| hint_from_desktop(&v));
+    let x11_only = env.var("DISPLAY").is_some() && env.var("WAYLAND_DISPLAY").is_none();
 
-    EnvReport { decisive, hint, reported }
+    EnvReport { decisive, hint, reported, x11_only }
 }
 
 /// Turn an `XDG_CURRENT_DESKTOP` value into a **hint**.
@@ -394,6 +432,14 @@ pub struct Detection {
 ///   variable is honoured with `authoritative = false` and a note saying the answer is UNCONFIRMED.
 ///   This is deliberately **not** a fall-through to `XDG_CURRENT_DESKTOP`: BACKEND-12 forbids that
 ///   specifically, and [`EnvReport::hint`] is the only place a desktop name may end up.
+/// * 🔴 07-04: with the probe ALSO unable to run and no compositor-specific variable set, an
+///   X11-only environment ([`EnvReport::x11_only`] — `DISPLAY` set, `WAYLAND_DISPLAY` unset) decides
+///   [`CompositorKind::X11`], again with `authoritative = false`. This is the one non-Hyprland kind
+///   `detect()` can return, and it is reachable only in this arm **by construction**: a probe that
+///   answered `Absent` reached a live `wl_registry`, which contradicts "there is no Wayland display
+///   here", so the `Absent` arm never consults the signature. Ordering inside the arm matters too —
+///   [`HYPRLAND_SIGNATURE_VAR`] outranks it, so a session that claims Hyprland and also carries an
+///   X display is still Hyprland, UNCONFIRMED, exactly as before 07-04.
 pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn SurfaceProbe) -> Detection {
     let e = env_pass(env);
     let n = names_pass(names);
@@ -413,6 +459,13 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
     }
     if let Some(hint) = e.hint {
         evidence.push(format!("[env] NON-DECISIVE hint from XDG_CURRENT_DESKTOP: {}", hint.short_name()));
+    }
+    if e.x11_only {
+        evidence.push(
+            "[env] X11-only signature: DISPLAY is set and WAYLAND_DISPLAY is not (XWayland sets the \
+             former on a Wayland session, so the conjunction is the signal)"
+                .to_string(),
+        );
     }
 
     if n.checked {
@@ -462,6 +515,30 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
                     ));
                     (k, false)
                 }
+                // 🔴 07-04 — THE X11-ONLY ARM, and it is placed HERE for two reasons that are
+                // load-bearing rather than stylistic.
+                //
+                // (a) It is under `e.decisive`, so a session that sets HYPRLAND_INSTANCE_SIGNATURE
+                //     and ALSO carries an X display is still Hyprland — UNCONFIRMED, as before.
+                //     DISPLAY is never allowed to overrule a compositor-specific variable, which is
+                //     the same rule the nesting detector's doc records from the other direction.
+                // (b) It is NOT reachable from the `Absent` arm, because a probe that reached a
+                //     live `wl_registry` has proven there IS a Wayland session, which directly
+                //     contradicts "WAYLAND_DISPLAY is unset". `detect()` therefore cannot report
+                //     X11 for a session that demonstrably has a Wayland display, and the
+                //     environment cannot manufacture one.
+                //
+                // `authoritative = false` because nothing CONFIRMED it: the same honest label the
+                // neighbouring arm uses for a claim that rests on the environment alone.
+                None if e.x11_only => {
+                    notes.push(
+                        "the read-only probe could not run and there is no Wayland display on this \
+                         session, so the answer rests on the environment's DISPLAY/WAYLAND_DISPLAY \
+                         shape alone and is UNCONFIRMED"
+                            .to_string(),
+                    );
+                    (CompositorKind::X11, false)
+                }
                 None => {
                     notes.push(
                         "no compositor could be confirmed: the read-only probe could not run and \
@@ -489,16 +566,18 @@ pub fn detect_here() -> Detection {
 // ---------------------------------------------------------------------------
 
 /// The documented deterministic priority for `auto` selection: **Hyprland, then GNOME, then
-/// KWin**, then X11.
+/// KWin**.
 ///
-/// X11 is in the declared priority order but has no [`CompositorKind`], because X11/RandR never
-/// exposed a colour matrix — so it is reachable only as a compiled-but-unselectable feature, and an
-/// `auto` selection in an x11-only build is an honest [`DetectError::UnsupportedEnvironment`]
-/// rather than a backend that cannot tint anything.
+/// ⚠️ **X11 IS NOT IN THIS LIST, AND 07-04 DID NOT ADD IT.** The list is the priority over backends
+/// that CAN drive a colour matrix, and X11 is not one: Q-15 declines the X11 gamma path for v0.1,
+/// so `choose_auto` must never return it. Before 07-04 the reason X11 was absent was that it had no
+/// [`CompositorKind`] at all — it now has one, and the reason it is still absent is the substantive
+/// one. That is the whole point of adding the variant: the difference between "meredian cannot name
+/// this surface" and "meredian declines this surface".
 ///
-/// "Documented and deterministic" is the requirement; clever is not. This is also not arbitrary in
-/// effect: the first three are the compositors v0.1 can actually tint on, and X11 is last for the
-/// substantive reason above rather than for alphabetical tidiness.
+/// "Documented and deterministic" is the requirement; clever is not. The order is also not arbitrary
+/// in effect: these are the compositors v0.1 can actually tint on, in the order the README names
+/// them.
 pub const AUTO_PRIORITY: &[CompositorKind] =
     &[CompositorKind::Hyprland, CompositorKind::Gnome, CompositorKind::Kde];
 
@@ -1215,6 +1294,12 @@ mod tests {
         let d = detect(&env, &names_of(&[]), &absent());
         assert_ne!(d.kind, CompositorKind::Hyprland, "DISPLAY must never imply Hyprland");
         assert_ne!(d.kind, CompositorKind::Gnome);
+        assert_ne!(
+            d.kind,
+            CompositorKind::X11,
+            "DISPLAY *with* WAYLAND_DISPLAY is XWayland on a Wayland session — the conjunction is \
+             the signature, and either half alone proves nothing"
+        );
         assert_eq!(d.kind, CompositorKind::Unknown);
         // Both variables must still be REPORTED, even though they decided nothing.
         let reported: Vec<&str> = d
@@ -1226,6 +1311,155 @@ mod tests {
         assert_eq!(reported.len(), REPORTED_VARS.len(), "evidence={:?}", d.evidence);
         assert!(reported.iter().any(|e| e.contains("DISPLAY=:0")));
         assert!(reported.iter().any(|e| e.contains("WAYLAND_DISPLAY=wayland-1")));
+    }
+
+    // ── 07-04: the X11-ONLY signature, and everything that must NOT conclude from it ───────────
+
+    /// 🔴 **THE POSITIVE CASE. `DISPLAY` SET WITH NO `WAYLAND_DISPLAY` IS AN X11-ONLY SESSION.**
+    ///
+    /// `unavailable()` is the honest fixture and not an accident: on a real X11-only box there is
+    /// no Wayland socket for [`crate::adapters::hyprland::HyprlandBackend::connect`] to reach, so
+    /// the decider genuinely cannot look. The two halves of this test are separate on purpose —
+    /// the signature must be recorded in `env_pass` whether or not anything consumes it, because a
+    /// detector that cannot say WHY is a detector nobody can debug.
+    #[test]
+    fn env_pass_records_the_x11_only_signature_a_display_without_a_wayland_display() {
+        let env = FakeEnv::new(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]);
+        let report = env_pass(&env);
+        assert!(
+            report.x11_only,
+            "DISPLAY without WAYLAND_DISPLAY is the one environment shape that names X11: {report:?}"
+        );
+        assert_eq!(report.decisive, None, "no compositor-specific variable is set here");
+        assert_eq!(report.hint, None, "no desktop name either — the shape alone must do it");
+    }
+
+    /// 🔴 **THE POSITIVE CONTROL, AND IT IS THE PROBE-DECIDES RULE DOING THE WORK.**
+    ///
+    /// `detect()` may only return X11 when the decider **could not look**. A probe that answered
+    /// `Absent` reached a live `wl_registry`, which proves there IS a Wayland session — so on that
+    /// path the environment's X11 claim is not consulted and the answer stays `Unknown`. An
+    /// implementation that read the signature in the `Absent` arm would report X11 for any Wayland
+    /// session a user happened to start from an environment with a stale `DISPLAY` and no
+    /// `WAYLAND_DISPLAY`, which is a false positive on exactly the machines meredian does support.
+    #[test]
+    fn a_display_without_a_wayland_display_decides_x11_only_when_the_probe_cannot_look() {
+        let env = FakeEnv::new(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]);
+
+        // The case: the probe cannot run, so the environment is all there is.
+        let d = detect(&env, &names_of(&[]), &unavailable());
+        assert_eq!(d.kind, CompositorKind::X11, "the probe is unavailable, so the signature decides");
+        assert!(!d.authoritative, "nothing CONFIRMED it and the type must say so");
+        assert!(
+            d.notes.iter().any(|n| n.contains("UNCONFIRMED")),
+            "the note must label it unconfirmed rather than presenting it as decided: {notes:?}",
+            notes = d.notes
+        );
+        assert!(
+            d.evidence.iter().any(|e| e.contains("X11-only signature")),
+            "the evidence trail must record the signature: {evidence:?}",
+            evidence = d.evidence
+        );
+
+        // The counter-case, on the SAME environment: a probe that looked and found nothing.
+        let probed = detect(&env, &names_of(&[]), &absent());
+        assert_eq!(
+            probed.kind,
+            CompositorKind::Unknown,
+            "the probe REACHED a wl_registry, so there is a Wayland session and the \
+             DISPLAY-without-WAYLAND_DISPLAY claim is contradicted, not honoured"
+        );
+        assert!(probed.authoritative, "the probe answered, so this answer is authoritative");
+
+        // And the positive control that would kill a detector refusing everything: a Wayland
+        // session with the CTM global still decides Hyprland, and the signature is inert there.
+        let wayland = FakeEnv::new(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")]);
+        assert!(!env_pass(&wayland).x11_only);
+        assert_eq!(detect(&wayland, &names_of(&[]), &present()).kind, CompositorKind::Hyprland);
+    }
+
+    /// 🔴 **TWO SIGNATURES CAN DISAGREE, AND THE COMPOSITOR-SPECIFIC ONE WINS.**
+    ///
+    /// `HYPRLAND_INSTANCE_SIGNATURE` is BACKEND-12's only decisive variable. A session that sets it
+    /// *and* carries an X display is Hyprland — UNCONFIRMED, the answer it gave before 07-04. An
+    /// implementation that checked the X11 signature first would silently reclassify those sessions
+    /// and, worse, would do it on the one path where `authoritative` is already `false` and so
+    /// looks like a degradation rather than a decision.
+    #[test]
+    fn a_hyprland_signature_outranks_the_x11_only_shape() {
+        let env = FakeEnv::new(&[
+            ("DISPLAY", ":0"),
+            (HYPRLAND_SIGNATURE_VAR, "abc123"),
+        ]);
+        assert!(env_pass(&env).x11_only, "both signals really are present in this fixture");
+        let d = detect(&env, &names_of(&[]), &unavailable());
+        assert_eq!(
+            d.kind,
+            CompositorKind::Hyprland,
+            "the one compositor-specific variable outranks an environment shape"
+        );
+        assert!(!d.authoritative);
+    }
+
+    /// 🔴 **THE SHORT-NAME / FEATURE-KEY ROUND TRIP, WITH BOTH PLANTED POSITIVES.**
+    ///
+    /// The planted positives are the pair that must NOT be confusable: `x11` is a real short name
+    /// and a real feature key, while `Unknown` names neither. A `from_short_name` that dropped the
+    /// new arm would turn a `backend = "x11"` config key into `Unknown` — which still compiles, still
+    /// passes every "unknown names fall back" assertion, and silently loses the one thing 07-04
+    /// added.
+    #[test]
+    fn x11_round_trips_through_the_short_name_and_the_feature_key() {
+        assert_eq!(CompositorKind::X11.short_name(), "x11");
+        assert_eq!(CompositorKind::from_short_name("x11"), CompositorKind::X11);
+        assert_eq!(
+            CompositorKind::X11.feature_key(),
+            Some("backend-x11"),
+            "the Cargo feature exists in Cargo.toml; a feature key is a rebuild hint, NOT a \
+             capability claim — the write path is still declined (Q-15)"
+        );
+        // The inverse direction, and the case that must not be confused with it.
+        assert_eq!(CompositorKind::from_short_name("unknown"), CompositorKind::Unknown);
+        assert_eq!(CompositorKind::Unknown.feature_key(), None);
+        // And an unrecognised name still falls back rather than reaching for X11.
+        assert_eq!(CompositorKind::from_short_name("xorg"), CompositorKind::Unknown);
+    }
+
+    /// 🔴 **X11 IS NOT AUTO-SELECTABLE, AND THAT IS NOW A SUBSTANTIVE CLAIM RATHER THAN A
+    /// CONSEQUENCE OF ITS ABSENCE.**
+    ///
+    /// Before 07-04 `choose_auto` could not return X11 because there was no such variant. Now the
+    /// variant exists and `AUTO_PRIORITY` still excludes it deliberately, so the exclusion has to be
+    /// pinned or a future "add every kind to the priority list" refactor would hand `meredian run`
+    /// a backend that cannot tint a pixel. The x11-only build therefore still reaches the honest
+    /// `UnsupportedEnvironment`, never a `NotCompiledIn` — the feature IS compiled, there is simply
+    /// nothing behind it.
+    #[test]
+    fn an_x11_only_build_has_an_honest_no_tint_capable_backend_error() {
+        assert_eq!(
+            choose_auto(&["x11"]),
+            None,
+            "X11 is compiled but cannot tint, so `auto` must never select it"
+        );
+        assert_eq!(choose_auto(&["x11", "gnome"]), Some(CompositorKind::Gnome));
+        assert!(
+            !AUTO_PRIORITY.contains(&CompositorKind::X11),
+            "AUTO_PRIORITY is the priority over backends that CAN drive a colour matrix, and X11 \
+             is not one (Q-15)"
+        );
+        let err = no_tint_capable_backend(&["x11"]);
+        assert!(
+            matches!(err, DetectError::UnsupportedEnvironment { .. }),
+            "an x11-only build is an unsupported ENVIRONMENT, not a backend that was left out of \
+             the build: {err:?}"
+        );
+        // And explicitly NOT the rebuild hint: `backend-x11` compiles fine and still cannot tint.
+        let msg = err.to_string();
+        assert!(msg.contains("compiled: x11"), "the message must report what IS compiled: {msg}");
+        assert!(
+            !msg.contains("--features"),
+            "naming a rebuild flag here would tell the user to rebuild a backend that cannot tint"
+        );
     }
 
     #[test]
@@ -1747,7 +1981,17 @@ mod tests {
 
     #[test]
     fn every_selectable_kind_has_a_matching_feature_key_and_short_name() {
-        for kind in [CompositorKind::Hyprland, CompositorKind::Gnome, CompositorKind::Kde] {
+        // 🔴 07-04: `X11` joins this list even though it is NOT auto-selectable. The property under
+        // test is "a kind that has a feature key names it with this kind's own short name", and X11
+        // has one (`backend-x11`) — so a `--features …` hint built from the key cannot name a
+        // backend the user did not ask for. Its absence from [`AUTO_PRIORITY`] is a separate fact,
+        // pinned by `an_x11_only_build_has_an_honest_no_tint_capable_backend_error`.
+        for kind in [
+            CompositorKind::Hyprland,
+            CompositorKind::Gnome,
+            CompositorKind::Kde,
+            CompositorKind::X11,
+        ] {
             let key = kind.feature_key().expect("a declared backend has a feature");
             assert!(
                 key.starts_with("backend-"),
