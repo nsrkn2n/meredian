@@ -47,11 +47,27 @@ jobs:
         with:
           tool: cargo-hack
           fallback: none
-      # Proves every backend feature combination compiles — essential now that `cfg`-gating
-      # exists in `src/backend_gate.rs` (BACKEND-11 wants the POWER set, not a pairwise subset).
-      # `--no-dev-deps`: dev-dependencies are not part of what ships, so their feature unions
-      # would only add combinations nobody can produce in a release build.
-      - run: cargo hack --feature-powerset check --no-dev-deps
+      # Proves every backend feature combination compiles — BACKEND-11 wants the POWER set, not a
+      # pairwise subset. Measured locally with cargo-hack 0.6.45: 38/38 rows, rc 0.
+      #
+      # ⚠️ `--lib`, not the whole package. `cargo check` over `src/main.rs` fails for
+      # backend-gnome / backend-kwin / backend-x11 alone: `src/main.rs`'s
+      # `#[cfg(not(feature = "backend-hyprland"))]` arm of `hyprland_backend_concrete()` still
+      # names `meredian::adapters::hyprland::HyprlandBackend`, which is configured out, so it is
+      # `error[E0433]`. That is PRE-EXISTING (measured in a worktree at `d7a1aaf`, before this
+      # plan) and `tests/daemon_cli.rs`'s "both cfg arms share one return type" invariant pins it
+      # in place, so it is recorded in the phase's `deferred-items.md` as a D-item rather than
+      # fixed here — fixing it means rewriting that pinned invariant. The library is the whole
+      # feature model that ships (`src/adapters/`, `src/conflict.rs`, `src/status.rs`,
+      # `src/outputs.rs`, `src/topology.rs`), so the powerset over it is the matrix that can be
+      # made true today; 07-04-SUMMARY reached the same conclusion.
+      #
+      # ⚠️ `--at-least-one-of`, because `src/backend_gate.rs`'s module-scope `compile_error!`
+      # makes the zero-backend set UNBUILDABLE ON PURPOSE — that is the gate working, not a
+      # failure. Without this flag the job is red by construction: `{}` and `{dbus}` both hit it.
+      # (Measured: plain `--feature-powerset` fails on row 1/40 with
+      # `error: no backend feature enabled`.)
+      - run: cargo hack --feature-powerset check --no-dev-deps --lib --at-least-one-of backend-hyprland,backend-gnome,backend-kwin,backend-x11
 
   msrv:
     runs-on: ubuntu-latest

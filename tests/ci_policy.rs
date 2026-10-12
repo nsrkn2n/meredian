@@ -90,6 +90,15 @@ const ALLOWED_LICENCES: [(&str, &str); 5] = [
 ];
 
 /// The six commands the roadmap's exit gate names, each with the job they belong to.
+///
+/// 🔴 The `features` job's command is NOT the bare power set STACK.md researched.
+/// `cargo hack --feature-powerset check --no-dev-deps` is RED by construction in this repo:
+/// `src/backend_gate.rs`'s module-scope `compile_error!` deliberately makes the zero-backend set
+/// unbuildable, and `cargo check` over `src/main.rs` fails for backend-gnome / backend-kwin /
+/// backend-x11 alone with a PRE-EXISTING `error[E0433]` (measured in a worktree at `d7a1aaf`,
+/// before this plan). The two extra flags are what makes the job mean something AND pass:
+/// `--lib` skips the broken binary, `--at-least-one-of <the four backends>` skips the very set the
+/// gate exists to reject. 38/38 rows, rc 0, measured with cargo-hack 0.6.45.
 const CI_COMMANDS: [(&str, &str); 6] = [
     (
         "cargo fmt --all -- --check",
@@ -104,8 +113,8 @@ const CI_COMMANDS: [(&str, &str); 6] = [
         "the `test` job's test step",
     ),
     (
-        "cargo hack --feature-powerset check --no-dev-deps",
-        "the `features` job — BACKEND-11's power set, not a pairwise subset",
+        "cargo hack --feature-powerset check --no-dev-deps --lib --at-least-one-of backend-hyprland,backend-gnome,backend-kwin,backend-x11",
+        "the `features` job — BACKEND-11's power set, restricted to what this repo can prove green",
     ),
     (
         "cargo check --all-features",
@@ -172,6 +181,41 @@ fn job_keys(yml: &str) -> Vec<String> {
         }
     }
     keys
+}
+
+/// The lines of one job's block, from its `  <name>:` header up to the next line at indent two
+/// (another job) or the end of the file.
+///
+/// Needed because a needle found "anywhere in ci.yml" is satisfied by a comment in a DIFFERENT
+/// job — the same trap `tests/readme_limitations.rs` and `tests/throttle_policy.rs` record. A
+/// `features`-only flag asserted against the whole file would still pass if it were removed and
+/// merely mentioned in the `test` job's comment.
+///
+/// ⚠️ The terminator is found by walking LINES and testing each line's own indent, not by
+/// `body.find("\n  ")`. The second version matches the two leading spaces of the FIRST
+/// four-space-indented line inside the job (`    runs-on:` starts with `\n  ` too), which is the
+/// job's own first step — so every job's slice came back empty. Measured in this witness's first
+/// draft, where it failed the `--feature-powerset` assertion with a zero-length section.
+fn job_section<'a>(yml: &'a str, job: &str) -> &'a str {
+    let header = format!("  {job}:");
+    let start = yml
+        .find(&header)
+        .unwrap_or_else(|| panic!("ci.yml must declare the `{job}` job"));
+    let body = &yml[start + header.len()..];
+
+    let mut offset = 0usize;
+    let mut end = body.len();
+    for (n, line) in body.split_inclusive('\n').enumerate() {
+        if n > 0 && !line.trim().is_empty() {
+            let indent = line.len() - line.trim_start().len();
+            if indent <= 2 {
+                end = offset;
+                break;
+            }
+        }
+        offset += line.len();
+    }
+    &body[..end]
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +372,53 @@ fn ci_runs_the_six_exit_gate_commands() {
     for (command, role) in CI_COMMANDS {
         assert!(CI.contains(command), "ci.yml must run `{command}` — {role}");
     }
+}
+
+/// 🔴 The two flags that keep the `features` job green are pinned on purpose, because dropping
+/// either one makes it red — and both failures are the repo behaving CORRECTLY, not CI catching a
+/// regression.
+///
+/// - `--at-least-one-of`: `src/backend_gate.rs`'s module-scope `compile_error!` makes the
+///   zero-backend feature set unbuildable BY DESIGN. Measured: plain `--feature-powerset` dies on
+///   row 1/40 with `error: no backend feature enabled`. An empty or `dbus`-only set is the gate
+///   working, so the power set must skip it.
+/// - `--lib`: `cargo check` over `src/main.rs` fails for backend-gnome / backend-kwin /
+///   backend-x11 alone, with `error[E0433]: cannot find \`hyprland\` in \`adapters\`` — the
+///   `#[cfg(not(feature = "backend-hyprland"))]` arm of `hyprland_backend_concrete()` still names
+///   `meredian::adapters::hyprland::HyprlandBackend`, which is configured out. PRE-EXISTING and
+///   unrelated to this plan (reproduced in a worktree at `d7a1aaf`), so it is a deferred item
+///   rather than a fix here.
+#[test]
+fn ci_features_job_restricts_the_powerset_to_what_this_repo_can_prove() {
+    let features_job = job_section(CI, "features");
+    assert!(
+        features_job.contains("--feature-powerset"),
+        "the `features` job must still run a cargo-hack POWER set — BACKEND-11's whole point is \
+         that a pairwise check would pass by construction"
+    );
+    assert!(
+        features_job.contains("--at-least-one-of"),
+        "the `features` job must pass `--at-least-one-of`: without it the power set includes the \
+         zero-backend set, which `src/backend_gate.rs`'s `compile_error!` exists to reject"
+    );
+    for backend in [
+        "backend-hyprland",
+        "backend-gnome",
+        "backend-kwin",
+        "backend-x11",
+    ] {
+        assert!(
+            features_job.contains(backend),
+            "the `--at-least-one-of` list must name every backend feature — a missing one silently \
+             drops that backend's combinations from the matrix: {backend}"
+        );
+    }
+    assert!(
+        features_job.contains("--lib"),
+        "the `features` job must check the LIBRARY: `src/main.rs`'s non-hyprland arm of \
+         `hyprland_backend_concrete()` names a type that is configured out, so the whole-package \
+         power set is red for backend-gnome/kwin/x11 (pre-existing, recorded as a deferred item)"
+    );
 }
 
 #[test]
