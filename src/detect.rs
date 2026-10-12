@@ -405,7 +405,9 @@ pub fn names_pass(names: &dyn NameSource) -> NamesReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detection {
     /// The decided compositor. `Unknown` whenever nothing could be confirmed — and note that a
-    /// probe saying `Absent` forces `Unknown` even when the environment claimed Hyprland.
+    /// probe saying `Absent` forces `Unknown` even when the environment claimed Hyprland, unless
+    /// the session has no Wayland display at all, in which case the negative is vacuous and 07-04's
+    /// [`CompositorKind::X11`] arm answers instead.
     pub kind: CompositorKind,
     /// A desktop-name guess, for the report only. See [`EnvReport::hint`].
     pub hint: Option<CompositorKind>,
@@ -426,20 +428,32 @@ pub struct Detection {
 ///   compositor advertising this project's one protocol is identified by that protocol; nothing
 ///   about the environment is needed.
 /// * [`ProbeOutcome::Absent`] ⇒ Hyprland is ruled out **whatever the environment claimed**,
-///   including a set [`HYPRLAND_SIGNATURE_VAR`]. `kind` becomes [`CompositorKind::Unknown`] and a
+///   including a set [`HYPRLAND_SIGNATURE_VAR`], and `kind` becomes [`CompositorKind::Unknown`]. A
 ///   note says the environment's claim was not honoured.
+/// * 🔴 07-04 — **AN EXCEPTION TO THAT RULE, AND IT IS THE X11 CASE.** An `Absent` on a session
+///   with **no Wayland display at all** ([`EnvReport::x11_only`] — `DISPLAY` set,
+///   `WAYLAND_DISPLAY` unset) decides [`CompositorKind::X11`] with `authoritative = false`. The
+///   reason is that a `wl_registry` which does not exist cannot refute anything: "the global is not
+///   in this registry" is VACUOUS when there is no registry, so the probe's negative asserts
+///   nothing about any compositor and the environment's shape is the only thing left to read.
+///   MEASURED, and it is the arm that actually runs on a real X11 box — see the body's note.
 /// * [`ProbeOutcome::Unavailable`] ⇒ the probe could not decide, so the one compositor-specific
 ///   variable is honoured with `authoritative = false` and a note saying the answer is UNCONFIRMED.
 ///   This is deliberately **not** a fall-through to `XDG_CURRENT_DESKTOP`: BACKEND-12 forbids that
 ///   specifically, and [`EnvReport::hint`] is the only place a desktop name may end up.
 /// * 🔴 07-04: with the probe ALSO unable to run and no compositor-specific variable set, an
-///   X11-only environment ([`EnvReport::x11_only`] — `DISPLAY` set, `WAYLAND_DISPLAY` unset) decides
-///   [`CompositorKind::X11`], again with `authoritative = false`. This is the one non-Hyprland kind
-///   `detect()` can return, and it is reachable only in this arm **by construction**: a probe that
-///   answered `Absent` reached a live `wl_registry`, which contradicts "there is no Wayland display
-///   here", so the `Absent` arm never consults the signature. Ordering inside the arm matters too —
-///   [`HYPRLAND_SIGNATURE_VAR`] outranks it, so a session that claims Hyprland and also carries an
-///   X display is still Hyprland, UNCONFIRMED, exactly as before 07-04.
+///   X11-only environment decides [`CompositorKind::X11`], again with `authoritative = false`.
+///   It is the one non-Hyprland kind `detect()` can return, and [`HYPRLAND_SIGNATURE_VAR`]
+///   outranks it in every arm, so a session that claims Hyprland and also carries an X display is
+///   still Hyprland, UNCONFIRMED, exactly as before 07-04.
+///
+/// ⚠️ **BOTH 07-04 ARMS READ `x11_only`, AND NEITHER CAN OVERRULE THE PROBE.** `x11_only`
+/// *requires* `WAYLAND_DISPLAY` to be unset, and a session that advertises a Wayland display is
+/// not an X11-only session — so the two facts are mutually exclusive by construction. That is what
+/// makes consulting the signature in the `Absent` arm safe: it never fires on a Wayland session,
+/// which is the case the probe's negative genuinely covers. The `Unavailable` arm is the same
+/// decision one step earlier, and the two are asserted side by side because an implementation that
+/// got one right and the other wrong would pass whichever test covered only the other.
 pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn SurfaceProbe) -> Detection {
     let e = env_pass(env);
     let n = names_pass(names);
@@ -495,14 +509,59 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
                 "[probe] DECIDER: {} is not in the registry ({detail})",
                 CTM_MANAGER_INTERFACE
             ));
-            if e.decisive == Some(CompositorKind::Hyprland) {
-                notes.push(format!(
-                    "{HYPRLAND_SIGNATURE_VAR} was set, but the read-only probe found no \
-                     {CTM_MANAGER_INTERFACE}; the environment's claim is NOT honoured and \
-                     detection continues as an unknown session"
-                ));
+            // 🔴 07-04 — **A `wl_registry` THAT DOES NOT EXIST MAKES `Absent` VACUOUS.**
+            //
+            // `Absent` means "looked, and the global is not there". On a session with no Wayland
+            // display there IS no registry to look in, so the outcome asserts nothing about any
+            // compositor — it is the same three-state collapse `names_pass` and
+            // `status::FamilySignals` already forbid in this crate, arriving through a third door.
+            //
+            // MEASURED, NOT REASONED, and the measurement is what made this necessary:
+            // `HyprlandSurfaceProbe` maps `AdapterError::Unavailable` to `Absent`, and
+            // wayland-client 0.31.15's `connect_from_env` returns `NoCompositor` when
+            // `WAYLAND_DISPLAY` is unset (`conn.rs:69-71`, read in the vendored source) — so on a
+            // real DISPLAY-only box THIS arm is the one that runs. Before this fix the X11 kind was
+            // unreachable in production while its unit test stayed green.
+            //
+            // The two facts are mutually exclusive by construction: `x11_only` REQUIRES
+            // `WAYLAND_DISPLAY` to be unset, and a session that advertises a Wayland display is
+            // not an X11-only session. Consulting the signature here therefore cannot overrule the
+            // probe — it is reading the probe's own silence correctly.
+            //
+            // ⚠️ **`HYPRLAND_INSTANCE_SIGNATURE` IS NOT CONSULTED FIRST, AND THAT IS DELIBERATE.**
+            // The rule in the `else` is that `Absent` rules Hyprland out whatever the environment
+            // claims; preferring the signature would undo a load-bearing property of this file.
+            // The signature is not consulted to CHOOSE — only the record that the environment's
+            // claim was not honoured is kept, so nothing the old arm said is lost.
+            if e.x11_only {
+                evidence.push(
+                    "[probe] DECIDER's negative result is VACUOUS here: there is no Wayland display \
+                     on this session, so no wl_registry was ever read"
+                        .to_string(),
+                );
+                if e.decisive == Some(CompositorKind::Hyprland) {
+                    notes.push(format!(
+                        "{HYPRLAND_SIGNATURE_VAR} was set, but there is no Wayland display for the \
+                         read-only probe to look at; the environment's claim is NOT honoured"
+                    ));
+                }
+                notes.push(
+                    "the Hyprland protocol cannot be absent from a registry that does not exist: \
+                     this session has no Wayland display, so the answer rests on the environment's \
+                     DISPLAY/WAYLAND_DISPLAY shape alone and is UNCONFIRMED"
+                        .to_string(),
+                );
+                (CompositorKind::X11, false)
+            } else {
+                if e.decisive == Some(CompositorKind::Hyprland) {
+                    notes.push(format!(
+                        "{HYPRLAND_SIGNATURE_VAR} was set, but the read-only probe found no \
+                         {CTM_MANAGER_INTERFACE}; the environment's claim is NOT honoured and \
+                         detection continues as an unknown session"
+                    ));
+                }
+                (CompositorKind::Unknown, true)
             }
-            (CompositorKind::Unknown, true)
         }
         ProbeOutcome::Unavailable { reason } => {
             evidence.push(format!("[probe] DECIDER unavailable: {reason}"));
@@ -524,9 +583,13 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
                 //     the same rule the nesting detector's doc records from the other direction.
                 // (b) It is NOT reachable from the `Absent` arm, because a probe that reached a
                 //     live `wl_registry` has proven there IS a Wayland session, which directly
-                //     contradicts "WAYLAND_DISPLAY is unset". `detect()` therefore cannot report
-                //     X11 for a session that demonstrably has a Wayland display, and the
-                //     environment cannot manufacture one.
+                //     contradicts "WAYLAND_DISPLAY is unset". ⚠️ **07-04 CORRECTED: that reasoning
+                //     was WRONG AND THE CORRECTION IS THE WHOLE POINT OF THIS ARM.** A probe that
+                //     FAILED TO CONNECT never reached a registry at all — `AdapterError::
+                //     Unavailable` maps to `Absent` here — so "there is a Wayland session" does not
+                //     follow from the outcome. The `Absent` arm above consults `x11_only` too, and
+                //     the mutual exclusivity of the two facts (`x11_only` REQUIRES
+                //     `WAYLAND_DISPLAY` unset) is what keeps the probe's genuine negatives safe.
                 //
                 // `authoritative = false` because nothing CONFIRMED it: the same honest label the
                 // neighbouring arm uses for a claim that rests on the environment alone.
@@ -1336,20 +1399,31 @@ mod tests {
 
     /// 🔴 **THE POSITIVE CONTROL, AND IT IS THE PROBE-DECIDES RULE DOING THE WORK.**
     ///
-    /// `detect()` may only return X11 when the decider **could not look**. A probe that answered
-    /// `Absent` reached a live `wl_registry`, which proves there IS a Wayland session — so on that
-    /// path the environment's X11 claim is not consulted and the answer stays `Unknown`. An
-    /// implementation that read the signature in the `Absent` arm would report X11 for any Wayland
-    /// session a user happened to start from an environment with a stale `DISPLAY` and no
-    /// `WAYLAND_DISPLAY`, which is a false positive on exactly the machines meredian does support.
+    /// 🔴 **CORRECTED 07-04, AFTER A MEASUREMENT FALSIFIED THE FIRST VERSION OF THIS TEST.** The
+    /// first version asserted that an `Absent` outcome on a DISPLAY-only session stays `Unknown`,
+    /// on the reasoning that "a probe that answered looked at a real `wl_registry`". Running the
+    /// real binary says otherwise: with `WAYLAND_DISPLAY` unset,
+    /// `HyprlandSurfaceProbe` cannot connect, `AdapterError::Unavailable` maps to `Absent`, and
+    /// that is the arm that runs — so the X11 kind would have been unreachable in production and
+    /// this test, driving a fake, would have stayed green. `Absent` on a session with no Wayland
+    /// display is vacuous, not authoritative, and a `wl_registry` that does not exist refutes
+    /// nothing.
     #[test]
-    fn a_display_without_a_wayland_display_decides_x11_only_when_the_probe_cannot_look() {
+    fn a_display_without_a_wayland_display_decides_x11_even_when_the_probe_says_absent() {
         let env = FakeEnv::new(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]);
 
-        // The case: the probe cannot run, so the environment is all there is.
-        let d = detect(&env, &names_of(&[]), &unavailable());
-        assert_eq!(d.kind, CompositorKind::X11, "the probe is unavailable, so the signature decides");
-        assert!(!d.authoritative, "nothing CONFIRMED it and the type must say so");
+        // The case that actually happens on a real X11 box.
+        let d = detect(&env, &names_of(&[]), &absent());
+        assert_eq!(
+            d.kind,
+            CompositorKind::X11,
+            "no Wayland display means no wl_registry, so `Absent` asserts nothing and the \
+             environment's shape is the only thing there is to read"
+        );
+        assert!(
+            !d.authoritative,
+            "the probe's negative result was vacuous; nothing CONFIRMED this answer"
+        );
         assert!(
             d.notes.iter().any(|n| n.contains("UNCONFIRMED")),
             "the note must label it unconfirmed rather than presenting it as decided: {notes:?}",
@@ -1360,45 +1434,76 @@ mod tests {
             "the evidence trail must record the signature: {evidence:?}",
             evidence = d.evidence
         );
-
-        // The counter-case, on the SAME environment: a probe that looked and found nothing.
-        let probed = detect(&env, &names_of(&[]), &absent());
-        assert_eq!(
-            probed.kind,
-            CompositorKind::Unknown,
-            "the probe REACHED a wl_registry, so there is a Wayland session and the \
-             DISPLAY-without-WAYLAND_DISPLAY claim is contradicted, not honoured"
+        assert!(
+            d.evidence.iter().any(|e| e.contains("VACUOUS")),
+            "and must say WHY the probe's negative was not treated as an answer"
         );
-        assert!(probed.authoritative, "the probe answered, so this answer is authoritative");
+
+        // The sibling: a build with no Hyprland backend cannot run the probe at all.
+        let also = detect(&env, &names_of(&[]), &unavailable());
+        assert_eq!(also.kind, CompositorKind::X11, "the Unavailable sibling agrees");
+        assert!(!also.authoritative);
 
         // And the positive control that would kill a detector refusing everything: a Wayland
         // session with the CTM global still decides Hyprland, and the signature is inert there.
         let wayland = FakeEnv::new(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")]);
         assert!(!env_pass(&wayland).x11_only);
         assert_eq!(detect(&wayland, &names_of(&[]), &present()).kind, CompositorKind::Hyprland);
+        assert!(
+            detect(&wayland, &names_of(&[]), &absent()).authoritative,
+            "⚠️ AND A WAYLAND SESSION'S `Absent` IS STILL AUTHORITATIVE. If this ever becomes \
+             false, the X11 fix has swallowed the niri case — the most common answer this file \
+             gives."
+        );
+        assert_eq!(detect(&wayland, &names_of(&[]), &absent()).kind, CompositorKind::Unknown);
     }
 
-    /// 🔴 **TWO SIGNATURES CAN DISAGREE, AND THE COMPOSITOR-SPECIFIC ONE WINS.**
+    /// 🔴 **TWO SIGNATURES CAN DISAGREE, AND THE COMPOSITOR-SPECIFIC ONE WINS ON THE PROBE-CANNOT-LOOK
+    /// PATH ONLY.**
     ///
     /// `HYPRLAND_INSTANCE_SIGNATURE` is BACKEND-12's only decisive variable. A session that sets it
     /// *and* carries an X display is Hyprland — UNCONFIRMED, the answer it gave before 07-04. An
     /// implementation that checked the X11 signature first would silently reclassify those sessions
     /// and, worse, would do it on the one path where `authoritative` is already `false` and so
     /// looks like a degradation rather than a decision.
+    ///
+    /// ⚠️ **THE `Absent` ARM IS THE EXCEPTION AND IT IS DELIBERATE.** There, the probe has already
+    /// ruled Hyprland out whatever the environment claims — that is the file's core rule and it is
+    /// not weakened here — so a vacuous negative on a DISPLAY-only session yields X11. Both halves
+    /// are asserted below, because an implementation that got one right and the other wrong would
+    /// pass whichever test covered only the other.
     #[test]
-    fn a_hyprland_signature_outranks_the_x11_only_shape() {
+    fn a_hyprland_signature_outranks_the_x11_only_shape_where_the_probe_cannot_look() {
         let env = FakeEnv::new(&[
             ("DISPLAY", ":0"),
             (HYPRLAND_SIGNATURE_VAR, "abc123"),
         ]);
         assert!(env_pass(&env).x11_only, "both signals really are present in this fixture");
+
         let d = detect(&env, &names_of(&[]), &unavailable());
         assert_eq!(
             d.kind,
             CompositorKind::Hyprland,
-            "the one compositor-specific variable outranks an environment shape"
+            "the one compositor-specific variable outranks an environment shape when the probe \
+             could not run at all"
         );
         assert!(!d.authoritative);
+
+        // …and NOT when the probe answered. This is the rule that keeps Hyprland's negative from
+        // being overridable, so it is asserted rather than assumed.
+        let probed = detect(&env, &names_of(&[]), &absent());
+        assert_eq!(
+            probed.kind,
+            CompositorKind::X11,
+            "on the Absent arm the probe decides: it ruled Hyprland out, and there is no \
+             wl_registry here to rule anything IN"
+        );
+        assert!(
+            probed.notes.iter().any(|n| n.contains("NOT honoured")),
+            "the record that the environment's claim was not honoured must survive the X11 arm: \
+             {notes:?}",
+            notes = probed.notes
+        );
     }
 
     /// 🔴 **THE SHORT-NAME / FEATURE-KEY ROUND TRIP, WITH BOTH PLANTED POSITIVES.**
