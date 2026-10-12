@@ -129,12 +129,18 @@ impl Rule {
 
     /// `Version` answered with the fork's own unstable banner.
     pub fn version(banner: &str) -> Self {
-        Self::new(Matcher::Version, Reply::Json(json!({ "Ok": { "Version": banner } })))
+        Self::new(
+            Matcher::Version,
+            Reply::Json(json!({ "Ok": { "Version": banner } })),
+        )
     }
 
     /// `Outputs` answered with `map` wrapped in the `Ok` envelope.
     pub fn outputs(map: Value) -> Self {
-        Self::new(Matcher::Outputs, Reply::Json(json!({ "Ok": { "Outputs": map } })))
+        Self::new(
+            Matcher::Outputs,
+            Reply::Json(json!({ "Ok": { "Outputs": map } })),
+        )
     }
 
     /// A `ColorMatrix` request answered with the fork's success frame. There is no read-back
@@ -167,6 +173,17 @@ impl Rule {
         .times(1)
     }
 
+    /// Answer the FIRST request with a valid `Version` reply, then hang up — D13 fixture 5 when the
+    /// request under test IS a `Version` roundtrip.
+    pub fn version_then_hang_up_once(banner: &str) -> Self {
+        Self::new(
+            Matcher::Version,
+            Reply::Json(json!({ "Ok": { "Version": banner } })),
+        )
+        .then_hang_up()
+        .times(1)
+    }
+
     /// Answer `line` verbatim (plus the framing newline). A malformed or over-long reply.
     pub fn line(matcher: Matcher, line: &str) -> Self {
         Self::new(matcher, Reply::Line(line.to_string()))
@@ -186,6 +203,12 @@ impl Rule {
 
     /// The rule's index in the script, or `None` when nothing matches (or every matcher's budget
     /// is spent).
+    ///
+    /// 🔴 **RULES ARE TRIED IN SCRIPT ORDER, SO A TEST THAT WANTS THE SECOND RULE TO ANSWER MUST
+    /// PUT IT FIRST.** MEASURED: a `Rule::version("v")` placed before `Rule::line(Matcher::Version,
+    /// …)` shadows it and every reply-under-test got the plain string — three tests "failed" while
+    /// the adapter was correct. The order is the test author's to get right, and the script is the
+    /// only thing that decides it.
     fn select(rules: &[Rule], request: &Value) -> Option<usize> {
         for (index, rule) in rules.iter().enumerate() {
             if !rule.matcher.matches(request) {
@@ -465,6 +488,12 @@ fn serve(stream: std::os::unix::net::UnixStream, script: &[Rule], requests: &Mut
             Reply::Line(text) => text.clone().into_bytes(),
             Reply::Silent => return, // accepted, and never answered — the deadline fixture
         };
+        // 🔴 THE FRAMING NEWLINE IS THE FIXTURE'S JOB TO SEND, AND THE ADAPTER'S JOB TO REQUIRE.
+        // The protocol is one JSON value per line (D2), so a reply without the terminator is a
+        // reply the adapter will wait forever on. MEASURED: with this line missing, every wire
+        // test failed with `no reply line arrived within 100 ms` while the fixture's own record
+        // was correct — the adapter was reading a complete reply that had no newline after it.
+        bytes.push(b'\n');
         if reader.get_ref().write_all(&bytes).is_err() {
             return;
         }
