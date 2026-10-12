@@ -81,7 +81,13 @@
 //! at build time with `Failed to open protocol file <manifest>/../protocols/…`.
 
 #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
-#![allow(non_upper_case_globals, non_snake_case, unused_imports, missing_docs, clippy::all)]
+#![allow(
+    non_upper_case_globals,
+    non_snake_case,
+    unused_imports,
+    missing_docs,
+    clippy::all
+)]
 
 #[cfg(feature = "backend-hyprland")]
 pub mod hyprland_ctm_control_v1 {

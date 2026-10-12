@@ -475,7 +475,8 @@ fn a_non_optional_protocol_dependency_is_still_rejected() {
 /// would be a gate that cannot pass, not one with teeth.
 #[test]
 fn an_optional_protocol_dependency_is_accepted() {
-    let (code, text) = gate_on_manifest("wayland-client = { version = \"0.31.15\", optional = true }");
+    let (code, text) =
+        gate_on_manifest("wayland-client = { version = \"0.31.15\", optional = true }");
     assert_eq!(
         code,
         Some(0),

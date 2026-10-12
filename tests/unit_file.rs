@@ -64,7 +64,11 @@ fn parse_unit(text: &str) -> Vec<Directive> {
         }
         let line = line.split('#').next().unwrap_or("").trim();
         if let Some((key, value)) = line.split_once('=') {
-            out.push((section.clone(), key.trim().to_string(), value.trim().to_string()));
+            out.push((
+                section.clone(),
+                key.trim().to_string(),
+                value.trim().to_string(),
+            ));
         }
     }
     out
@@ -118,7 +122,9 @@ fn existing_binary() -> String {
             return candidate.to_string();
         }
     }
-    panic!("no stable absolute path found for a fixture ExecStart — the fixtures must name one that EXISTS");
+    panic!(
+        "no stable absolute path found for a fixture ExecStart — the fixtures must name one that EXISTS"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +145,10 @@ fn unit_file_passes_verify_and_the_gate_has_teeth() {
         unit_is_acceptable(rc, &text),
         "the POSITIVE CONTROL must pass the gate. rc={rc} output={text:?}"
     );
-    assert!(text.trim().is_empty(), "…and with EMPTY output, so the gate has nothing to overlook");
+    assert!(
+        text.trim().is_empty(),
+        "…and with EMPTY output, so the gate has nothing to overlook"
+    );
 
     let bad = repo_root().join("tests/fixtures/systemd/planted-typo.service");
     let (rc, text) = verify_unit(&bad);
@@ -197,7 +206,10 @@ fn shipped_unit_passes_verify_with_a_substituted_execstart() {
     // on the missing binary.
     let raw = repo_root().join("packaging/meredian.service");
     let (raw_rc, raw_text) = verify_unit(&raw);
-    assert_eq!(raw_rc, 1, "the unsubstituted unit fails on its missing ExecStart — as expected in a dev tree");
+    assert_eq!(
+        raw_rc, 1,
+        "the unsubstituted unit fails on its missing ExecStart — as expected in a dev tree"
+    );
     assert!(
         raw_text.contains("not executable"),
         "…and ONLY on that. Any other diagnostic would be a real defect in the shipped unit: {raw_text:?}"
@@ -212,8 +224,7 @@ fn shipped_unit_passes_verify_with_a_substituted_execstart() {
 #[test]
 fn shipped_unit_declares_exactly_one_ordering_mechanism() {
     let directives = parse_unit(&read("packaging/meredian.service"));
-    let in_unit: Vec<&Directive> =
-        directives.iter().filter(|(s, _, _)| s == "Unit").collect();
+    let in_unit: Vec<&Directive> = directives.iter().filter(|(s, _, _)| s == "Unit").collect();
 
     let naming_target: Vec<&&Directive> = in_unit
         .iter()
@@ -270,18 +281,28 @@ fn shipped_unit_has_no_condition_directive() {
 #[test]
 fn shipped_unit_declares_the_notify_protocol_and_the_prevented_exit() {
     let directives = parse_unit(&read("packaging/meredian.service"));
-    let get = |key: &str| -> Vec<&Directive> {
-        directives.iter().filter(|(_, k, _)| k == key).collect()
-    };
+    let get =
+        |key: &str| -> Vec<&Directive> { directives.iter().filter(|(_, k, _)| k == key).collect() };
 
     assert_eq!(get("Type").len(), 1, "exactly one Type=");
-    assert_eq!(get("Type")[0].2, "notify", "Type=notify is the whole contract with systemd");
-    assert_eq!(get("NotifyAccess").len(), 1, "NotifyAccess must be set EXPLICITLY");
+    assert_eq!(
+        get("Type")[0].2,
+        "notify",
+        "Type=notify is the whole contract with systemd"
+    );
+    assert_eq!(
+        get("NotifyAccess").len(),
+        1,
+        "NotifyAccess must be set EXPLICITLY"
+    );
     assert_eq!(get("NotifyAccess")[0].2, "main");
     assert_eq!(get("WatchdogSec").len(), 1, "a watchdog is configured");
 
     assert_eq!(get("ExecStart").len(), 1, "exactly one ExecStart=");
-    assert!(get("ExecStart")[0].2.ends_with(" run"), "ExecStart runs the daemon");
+    assert!(
+        get("ExecStart")[0].2.ends_with(" run"),
+        "ExecStart runs the daemon"
+    );
 
     let condition = get("ExecCondition");
     assert_eq!(condition.len(), 1, "exactly one ExecCondition=");
@@ -309,9 +330,16 @@ fn shipped_unit_declares_the_notify_protocol_and_the_prevented_exit() {
 
     assert_eq!(get("Restart").len(), 1);
     assert_eq!(get("Restart")[0].2, "on-failure");
-    assert_eq!(get("RestartPreventExitStatus").len(), 1, "the refusal must not restart-loop");
+    assert_eq!(
+        get("RestartPreventExitStatus").len(),
+        1,
+        "the refusal must not restart-loop"
+    );
     assert!(
-        get("RestartPreventExitStatus")[0].2.split(',').any(|f| f.trim() == "5"),
+        get("RestartPreventExitStatus")[0]
+            .2
+            .split(',')
+            .any(|f| f.trim() == "5"),
         "…and 5 is BACKEND-13's refusal code specifically"
     );
 

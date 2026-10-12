@@ -44,8 +44,16 @@ fn offset() -> FixedOffset {
 
 fn core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -59,15 +67,23 @@ fn fade_duration() -> Duration {
 }
 
 fn anchor_utc() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn now_utc() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 22, 15, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, 22, 15, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn sample(utc: DateTime<Utc>) -> TimeSample {
-    TimeSample { utc_now: utc, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 fn state_with_backend(backend: Box<dyn CtmBackend>) -> AppState {
@@ -75,7 +91,10 @@ fn state_with_backend(backend: Box<dyn CtmBackend>) -> AppState {
 }
 
 fn two_output_state() -> AppState {
-    state_with_backend(Box::new(FakeBackend::mirrored(&[("DP-1", None), ("HDMI-A-1", None)])))
+    state_with_backend(Box::new(FakeBackend::mirrored(&[
+        ("DP-1", None),
+        ("HDMI-A-1", None),
+    ])))
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +123,11 @@ impl RecordingBackend {
         let mut inner = inner;
         let _ = inner.events();
         let _ = tx;
-        RecordingBackend { inner, destroys: Arc::new(Mutex::new(0)), events_rx: rx }
+        RecordingBackend {
+            inner,
+            destroys: Arc::new(Mutex::new(0)),
+            events_rx: rx,
+        }
     }
 
     /// ⚠️ Read deliberately UNUSED: the count that matters is `AppState::resets`, which is what the
@@ -113,7 +136,10 @@ impl RecordingBackend {
     /// exactly the kind of scaffolding that rots.
     #[allow(dead_code)]
     fn destroys(&self) -> usize {
-        *self.destroys.lock().expect("the counter mutex is never poisoned")
+        *self
+            .destroys
+            .lock()
+            .expect("the counter mutex is never poisoned")
     }
 }
 
@@ -149,7 +175,9 @@ fn state_with_recording_destroyer() -> (AppState, Arc<Mutex<usize>>) {
     let backend = RecordingBackend::new(FakeBackend::mirrored(&[("DP-1", None)]));
     let backend_counter = Arc::clone(&counter);
     let state = state_with_backend(Box::new(backend)).with_destroyer(Box::new(move |_be| {
-        let mut n = backend_counter.lock().expect("the counter mutex is never poisoned");
+        let mut n = backend_counter
+            .lock()
+            .expect("the counter mutex is never poisoned");
         *n += 1;
         true
     }));
@@ -199,7 +227,10 @@ fn daemon_state_is_owned_by_value_and_never_behind_a_mutex() {
     // matched **0** times, because the substring the needle looks for has the types written bare. A
     // planted positive that does not match is worse than none — it reads as a passing control while
     // proving the opposite of what it claims.
-    let planted = format!("let _shared: {needle}<AppState> = todo!();", needle = needle);
+    let planted = format!(
+        "let _shared: {needle}<AppState> = todo!();",
+        needle = needle
+    );
     assert_eq!(
         planted.matches(&needle).count(),
         1,
@@ -236,9 +267,7 @@ fn daemon_tick_advances_the_engine_and_commits_through_the_reconciler() {
     );
 
     // Seed the engine into a real fade: Startup at the anchor, then the genuine transition.
-    state
-        .engine
-        .handle(Input::Startup(sample(anchor_utc())));
+    state.engine.handle(Input::Startup(sample(anchor_utc())));
     let generation = state.engine.snapshot().schedule.generation;
     state.engine.handle(Input::TransitionTimerFired {
         generation,
@@ -297,7 +326,8 @@ fn daemon_has_exactly_two_timer_slots_named_apart() {
     // Each slot is written in exactly one assignment. `state.transition_timer =` and
     // `state.fade_tick =`.
     assert_eq!(
-        daemon_src.matches("state.transition_timer = ").count() + daemon_src.matches("state.transition_timer=").count(),
+        daemon_src.matches("state.transition_timer = ").count()
+            + daemon_src.matches("state.transition_timer=").count(),
         0,
         "no call site assigns the transition slot; `arm_transition` returns the ping and `run` stores it"
     );
@@ -341,10 +371,17 @@ fn daemon_registers_exactly_three_signals_and_no_second_mechanism() {
         3,
         "exactly three signals, never \"at least three\""
     );
-    let names: Vec<String> = meredian::daemon::DAEMON_SIGNALS.iter().map(|s| format!("{s:?}")).collect();
+    let names: Vec<String> = meredian::daemon::DAEMON_SIGNALS
+        .iter()
+        .map(|s| format!("{s:?}"))
+        .collect();
     assert_eq!(
         names,
-        vec!["SIGTERM".to_string(), "SIGINT".to_string(), "SIGHUP".to_string()],
+        vec![
+            "SIGTERM".to_string(),
+            "SIGINT".to_string(),
+            "SIGHUP".to_string()
+        ],
         "the set must be exactly SIGTERM, SIGINT and SIGHUP"
     );
 
@@ -382,7 +419,11 @@ fn daemon_registers_exactly_three_signals_and_no_second_mechanism() {
 #[test]
 fn daemon_shutdown_resets_the_manager_and_exits_zero() {
     let (mut state, counter) = state_with_recording_destroyer();
-    assert_eq!(*counter.lock().expect("fresh mutex"), 0, "nothing destroyed yet");
+    assert_eq!(
+        *counter.lock().expect("fresh mutex"),
+        0,
+        "nothing destroyed yet"
+    );
     assert_eq!(state.resets, 0, "and the state agrees");
 
     let code = state.shutdown();
@@ -408,7 +449,10 @@ fn daemon_shutdown_resets_the_manager_and_exits_zero() {
     // A second shutdown does NOT destroy twice: idempotent, because `ExecStopPost=` may run after an
     // explicit shutdown.
     let again = state.shutdown();
-    assert_eq!(state.resets, 1, "a second shutdown must not destroy a second time");
+    assert_eq!(
+        state.resets, 1,
+        "a second shutdown must not destroy a second time"
+    );
     assert_eq!(again, 0, "and must still report success");
 }
 
@@ -422,7 +466,9 @@ fn daemon_shutdown_is_reachable_by_every_one_of_the_three_signals() {
     // There is ONE `state.shutdown()` call inside the signal callback — measured by counting it in
     // `install_signals`, which is the function all three are routed through.
     let daemon_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"));
-    let install_start = daemon_src.find("pub fn install_signals(").expect("`install_signals` exists");
+    let install_start = daemon_src
+        .find("pub fn install_signals(")
+        .expect("`install_signals` exists");
     let install_end = daemon_src[install_start..]
         .find("\n}\n")
         .map(|i| install_start + i)
@@ -470,19 +516,20 @@ fn daemon_drops_the_shadow_at_the_first_real_transition() {
     let (mut state, _c) = state_with_recording_destroyer();
     state.engine.handle(Input::Startup(sample(now_utc())));
     state.generation = state.engine.snapshot().schedule.generation;
-    state.shadow = Some(meredian::startup_fade::reconstruct(
-        &state.engine.snapshot(),
-        now_utc(),
-        fade_duration(),
-    )
-    .expect("a mid-fade snapshot reconstructs a shadow"));
+    state.shadow = Some(
+        meredian::startup_fade::reconstruct(&state.engine.snapshot(), now_utc(), fade_duration())
+            .expect("a mid-fade snapshot reconstructs a shadow"),
+    );
     assert!(state.shadow.is_some(), "precondition: a shadow is live");
 
     // Drive the transition through the message handler, which is the production path.
     let generation = state.generation;
     daemon::handle_core_msg(
         &mut state,
-        daemon::CoreMsg::TransitionFired { generation, observed: sample(now_utc()) },
+        daemon::CoreMsg::TransitionFired {
+            generation,
+            observed: sample(now_utc()),
+        },
     );
     assert!(
         state.shadow.is_none(),
@@ -494,16 +541,17 @@ fn daemon_drops_the_shadow_at_the_first_real_transition() {
     let (mut state, _c) = state_with_recording_destroyer();
     state.engine.handle(Input::Startup(sample(now_utc())));
     state.generation = state.engine.snapshot().schedule.generation;
-    state.shadow = Some(meredian::startup_fade::reconstruct(
-        &state.engine.snapshot(),
-        now_utc(),
-        fade_duration(),
-    )
-    .expect("a mid-fade snapshot reconstructs a shadow"));
+    state.shadow = Some(
+        meredian::startup_fade::reconstruct(&state.engine.snapshot(), now_utc(), fade_duration())
+            .expect("a mid-fade snapshot reconstructs a shadow"),
+    );
     let stale = TimerGeneration(state.generation.0.wrapping_add(7));
     daemon::handle_core_msg(
         &mut state,
-        daemon::CoreMsg::TransitionFired { generation: stale, observed: sample(now_utc()) },
+        daemon::CoreMsg::TransitionFired {
+            generation: stale,
+            observed: sample(now_utc()),
+        },
     );
     assert!(
         state.shadow.is_some(),
@@ -542,7 +590,10 @@ fn daemon_threads_one_clock_read_into_both_the_engine_and_the_shadow() {
         "the clock is read in exactly one place — `sample_now` — and threaded from there"
     );
     let tick_start = daemon_src.find("pub fn tick(").expect("`tick` exists");
-    let tick_end = daemon_src[tick_start..].find("\n}\n").map(|i| tick_start + i).expect("`tick` has a body");
+    let tick_end = daemon_src[tick_start..]
+        .find("\n}\n")
+        .map(|i| tick_start + i)
+        .expect("`tick` has a body");
     let tick_body = &daemon_src[tick_start..tick_end];
     assert_eq!(
         tick_body.matches(&clock).count(),
@@ -576,15 +627,25 @@ fn daemon_threads_one_clock_read_into_both_the_engine_and_the_shadow() {
     state.shadow = Some(shadow);
 
     let generation = state.engine.snapshot().schedule.generation;
-    state.engine.handle(Input::TransitionTimerFired { generation, observed: sample(anchor_utc()) });
+    state.engine.handle(Input::TransitionTimerFired {
+        generation,
+        observed: sample(anchor_utc()),
+    });
 
     let out = daemon::tick(&mut state, sample(at));
-    assert!(out.committed.is_ok(), "the tick must reach the reconciler: {out:?}");
+    assert!(
+        out.committed.is_ok(),
+        "the tick must reach the reconciler: {out:?}"
+    );
 
     // ONE sample means the shadow was polled at `at` and not at "now". If `tick` read its own clock the
     // value would have drifted by the elapsed wall time, so this equality IS the one-clock-read
     // property, observed rather than grepped.
-    let after = state.shadow.as_ref().expect("the shadow survives this tick").matrix_at(at);
+    let after = state
+        .shadow
+        .as_ref()
+        .expect("the shadow survives this tick")
+        .matrix_at(at);
     assert_eq!(
         after, before,
         "the shadow was re-polled at exactly the instant the caller supplied. A second clock read \

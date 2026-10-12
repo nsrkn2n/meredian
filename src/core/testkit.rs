@@ -71,9 +71,15 @@ pub fn jittered_series(base: DateTime<Utc>, duration: Duration) -> Vec<TimeSampl
     const JITTER_MS: [i64; 5] = [0, 17, 83, 3, 41];
 
     let mut v = vec![sample(base, Duration::zero())];
-    for (i, u) in uniform_series(base, duration).into_iter().enumerate().skip(1) {
+    for (i, u) in uniform_series(base, duration)
+        .into_iter()
+        .enumerate()
+        .skip(1)
+    {
         let jitter_ms = JITTER_MS[i % JITTER_MS.len()];
-        let e = u.monotonic_elapsed.expect("uniform_series always sets monotonic_elapsed");
+        let e = u
+            .monotonic_elapsed
+            .expect("uniform_series always sets monotonic_elapsed");
         let jittered = sample(base, e + Duration::milliseconds(jitter_ms));
         v.push(jittered); // 1. the irregular observation
         v.push(u); // 2. the uniform instant - this is what makes the set a superset

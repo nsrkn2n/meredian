@@ -178,11 +178,11 @@ pub fn parse_args(args: &[OsString]) -> Result<Flags, UsageKind> {
 
 #[cfg(feature = "dbus")]
 pub mod bus {
-    use super::{exit_code, parse_args, Flags, Probe, BUS_ADDRESS_VAR};
-    use crate::control::{Override, STATUS_KEYS, Verb, BUS_NAME, BUS_PATH, IFACE_NAME};
+    use super::{BUS_ADDRESS_VAR, Flags, Probe, exit_code, parse_args};
+    use crate::control::{BUS_NAME, BUS_PATH, IFACE_NAME, Override, STATUS_KEYS, Verb};
     use std::ffi::OsString;
     use std::time::Duration;
-    use zbus::blocking::{connection, fdo, Connection, Proxy};
+    use zbus::blocking::{Connection, Proxy, connection, fdo};
     use zbus::names::BusName;
     use zbus::zvariant::OwnedValue;
 
@@ -242,7 +242,9 @@ pub mod bus {
     fn ask_name_has_owner(conn: &Connection) -> Result<bool, Probe> {
         let dbus = fdo::DBusProxy::builder(conn)
             .build()
-            .map_err(|_| Probe::Unusable { detail: "bus-proxy" })?;
+            .map_err(|_| Probe::Unusable {
+                detail: "bus-proxy",
+            })?;
         let name = BusName::try_from(BUS_NAME).map_err(|_| Probe::Malformed)?;
         dbus.name_has_owner(name).map_err(|_| Probe::TimedOut)
     }
@@ -316,8 +318,8 @@ pub mod bus {
     /// are pinned to `METHOD_NAMES` by a test, which is the guarantee a
     /// hand-written proxy otherwise lacks.
     fn call_verb(conn: &Connection, verb: Verb, arg: Option<bool>) -> Result<(), Probe> {
-        let proxy = Proxy::new(conn, BUS_NAME, BUS_PATH, IFACE_NAME)
-            .map_err(|e| classify(&e, "proxy"))?;
+        let proxy =
+            Proxy::new(conn, BUS_NAME, BUS_PATH, IFACE_NAME).map_err(|e| classify(&e, "proxy"))?;
         match arg {
             // `Toggle` takes no arguments; the empty tuple is the wire form of
             // "no arguments", not a missing one.
@@ -338,8 +340,8 @@ pub mod bus {
     /// rather than a `method_name()` call: `Status` is a READ, not a `Verb`, and `Verb`
     /// deliberately excludes it ("a read is not a transition").
     fn call_status(conn: &Connection) -> Result<StatusMap, Probe> {
-        let proxy = Proxy::new(conn, BUS_NAME, BUS_PATH, IFACE_NAME)
-            .map_err(|e| classify(&e, "proxy"))?;
+        let proxy =
+            Proxy::new(conn, BUS_NAME, BUS_PATH, IFACE_NAME).map_err(|e| classify(&e, "proxy"))?;
         proxy
             .call::<_, _, StatusMap>(STATUS_METHOD, &())
             .map_err(|e| classify(&e, "call"))
@@ -459,8 +461,7 @@ pub mod bus {
         // direct caller of this pure renderer cannot turn an absent key into a claim: an absent
         // `verified` reading `"unknown"` is honest, where reading `"applied, not verifiable"` or
         // any success word would be a fabrication.
-        let read_string =
-            |key: &str| map.get(key).and_then(|v| v.downcast_ref::<String>().ok());
+        let read_string = |key: &str| map.get(key).and_then(|v| v.downcast_ref::<String>().ok());
         let desired = read_string("desired");
         let applied = read_string("applied");
         let verified = read_string("verified");
@@ -550,7 +551,10 @@ pub mod bus {
     /// the moment the daemon started emitting them — there is no second list here to forget to
     /// extend, which is the failure mode a hand-written key list would have had.
     fn missing_status_key(map: &StatusMap) -> Option<&'static str> {
-        STATUS_KEYS.iter().copied().find(|key| !map.contains_key(*key))
+        STATUS_KEYS
+            .iter()
+            .copied()
+            .find(|key| !map.contains_key(*key))
     }
 
     /// Turn one transport failure into the probe that names it.
@@ -722,7 +726,7 @@ pub fn usage_message(kind: UsageKind) -> String {
 /// verbs report that control is unavailable rather than pretending to work.
 #[cfg(feature = "dbus")]
 pub use bus::{
-    method_name, render_status_json, run_verb, status_json, CALL_TIMEOUT, CONNECT_TIMEOUT,
+    CALL_TIMEOUT, CONNECT_TIMEOUT, method_name, render_status_json, run_verb, status_json,
 };
 
 #[cfg(not(feature = "dbus"))]

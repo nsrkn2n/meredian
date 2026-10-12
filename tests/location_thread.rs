@@ -73,7 +73,8 @@ fn pump_returns_when_its_stop_sender_drops() {
     let (stop_tx, stop_rx) = channel::<String>();
     // A path channel NOBODY writes to. The pump therefore has nothing but the stop to wake on, which
     // is exactly the shutdown case under test.
-    let (_path_tx, path_rx): (SyncSender<String>, Receiver<String>) = sync_channel(PATH_QUEUE_CAPACITY);
+    let (_path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
 
     let (done_tx, done_rx) = channel::<PumpReport>();
     let worker = std::thread::spawn(move || {
@@ -108,9 +109,18 @@ fn pump_returns_when_its_stop_sender_drops() {
     );
 
     // And it stopped rather than processed: nothing was ever written to the path channel.
-    assert_eq!(report.fixes, 0, "no path was ever offered, so no fix can have been read");
-    assert_eq!(report.no_fix, 0, "and no path was ever read, so 'no fix yet' cannot have been counted");
-    assert_eq!(report.read_failures, 0, "nor can a read failure have been counted");
+    assert_eq!(
+        report.fixes, 0,
+        "no path was ever offered, so no fix can have been read"
+    );
+    assert_eq!(
+        report.no_fix, 0,
+        "and no path was ever read, so 'no fix yet' cannot have been counted"
+    );
+    assert_eq!(
+        report.read_failures, 0,
+        "nor can a read failure have been counted"
+    );
     assert_eq!(report.dropped, 0, "and nothing can have been dropped");
 }
 
@@ -126,7 +136,8 @@ fn pump_returns_when_every_path_sender_is_dropped() {
 
     // The sender is bound to a name and then dropped immediately, so it is provably gone before the
     // pump starts: there is no window in which a path could still arrive.
-    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) = sync_channel(PATH_QUEUE_CAPACITY);
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
     drop(path_tx);
 
     // ⚠️ The stop sender is bound to a NAME and held ALIVE for the whole call, so the ONLY exit is
@@ -134,10 +145,22 @@ fn pump_returns_when_every_path_sender_is_dropped() {
     let (_stop_tx, stop_rx) = channel::<String>();
     let report = pump(path_rx, &stop_rx, poll, |_| Ok(None), |_| {});
 
-    assert_eq!(report.fixes, 0, "no path existed, so no fix can have been read");
-    assert_eq!(report.no_fix, 0, "no path existed, so 'no fix yet' cannot have been counted");
-    assert_eq!(report.read_failures, 0, "nor can a read failure have been counted");
-    assert_eq!(report.dropped, 0, "nothing was offered, so nothing can have been dropped");
+    assert_eq!(
+        report.fixes, 0,
+        "no path existed, so no fix can have been read"
+    );
+    assert_eq!(
+        report.no_fix, 0,
+        "no path existed, so 'no fix yet' cannot have been counted"
+    );
+    assert_eq!(
+        report.read_failures, 0,
+        "nor can a read failure have been counted"
+    );
+    assert_eq!(
+        report.dropped, 0,
+        "nothing was offered, so nothing can have been dropped"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +216,13 @@ fn a_full_path_queue_drops_and_counts_instead_of_blocking() {
 
     // The stop sender is held ALIVE and never used, so the ONLY way out is `Disconnected`.
     let (_stop_tx, stop_rx) = channel::<String>();
-    let report = pump(path_rx, &stop_rx, StdDuration::from_millis(20), |_| Ok(None), |_| {});
+    let report = pump(
+        path_rx,
+        &stop_rx,
+        StdDuration::from_millis(20),
+        |_| Ok(None),
+        |_| {},
+    );
 
     assert_eq!(
         report.no_fix, capacity,
@@ -206,7 +235,10 @@ fn a_full_path_queue_drops_and_counts_instead_of_blocking() {
          `refused == 3` above. The pump never refuses anything — it is the only consumer — so a \
          non-zero here would mean the count was taken from the wrong place."
     );
-    assert_eq!(report.read_failures, 0, "the reader always succeeds, so no path can have failed");
+    assert_eq!(
+        report.read_failures, 0,
+        "the reader always succeeds, so no path can have failed"
+    );
 }
 
 /// 🔴 **THE PLAN'S `dropped` SEMANTICS, AND IT IS THE ONE THAT MATTERS ON A REAL BUS.** The plan's
@@ -227,7 +259,10 @@ fn the_pumps_dropped_count_is_the_queues_not_the_pumps_own() {
             refused += 1;
         }
     }
-    assert_eq!(refused, 4, "the four paths past capacity are the only refusals");
+    assert_eq!(
+        refused, 4,
+        "the four paths past capacity are the only refusals"
+    );
 
     // The receiver closure's arithmetic, verbatim: count the refusals, hand the total back.
     let receiver_dropped = refused;
@@ -236,7 +271,13 @@ fn the_pumps_dropped_count_is_the_queues_not_the_pumps_own() {
     // rather than a stop that would have to race the drain.
     drop(path_tx);
     let (_stop_tx, stop_rx) = channel::<String>();
-    let mut report = pump(path_rx, &stop_rx, StdDuration::from_millis(20), |_| Ok(None), |_| {});
+    let mut report = pump(
+        path_rx,
+        &stop_rx,
+        StdDuration::from_millis(20),
+        |_| Ok(None),
+        |_| {},
+    );
     report.dropped = receiver_dropped;
 
     assert_eq!(
@@ -261,50 +302,76 @@ fn the_pumps_dropped_count_is_the_queues_not_the_pumps_own() {
 /// machine where GeoClue has simply not answered yet.
 #[test]
 fn pump_survives_a_reader_that_returns_no_fix() {
-    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) = sync_channel(PATH_QUEUE_CAPACITY);
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
     for i in 0..3 {
         assert!(offer_path(&path_tx, &format!("{}/{}", "no-fix", i)));
     }
     drop(path_tx); // so the pump ends on `Disconnected` rather than needing a stop sender
 
-    let report = pump(path_rx, &channel::<String>().1, StdDuration::from_millis(20), |_| Ok(None), |_| {});
+    let report = pump(
+        path_rx,
+        &channel::<String>().1,
+        StdDuration::from_millis(20),
+        |_| Ok(None),
+        |_| {},
+    );
 
-    assert_eq!(report.no_fix, 3, "all three paths were read and each yielded no fix");
+    assert_eq!(
+        report.no_fix, 3,
+        "all three paths were read and each yielded no fix"
+    );
     assert_eq!(
         report.read_failures, 0,
         "🔴 LOCATION-3: `Ok(None)` is a SUCCESSFUL read, not a failure. Counting it as one would \
          make a daemon that simply has no fix yet look broken."
     );
-    assert_eq!(report.fixes, 0, "no fix was produced, so none can have been counted");
+    assert_eq!(
+        report.fixes, 0,
+        "no fix was produced, so none can have been counted"
+    );
 }
 
 /// One unreadable path must not end the thread — the next signal may be perfectly readable, and a
 /// daemon that stops listening after one bad path is worse than one that reports the path unreadable.
 #[test]
 fn pump_keeps_going_after_a_reader_failure() {
-    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) = sync_channel(PATH_QUEUE_CAPACITY);
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
     assert!(offer_path(&path_tx, &format!("{}/{}", "bad", 0)));
     assert!(offer_path(&path_tx, &format!("{}/{}", "good", 1)));
     drop(path_tx);
 
     let mut calls = 0usize;
-    let report = pump(path_rx, &channel::<String>().1, StdDuration::from_millis(20), |path| {
-        calls += 1;
-        // The reader judges by the path's own ordinal, so the assertion does not depend on delivery
-        // order beyond what the queue guarantees (FIFO for a `sync_channel`).
-        if path.ends_with('0') {
-            Err(format!("unreadable: {path}"))
-        } else {
-            Ok(None)
-        }
-    }, |_| {});
+    let report = pump(
+        path_rx,
+        &channel::<String>().1,
+        StdDuration::from_millis(20),
+        |path| {
+            calls += 1;
+            // The reader judges by the path's own ordinal, so the assertion does not depend on delivery
+            // order beyond what the queue guarantees (FIFO for a `sync_channel`).
+            if path.ends_with('0') {
+                Err(format!("unreadable: {path}"))
+            } else {
+                Ok(None)
+            }
+        },
+        |_| {},
+    );
 
-    assert_eq!(calls, 2, "the reader must be called for BOTH paths — the failure did not end the loop");
+    assert_eq!(
+        calls, 2,
+        "the reader must be called for BOTH paths — the failure did not end the loop"
+    );
     assert_eq!(
         report.read_failures, 1,
         "exactly the first path was unreadable, and it was counted once"
     );
-    assert_eq!(report.no_fix, 1, "and the second path was still read and still yielded no fix");
+    assert_eq!(
+        report.no_fix, 1,
+        "and the second path was still read and still yielded no fix"
+    );
     assert_eq!(report.fixes, 0, "neither path produced a fix");
 }
 
@@ -312,29 +379,57 @@ fn pump_keeps_going_after_a_reader_failure() {
 /// that counted fixes but dropped them on the floor would satisfy every count-based test above.
 #[test]
 fn pump_hands_a_read_fix_to_the_loop() {
-    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) = sync_channel(PATH_QUEUE_CAPACITY);
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
     assert!(offer_path(&path_tx, &format!("{}/{}", "fix", 0)));
     assert!(offer_path(&path_tx, &format!("{}/{}", "slash", 1)));
     drop(path_tx);
 
     let seen: std::cell::RefCell<Vec<Fix>> = std::cell::RefCell::new(Vec::new());
-    let report = pump(path_rx, &channel::<String>().1, StdDuration::from_millis(20), |path| {
-        if path.ends_with('1') {
-            Ok(None) // the "/" case
-        } else {
-            Ok(Some(Fix { lat: 12.5, lon: -3.25, accuracy_m: 30.0, timestamp: (1, 2) }))
-        }
-    }, |fix| seen.borrow_mut().push(fix));
+    let report = pump(
+        path_rx,
+        &channel::<String>().1,
+        StdDuration::from_millis(20),
+        |path| {
+            if path.ends_with('1') {
+                Ok(None) // the "/" case
+            } else {
+                Ok(Some(Fix {
+                    lat: 12.5,
+                    lon: -3.25,
+                    accuracy_m: 30.0,
+                    timestamp: (1, 2),
+                }))
+            }
+        },
+        |fix| seen.borrow_mut().push(fix),
+    );
 
-    assert_eq!(report.fixes, 1, "one path produced a fix and it was counted");
-    assert_eq!(report.no_fix, 1, "the other produced none and was counted as such");
+    assert_eq!(
+        report.fixes, 1,
+        "one path produced a fix and it was counted"
+    );
+    assert_eq!(
+        report.no_fix, 1,
+        "the other produced none and was counted as such"
+    );
     assert_eq!(report.read_failures, 0, "neither read failed");
 
     let seen = seen.into_inner();
-    assert_eq!(seen.len(), 1, "🔴 the fix must be HANDED ON, not merely counted");
-    assert_eq!(seen[0].lat, 12.5, "the latitude the reader produced is the latitude the loop saw");
+    assert_eq!(
+        seen.len(),
+        1,
+        "🔴 the fix must be HANDED ON, not merely counted"
+    );
+    assert_eq!(
+        seen[0].lat, 12.5,
+        "the latitude the reader produced is the latitude the loop saw"
+    );
     assert_eq!(seen[0].lon, -3.25, "and the longitude likewise");
-    assert_eq!(seen[0].accuracy_m, 30.0, "and the accuracy — the metre gate's input — survives intact");
+    assert_eq!(
+        seen[0].accuracy_m, 30.0,
+        "and the accuracy — the metre gate's input — survives intact"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +444,10 @@ fn pump_hands_a_read_fix_to_the_loop() {
 /// be measuring nothing.
 #[test]
 fn the_bus_address_switch_is_optional_and_geoclue_scoped() {
-    let needle = format!("unix:path={},guid={}", "/run/user/1000/bus", "0123456789abcdef");
+    let needle = format!(
+        "unix:path={},guid={}",
+        "/run/user/1000/bus", "0123456789abcdef"
+    );
 
     // 🔴 THE PLANTED POSITIVE, asserted BEFORE the empty cases. A parser that answered `None` for
     // everything would pass all three of them.
@@ -360,7 +458,11 @@ fn the_bus_address_switch_is_optional_and_geoclue_scoped() {
          always answered `None` would satisfy every empty case below and prove nothing."
     );
 
-    assert_eq!(parse_bus_address(None), None, "an unset variable means the production system bus");
+    assert_eq!(
+        parse_bus_address(None),
+        None,
+        "an unset variable means the production system bus"
+    );
     assert_eq!(
         parse_bus_address(Some(String::new())),
         None,
@@ -390,7 +492,8 @@ fn the_bus_address_switch_is_optional_and_geoclue_scoped() {
         "the GeoClue switch has its own name"
     );
     assert_eq!(
-        meredian::control::client::BUS_ADDRESS_VAR, "DBUS_SESSION_BUS_ADDRESS",
+        meredian::control::client::BUS_ADDRESS_VAR,
+        "DBUS_SESSION_BUS_ADDRESS",
         "🔴 D7: the CONTROL PLANE's switch must be UNTOUCHED. If this ever moves, `meredian toggle` \
          would probe a private bus it was never told about and CONTROL-7's exit-70 taxonomy would \
          start lying."
@@ -409,7 +512,8 @@ fn the_geoclue_switch_does_not_move_the_control_plane() {
         "D7's switch is GeoClue-scoped"
     );
     assert_ne!(
-        GEOCLUE_BUS_ADDRESS_VAR, meredian::control::client::BUS_ADDRESS_VAR,
+        GEOCLUE_BUS_ADDRESS_VAR,
+        meredian::control::client::BUS_ADDRESS_VAR,
         "🔴 D7: the two switches must be DISTINCT variables. Sharing one would make it global."
     );
 

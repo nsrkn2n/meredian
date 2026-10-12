@@ -63,7 +63,7 @@ use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use crate::backend::{
-    AdapterError, BackendEvent, CtmBackend, CtMarshal, OutputInfo, ProbeResult, S24_8,
+    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
     SelectorQuality, TintCapability,
 };
 use crate::core::engine::Frame;
@@ -201,13 +201,25 @@ impl State {
     /// it "is not intended to be used with globals that have multiple instances such as
     /// `wl_output` and `wl_seat`". Both the initial enumeration and the `Event::Global` arm call
     /// this, so a hotplugged output and a startup output are collected by identical code.
-    fn add_output(&mut self, registry: &wl_registry::WlRegistry, name: u32, version: u32, qh: &QueueHandle<Self>) {
+    fn add_output(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+        qh: &QueueHandle<Self>,
+    ) {
         let bound_version = version.min(MAX_WL_OUTPUT_VERSION);
         // The user data is the registry global name, which is the only handle that survives a
         // `GlobalRemove`/`Global` cycle unambiguously — so it is how a later `name` event is
         // attributed back to the right output.
         let output = registry.bind::<WlOutput, u32, State>(name, bound_version, qh, name);
-        self.meta.insert(name, OutputMeta { bound_version, ..OutputMeta::default() });
+        self.meta.insert(
+            name,
+            OutputMeta {
+                bound_version,
+                ..OutputMeta::default()
+            },
+        );
         self.outputs.insert(name, output);
     }
 
@@ -241,10 +253,15 @@ impl State {
     /// reach `hyprctl` — the subprocess, when the `HyprctlTopology` implementation is
     /// selected, ran in ITS constructor, at enumeration, before this call. See
     /// [`HyprlandBackend::with_topology`].
-    fn rebuild_info(&self, topology: &dyn crate::topology::OutputTopology, into: &mut Vec<OutputInfo>) {
+    fn rebuild_info(
+        &self,
+        topology: &dyn crate::topology::OutputTopology,
+        into: &mut Vec<OutputInfo>,
+    ) {
         into.clear();
         for (registry_name, meta) in &self.meta {
-            let (output_name, description, selector_quality) = match (&meta.name, &meta.description) {
+            let (output_name, description, selector_quality) = match (&meta.name, &meta.description)
+            {
                 (Some(n), Some(d)) => (n.clone(), d.clone(), SelectorQuality::Stable),
                 (Some(n), None) => (n.clone(), String::new(), SelectorQuality::BestEffort),
                 (None, Some(d)) => (String::new(), d.clone(), SelectorQuality::BestEffort),
@@ -279,7 +296,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents, State> for State {
         qh: &QueueHandle<State>,
     ) {
         match event {
-            wl_registry::Event::Global { name, interface, version } => {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
                 if interface == "wl_output" {
                     state.add_output(registry, name, version, qh);
                 }
@@ -428,8 +449,9 @@ impl HyprlandBackend {
     /// path and the harness-backed tests use, so the tests exercise the production code rather
     /// than a transcription of it.
     pub fn connect() -> Result<Self, AdapterError> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| AdapterError::Unavailable { detail: e.to_string() })?;
+        let conn = Connection::connect_to_env().map_err(|e| AdapterError::Unavailable {
+            detail: e.to_string(),
+        })?;
         Self::from_connection(conn)
     }
 
@@ -442,8 +464,10 @@ impl HyprlandBackend {
     pub fn from_connection(conn: Connection) -> Result<Self, AdapterError> {
         let (events_tx, events_rx) = channel();
 
-        let (globals, mut queue) = registry_queue_init::<State>(&conn)
-            .map_err(|e| AdapterError::Unavailable { detail: e.to_string() })?;
+        let (globals, mut queue) =
+            registry_queue_init::<State>(&conn).map_err(|e| AdapterError::Unavailable {
+                detail: e.to_string(),
+            })?;
         let mut state = State::new(events_tx);
 
         // ── PRESENCE FIRST, BEFORE ANY BIND. ────────────────────────────────────────────
@@ -469,13 +493,11 @@ impl HyprlandBackend {
         // rather than returning `BindError::UnsupportedVersion`.
         let mgr = globals
             .bind::<cli::HyprlandCtmControlManagerV1, State, ()>(&queue.handle(), 2..=2, ())
-            .map_err(|e| {
-                AdapterError::Unavailable {
-                    detail: format!(
-                        "bind refused (advertised manager v{}): {e:?}",
-                        manager_global.version
-                    ),
-                }
+            .map_err(|e| AdapterError::Unavailable {
+                detail: format!(
+                    "bind refused (advertised manager v{}): {e:?}",
+                    manager_global.version
+                ),
             })?;
 
         // 🔴 RESILIENCE-3: RECORD WHICH GLOBAL THE MANAGER CAME FROM, ONLY AFTER THE BIND SUCCEEDS.
@@ -497,7 +519,9 @@ impl HyprlandBackend {
         // the compositor told us about milliseconds earlier.
         queue
             .roundtrip(&mut state)
-            .map_err(|e| AdapterError::Unavailable { detail: format!("initial roundtrip failed: {e:?}") })?;
+            .map_err(|e| AdapterError::Unavailable {
+                detail: format!("initial roundtrip failed: {e:?}"),
+            })?;
 
         let mut info = Vec::new();
         state.rebuild_info(&crate::topology::NoTopology, &mut info);
@@ -536,15 +560,19 @@ impl HyprlandBackend {
         topology: &dyn crate::topology::OutputTopology,
     ) -> Result<Vec<OutputInfo>, AdapterError> {
         let (events_tx, _events_rx) = channel();
-        let (globals, mut queue) = registry_queue_init::<State>(&conn)
-            .map_err(|e| AdapterError::Unavailable { detail: e.to_string() })?;
+        let (globals, mut queue) =
+            registry_queue_init::<State>(&conn).map_err(|e| AdapterError::Unavailable {
+                detail: e.to_string(),
+            })?;
         let mut state = State::new(events_tx);
         let advertised = globals.contents().clone_list();
         let qh = queue.handle();
         bind_advertised_outputs(&globals, &advertised, &mut state, &qh);
-        queue.roundtrip(&mut state).map_err(|e| {
-            AdapterError::Unavailable { detail: format!("initial roundtrip failed: {e:?}") }
-        })?;
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| AdapterError::Unavailable {
+                detail: format!("initial roundtrip failed: {e:?}"),
+            })?;
         let mut info = Vec::new();
         state.rebuild_info(topology, &mut info);
         Ok(info)
@@ -555,8 +583,9 @@ impl HyprlandBackend {
     pub fn enumerate_live_outputs(
         topology: &dyn crate::topology::OutputTopology,
     ) -> Result<Vec<OutputInfo>, AdapterError> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| AdapterError::Unavailable { detail: e.to_string() })?;
+        let conn = Connection::connect_to_env().map_err(|e| AdapterError::Unavailable {
+            detail: e.to_string(),
+        })?;
         Self::enumerate_outputs(conn, topology)
     }
 
@@ -675,7 +704,8 @@ impl HyprlandBackend {
         // A registry name the fixture cannot know about: binding it produces a proxy object without
         // needing a matching server-side global, which is exactly what `State::add_output` does for
         // a hotplugged output.
-        self.state.add_output(self.globals.registry(), 0xF00D, 4, &qh);
+        self.state
+            .add_output(self.globals.registry(), 0xF00D, 4, &qh);
         self.state.outputs.len() == before + 1 && dispatched
     }
 
@@ -874,7 +904,9 @@ impl CtmBackend for HyprlandBackend {
         // opens with `if (m_blocked) return;`), so writing anyway would be this phase's SECOND
         // silent-failure mode. Stop, loudly, and say why.
         if self.state.conflict.is_some() {
-            return Err(AdapterError::Unavailable { detail: "this manager is blocked".into() });
+            return Err(AdapterError::Unavailable {
+                detail: "this manager is blocked".into(),
+            });
         }
 
         // 🔴 RESILIENCE-3: A LOST MANAGER IS NEVER WRITTEN TO. Between the compositor's removal of
@@ -898,7 +930,9 @@ impl CtmBackend for HyprlandBackend {
         // ever assigned, a rejected frame leaves the PREVIOUS frame's value silently in force.
         // `S24_8::encode` clamps independently; doing it here as well is what makes the
         // guarantee this file's own rather than an inherited accident.
-        let clamped = Mat3 { c: std::array::from_fn(|i| clamp_non_negative(frame.matrix.c[i])) };
+        let clamped = Mat3 {
+            c: std::array::from_fn(|i| clamp_non_negative(frame.matrix.c[i])),
+        };
         let wire = self.marshal.encode(&clamped);
 
         // Nothing to write means no commit either: a commit with no preceding write is a reset
@@ -920,7 +954,10 @@ impl CtmBackend for HyprlandBackend {
             let payload = if selected.contains(name) { d } else { identity };
             // EXACTLY TEN ARGUMENTS: the XML declares the output plus nine matrix coefficients.
             // An elided `…` here is a wrong-arity error, not a placeholder.
-            self.mgr.set_ctm_for_output(output, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7], payload[8]);
+            self.mgr.set_ctm_for_output(
+                output, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                payload[6], payload[7], payload[8],
+            );
         }
         self.mgr.commit(); // EXACTLY ONE, and only after every write.
         Ok(())
@@ -1066,7 +1103,11 @@ mod tests {
     const IDENTITY_WIRE: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     fn linear(matrix: Mat3) -> Frame {
-        Frame { matrix, domain: ColorDomain::LinearLight, progress: 1.0 }
+        Frame {
+            matrix,
+            domain: ColorDomain::LinearLight,
+            progress: 1.0,
+        }
     }
 
     /// The warm diagonal the research's worked table predicts.
@@ -1105,14 +1146,18 @@ mod tests {
     fn hyland_the_default_topology_is_absent_and_fills_no_group() {
         let mut fx = FakeCompositor::start(2, 4, &["DP-1", "DP-2"]);
         let be = adapter_over(&fx);
-        let mut sources: Vec<Option<String>> = be.outputs().iter().map(|o| o.mirror_of.clone()).collect();
+        let mut sources: Vec<Option<String>> =
+            be.outputs().iter().map(|o| o.mirror_of.clone()).collect();
         assert_eq!(sources.len(), 2, "both fixture outputs are live");
         sources.dedup();
         assert_eq!(
             sources,
             vec![None],
             "an uninjected adapter must claim no mirror relationship at all: {:?}",
-            be.outputs().iter().map(|o| &o.mirror_of).collect::<Vec<_>>()
+            be.outputs()
+                .iter()
+                .map(|o| &o.mirror_of)
+                .collect::<Vec<_>>()
         );
         assert!(
             !be.topology().availability().reported(),
@@ -1157,7 +1202,8 @@ mod tests {
         let published_name = &be.outputs()[0].output_name;
         assert_eq!(be.outputs().len(), 2, "the fixture's two live outputs");
         assert_eq!(
-            be.outputs()[1].output_name, *published_name,
+            be.outputs()[1].output_name,
+            *published_name,
             "the fixture names both outputs identically — the constraint recorded above"
         );
 
@@ -1190,7 +1236,10 @@ mod tests {
     fn hyland_topology_is_exposed_as_a_trait_object() {
         let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let be = adapter_over(&fx);
-        assert!(!be.topology().availability().reported(), "the default, before injection");
+        assert!(
+            !be.topology().availability().reported(),
+            "the default, before injection"
+        );
         assert_eq!(be.topology().clone_group("DP-1"), None);
         fx.stop();
     }
@@ -1236,7 +1285,9 @@ mod tests {
             .expect("enumerate_outputs over the fake compositor");
         let recorded = fx.recorded();
         assert!(
-            !recorded.iter().any(|r| matches!(r, Recorded::ManagerBound { .. })),
+            !recorded
+                .iter()
+                .any(|r| matches!(r, Recorded::ManagerBound { .. })),
             "the report path must bind no CTM manager, so it can never make a CTM request: \
              {recorded:?}"
         );
@@ -1245,7 +1296,9 @@ mod tests {
         let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let _be = adapter_over(&fx);
         assert!(
-            fx.recorded().iter().any(|r| matches!(r, Recorded::ManagerBound { .. })),
+            fx.recorded()
+                .iter()
+                .any(|r| matches!(r, Recorded::ManagerBound { .. })),
             "the positive control: the write path DOES bind the manager, so the fixture can see one"
         );
         fx.stop();
@@ -1278,7 +1331,10 @@ mod tests {
                 SelectorQuality::Index,
                 "below v4 neither identity event exists: {info:?}"
             );
-            assert!(info.output_name.is_empty(), "no name may be fabricated: {info:?}");
+            assert!(
+                info.output_name.is_empty(),
+                "no name may be fabricated: {info:?}"
+            );
         }
 
         let resolved = resolve_set(
@@ -1291,7 +1347,10 @@ mod tests {
             &report_rows(&resolved, &outputs),
             crate::outputs::DEFAULT_NAME_WIDTH,
         );
-        assert!(text.contains("Index"), "the quality column is honest: {text}");
+        assert!(
+            text.contains("Index"),
+            "the quality column is honest: {text}"
+        );
         assert!(
             text.contains(&format!("registry-{}", outputs[0].registry_name)),
             "the name column falls back to the registry handle, never a fabricated name: {text}"
@@ -1341,10 +1400,19 @@ mod tests {
             crate::outputs::DEFAULT_NAME_WIDTH,
         );
         assert!(text.contains("Stable"), "{text}");
-        assert!(text.contains("selected"), "the named output is a tint target: {text}");
+        assert!(
+            text.contains("selected"),
+            "the named output is a tint target: {text}"
+        );
         assert!(text.contains("identity"), "the other one is not: {text}");
-        assert!(text.contains("index"), "it entered by its registry handle: {text}");
-        assert!(text.contains("name"), "the unselected one resolves by its v4 name: {text}");
+        assert!(
+            text.contains("index"),
+            "it entered by its registry handle: {text}"
+        );
+        assert!(
+            text.contains("name"),
+            "the unselected one resolves by its v4 name: {text}"
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -1407,7 +1475,10 @@ mod tests {
         // request through it and reading the effect back off the fixture is the only observable
         // assertion available, and it is the one that matters: it proves the handle routes to the
         // queue THIS adapter owns.
-        assert!(backend.queue_handle_binds_a_real_proxy(), "the handle must route to the live queue");
+        assert!(
+            backend.queue_handle_binds_a_real_proxy(),
+            "the handle must route to the live queue"
+        );
         let taken = backend.take_queue();
         assert!(taken.is_some(), "the first take must hand the queue over");
         // A second take is a loud `None`, not a new queue.
@@ -1440,12 +1511,19 @@ mod tests {
         let mut backend = adapter_over(&fx);
         // `pump` goes through the very queue `queue_handle()` names, so a successful round trip is
         // the liveness signal for the pair. See the take test for why the handle is not compared.
-        assert!(backend.pump().is_ok(), "the queue the handle names must still dispatch");
-        assert!(backend.take_queue().is_some(), "and the queue must still be movable afterwards");
+        assert!(
+            backend.pump().is_ok(),
+            "the queue the handle names must still dispatch"
+        );
+        assert!(
+            backend.take_queue().is_some(),
+            "and the queue must still be movable afterwards"
+        );
         // Once moved, the HANDLE panics too — measured: `queue_handle()`'s own `expect` fires. That
         // is the intended loud behaviour, and it is why the helper above returns `bool` for the
         // take-path but the handle path is asserted with `catch_unwind`.
-        let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.queue_handle()));
+        let after =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.queue_handle()));
         let msg = after
             .expect_err("queue_handle() must fail loudly once the queue has been moved")
             .downcast_ref::<String>()
@@ -1469,7 +1547,10 @@ mod tests {
     }
 
     fn commits(recorded: &[Recorded]) -> usize {
-        recorded.iter().filter(|entry| matches!(entry, Recorded::Commit)).count()
+        recorded
+            .iter()
+            .filter(|entry| matches!(entry, Recorded::Commit))
+            .count()
     }
 
     /// The write sequence with the fixture's own bind bookkeeping removed, so a test can compare
@@ -1478,7 +1559,10 @@ mod tests {
         recorded
             .iter()
             .filter(|entry| {
-                !matches!(entry, Recorded::ManagerBound { .. } | Recorded::BlockedSent { .. })
+                !matches!(
+                    entry,
+                    Recorded::ManagerBound { .. } | Recorded::BlockedSent { .. }
+                )
             })
             .cloned()
             .collect()
@@ -1501,14 +1585,22 @@ mod tests {
         // The EXACT sequence: three writes and then one commit. Asserted positionally, so a
         // commit in slot 0, a fourth write, or a second commit all fail here rather than
         // passing as "a commit happened".
-        assert_eq!(sequence.len(), 4, "expected 3 writes + 1 commit, got {sequence:?}");
+        assert_eq!(
+            sequence.len(),
+            4,
+            "expected 3 writes + 1 commit, got {sequence:?}"
+        );
         for (index, entry) in sequence.iter().take(3).enumerate() {
             assert!(
                 matches!(entry, Recorded::Set { .. }),
                 "slot {index} must be a per-output write, got {entry:?} in {sequence:?}"
             );
         }
-        assert_eq!(sequence[3], Recorded::Commit, "the single commit must come LAST: {sequence:?}");
+        assert_eq!(
+            sequence[3],
+            Recorded::Commit,
+            "the single commit must come LAST: {sequence:?}"
+        );
 
         // Three DISTINCT wl_outputs, in ascending registry-name order. `BTreeMap` iterates in
         // key order, so this also pins determinism (ARCHITECTURE.md's claim).
@@ -1523,14 +1615,25 @@ mod tests {
         let mut ascending = addressed.clone();
         ascending.sort_unstable();
         ascending.dedup();
-        assert_eq!(ascending.len(), 3, "each write must address a DIFFERENT wl_output: {addressed:?}");
-        assert_eq!(addressed, ascending, "writes must go out in ascending registry-name order: {addressed:?}");
+        assert_eq!(
+            ascending.len(),
+            3,
+            "each write must address a DIFFERENT wl_output: {addressed:?}"
+        );
+        assert_eq!(
+            addressed, ascending,
+            "writes must go out in ascending registry-name order: {addressed:?}"
+        );
 
         // Every write carried the same, exact, row-major payload.
         for (output, coeffs) in sets(&recorded) {
             assert_eq!(coeffs, WARM_WIRE, "output {output} got the wrong payload");
         }
-        assert_eq!(commits(&recorded), 1, "exactly ONE commit per frame — BACKEND-4");
+        assert_eq!(
+            commits(&recorded),
+            1,
+            "exactly ONE commit per frame — BACKEND-4"
+        );
 
         drop(be);
         fx.stop();
@@ -1560,17 +1663,34 @@ mod tests {
         // it — ahead of the nine coefficients. Had the generated client emitted the arguments
         // in any other order, the server would have read a `fixed` where an object id belongs
         // and could not have produced these two distinct ids.
-        assert_ne!(writes[0].0, writes[1].0, "the two writes addressed two different wl_output objects");
+        assert_ne!(
+            writes[0].0, writes[1].0,
+            "the two writes addressed two different wl_output objects"
+        );
 
         // ROW-MAJOR, first pass: a diagonal lands on indices 0/4/8, and only a row-major
         // encoding is consistent with that. Asserted as exact literals, never as `≈ 0.7`.
         for (output, coeffs) in &writes {
-            assert_eq!(*coeffs, WARM_WIRE, "output {output}: not the row-major diagonal");
-            assert_eq!(coeffs[0], 1.0, "mat0 carries the red gain in row-major order");
-            assert_eq!(coeffs[4], 0.69921875, "0.7 truncates to wire code 179, which decodes to 179/256");
-            assert_eq!(coeffs[8], 0.44921875, "0.45 truncates to wire code 115, which decodes to 115/256");
             assert_eq!(
-                [coeffs[1], coeffs[2], coeffs[3], coeffs[5], coeffs[6], coeffs[7]],
+                *coeffs, WARM_WIRE,
+                "output {output}: not the row-major diagonal"
+            );
+            assert_eq!(
+                coeffs[0], 1.0,
+                "mat0 carries the red gain in row-major order"
+            );
+            assert_eq!(
+                coeffs[4], 0.69921875,
+                "0.7 truncates to wire code 179, which decodes to 179/256"
+            );
+            assert_eq!(
+                coeffs[8], 0.44921875,
+                "0.45 truncates to wire code 115, which decodes to 115/256"
+            );
+            assert_eq!(
+                [
+                    coeffs[1], coeffs[2], coeffs[3], coeffs[5], coeffs[6], coeffs[7]
+                ],
                 [0.0; 6],
                 "the six off-diagonal coefficients stay exactly zero"
             );
@@ -1579,8 +1699,11 @@ mod tests {
         // ROW-MAJOR, decisive pass: nine DISTINCT values, so column-major cannot pass. Every
         // value is a small integer, hence exactly representable in both f64 and s24.8, so the
         // expected wire vector is the identity permutation — no rounding to reason about.
-        let asymmetric = Mat3 { c: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0] };
-        be.apply(&linear(asymmetric)).expect("apply the asymmetric frame");
+        let asymmetric = Mat3 {
+            c: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        };
+        be.apply(&linear(asymmetric))
+            .expect("apply the asymmetric frame");
         be.pump().expect("pump after the asymmetric frame");
 
         let asymmetric_writes = sets(&fx.recorded());
@@ -1610,7 +1733,9 @@ mod tests {
         be.apply(&warm()).expect("apply before the reset");
         be.pump().expect("pump after apply");
         be.reset();
-        be.pump().expect("pump after reset — a destructor is only a byte on the socket until dispatched");
+        be.pump().expect(
+            "pump after reset — a destructor is only a byte on the socket until dispatched",
+        );
 
         assert_eq!(
             fx.recorded().last(),
@@ -1642,8 +1767,7 @@ mod tests {
         let writes = sets(&recorded);
         assert_eq!(writes.len(), 1, "one output, one write");
         assert_eq!(
-            writes[0].1,
-            WARM_WIRE,
+            writes[0].1, WARM_WIRE,
             "0.7 -> 179 -> 0.69921875 and 0.45 -> 115 -> 0.44921875, as exact decimals"
         );
         assert_eq!(commits(&recorded), 1);
@@ -1658,13 +1782,17 @@ mod tests {
         let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
         let mut be = adapter_over(&fx);
 
-        be.apply(&linear(Mat3::IDENTITY)).expect("apply an identity frame");
+        be.apply(&linear(Mat3::IDENTITY))
+            .expect("apply an identity frame");
         be.pump().expect("pump");
 
         let recorded = fx.recorded();
         let writes = sets(&recorded);
         assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].1, IDENTITY_WIRE, "1.0 and 0.0 are dyadic: no rounding can occur");
+        assert_eq!(
+            writes[0].1, IDENTITY_WIRE,
+            "1.0 and 0.0 are dyadic: no rounding can occur"
+        );
         assert_eq!(commits(&recorded), 1);
 
         drop(be);
@@ -1684,9 +1812,20 @@ mod tests {
         let mut be = adapter_over(&fx);
 
         let hostile = Mat3 {
-            c: [-1.0, -0.5, -1e-30, -12345.678, -f64::MIN_POSITIVE, -0.0, -1.0 / 512.0, -7.0, -1e300],
+            c: [
+                -1.0,
+                -0.5,
+                -1e-30,
+                -12345.678,
+                -f64::MIN_POSITIVE,
+                -0.0,
+                -1.0 / 512.0,
+                -7.0,
+                -1e300,
+            ],
         };
-        be.apply(&linear(hostile)).expect("clamping is not an error — apply must still succeed");
+        be.apply(&linear(hostile))
+            .expect("clamping is not an error — apply must still succeed");
 
         be.pump().expect("pump");
         let writes = sets(&fx.recorded());
@@ -1725,7 +1864,11 @@ mod tests {
         be.apply(&warm()).expect("frame 2");
         be.pump().expect("pump 2");
         let second = fx.recorded();
-        assert_eq!(sets(&second).len(), 6, "a second frame writes all three outputs again");
+        assert_eq!(
+            sets(&second).len(),
+            6,
+            "a second frame writes all three outputs again"
+        );
         assert_eq!(commits(&second), 2);
 
         // The case that makes the requirement worth writing: an IDENTITY frame still writes
@@ -1734,12 +1877,15 @@ mod tests {
         be.apply(&linear(Mat3::IDENTITY)).expect("frame 3");
         be.pump().expect("pump 3");
         let third = fx.recorded();
-        assert_eq!(sets(&third).len(), 9, "the identity case is three writes, not zero writes");
+        assert_eq!(
+            sets(&third).len(),
+            9,
+            "the identity case is three writes, not zero writes"
+        );
         assert_eq!(commits(&third), 3);
         for (output, coeffs) in sets(&third).iter().skip(6) {
             assert_eq!(
-                *coeffs,
-                IDENTITY_WIRE,
+                *coeffs, IDENTITY_WIRE,
                 "output {output}: the 'nothing to say' frame must carry identity, never a skip"
             );
         }
@@ -1772,7 +1918,11 @@ mod tests {
         be.state.remove_output(withdrawn_name);
         be.refresh();
 
-        assert_eq!(be.outputs().len(), 2, "the withdrawn output leaves the published list");
+        assert_eq!(
+            be.outputs().len(),
+            2,
+            "the withdrawn output leaves the published list"
+        );
         assert!(
             !be.state.outputs.contains_key(&withdrawn_name),
             "the live proxy must be dropped too, so its destructor goes out"
@@ -1806,14 +1956,22 @@ mod tests {
         let mut fx = FakeCompositor::start(2, 4, &[]);
         let mut be = adapter_over(&fx);
 
-        assert_eq!(be.probe(), ProbeResult::Absent, "no wl_output means nothing to tint — not a failure");
+        assert_eq!(
+            be.probe(),
+            ProbeResult::Absent,
+            "no wl_output means nothing to tint — not a failure"
+        );
         assert!(be.outputs().is_empty());
 
-        be.apply(&warm()).expect("applying to an empty output set is not an error");
+        be.apply(&warm())
+            .expect("applying to an empty output set is not an error");
         be.pump().expect("pump");
 
         let recorded = fx.recorded();
-        assert!(sets(&recorded).is_empty(), "nothing to write, so nothing was written");
+        assert!(
+            sets(&recorded).is_empty(),
+            "nothing to write, so nothing was written"
+        );
         assert_eq!(
             commits(&recorded),
             0,
@@ -1871,7 +2029,8 @@ mod tests {
 
         // Second binder: the harness marks this one blocked and sends the event, which
         // `from_connection`'s own round trip dispatches before it returns.
-        let mut be = HyprlandBackend::from_connection(conn).expect("from_connection as the second binder");
+        let mut be =
+            HyprlandBackend::from_connection(conn).expect("from_connection as the second binder");
         assert_eq!(be.manager_version(), 2);
 
         let rx = be.events();
@@ -1883,7 +2042,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(conflicts.len(), 1, "exactly one Conflict event, got {seen:?}");
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "exactly one Conflict event, got {seen:?}"
+        );
         assert!(
             !conflicts[0].is_empty(),
             "BACKEND-8 requires exit 3 to NAME the conflict; an empty holder fails the \
@@ -1900,7 +2063,10 @@ mod tests {
         let before = fx.recorded().len();
         match be.apply(&warm()) {
             Err(AdapterError::Unavailable { ref detail }) => {
-                assert!(detail.contains("blocked"), "the refusal must say why: {detail}");
+                assert!(
+                    detail.contains("blocked"),
+                    "the refusal must say why: {detail}"
+                );
             }
             other => panic!("a blocked adapter must refuse to apply, got {other:?}"),
         }
@@ -1913,9 +2079,15 @@ mod tests {
 
         // …and `probe` says so, with a remediation the user can act on.
         match be.probe() {
-            ProbeResult::PresentButDisabled { ref reason, ref remediation } => {
+            ProbeResult::PresentButDisabled {
+                ref reason,
+                ref remediation,
+            } => {
                 assert!(reason.contains("another client"), "reason: {reason}");
-                assert!(remediation.contains("hyprsunset"), "remediation: {remediation}");
+                assert!(
+                    remediation.contains("hyprsunset"),
+                    "remediation: {remediation}"
+                );
             }
             other => panic!("a blocked manager must probe as PresentButDisabled, got {other:?}"),
         }
@@ -1942,7 +2114,11 @@ mod tests {
             2,
             "a v1 manager can never receive `blocked` (since=2) and would be blocked SILENTLY and forever"
         );
-        assert_eq!(be.capability(), TintCapability::Matrix, "this protocol carries a general 3x3 and nothing else");
+        assert_eq!(
+            be.capability(),
+            TintCapability::Matrix,
+            "this protocol carries a general 3x3 and nothing else"
+        );
 
         drop(be);
         fx.stop();
@@ -1967,7 +2143,10 @@ mod tests {
                  SILENTLY and forever"
             ),
         };
-        assert!(detail.contains("bind refused"), "the refusal must name the bind: {detail}");
+        assert!(
+            detail.contains("bind refused"),
+            "the refusal must name the bind: {detail}"
+        );
         assert!(
             detail.contains('1'),
             "the refusal must report the manager version it was offered, so a user can tell an \
@@ -2025,8 +2204,14 @@ mod tests {
 
         // `probe` says the same thing, with a remediation that is TRUE of this daemon.
         match be.probe() {
-            ProbeResult::PresentButDisabled { ref reason, ref remediation } => {
-                assert!(reason.contains("removed from wl_registry"), "reason: {reason}");
+            ProbeResult::PresentButDisabled {
+                ref reason,
+                ref remediation,
+            } => {
+                assert!(
+                    reason.contains("removed from wl_registry"),
+                    "reason: {reason}"
+                );
                 assert!(
                     remediation.contains("re-assert"),
                     "the remediation must name the mechanism that fixes it: {remediation}"
@@ -2049,7 +2234,11 @@ mod tests {
             be.resync(),
             "resync must re-bind the re-advertised manager and report the reset"
         );
-        assert_eq!(be.manager_version(), 2, "the re-bound manager is a v2 manager");
+        assert_eq!(
+            be.manager_version(),
+            2,
+            "the re-bound manager is a v2 manager"
+        );
         assert!(
             !be.state.manager_lost,
             "a successful rebind clears the loss — and only a successful one does"
@@ -2088,7 +2277,11 @@ mod tests {
         be.apply(&warm()).expect("apply over the healthy manager");
         be.pump().expect("pump");
         assert_eq!(be.manager_version(), 2);
-        assert_eq!(sets(&fx.recorded()).len(), 1, "the no-op resync wrote nothing itself");
+        assert_eq!(
+            sets(&fx.recorded()).len(),
+            1,
+            "the no-op resync wrote nothing itself"
+        );
 
         drop(be);
         fx.stop();
@@ -2110,7 +2303,9 @@ mod tests {
         };
         assert_eq!(
             be.apply(&gamma),
-            Err(AdapterError::UnsupportedDomain { got: ColorDomain::GammaEncoded }),
+            Err(AdapterError::UnsupportedDomain {
+                got: ColorDomain::GammaEncoded
+            }),
             "the same Mat3 must never be read as linear by one backend and gamma by another"
         );
 
@@ -2137,7 +2332,9 @@ mod tests {
         let published = be.outputs().to_vec();
         assert_eq!(published.len(), 2);
         assert!(
-            published.windows(2).all(|pair| pair[0].registry_name < pair[1].registry_name),
+            published
+                .windows(2)
+                .all(|pair| pair[0].registry_name < pair[1].registry_name),
             "published in ascending registry-name order: {published:?}"
         );
         for info in &published {
@@ -2150,7 +2347,10 @@ mod tests {
                 SelectorQuality::Stable,
                 "name AND description arrived, which is exactly what Stable means"
             );
-            assert!(!info.output_name.is_empty(), "the v4 name event must be recorded: {info:?}");
+            assert!(
+                !info.output_name.is_empty(),
+                "the v4 name event must be recorded: {info:?}"
+            );
         }
 
         drop(be);
@@ -2232,7 +2432,11 @@ mod tests {
                     backend.manager_version(),
                     backend.outputs().len()
                 );
-                assert_eq!(backend.manager_version(), 2, "the adapter only ever binds 2..=2");
+                assert_eq!(
+                    backend.manager_version(),
+                    2,
+                    "the adapter only ever binds 2..=2"
+                );
             }
             Err(AdapterError::Unavailable { ref detail }) => {
                 println!("  HyprlandBackend::connect() -> Unavailable: {detail}");
@@ -2242,7 +2446,9 @@ mod tests {
                      'the BIND was refused' — different answers, different fixes: {detail}"
                 );
             }
-            Err(other) => panic!("connect() refused with something other than Unavailable: {other:?}"),
+            Err(other) => {
+                panic!("connect() refused with something other than Unavailable: {other:?}")
+            }
         }
     }
 
@@ -2257,7 +2463,8 @@ mod tests {
     #[ignore = "needs a live Wayland compositor; opt in with `cargo test --lib -- --ignored`"]
     fn hyland_live_wl_output_binds_v4_and_reports_its_identity() {
         let conn = live_connection();
-        let (globals, mut queue) = registry_queue_init::<State>(&conn).expect("registry_queue_init");
+        let (globals, mut queue) =
+            registry_queue_init::<State>(&conn).expect("registry_queue_init");
 
         let advertised: Vec<(u32, u32)> = globals
             .contents()
@@ -2266,7 +2473,10 @@ mod tests {
             .filter(|g| g.interface == "wl_output")
             .map(|g| (g.name, g.version))
             .collect();
-        assert!(!advertised.is_empty(), "a live compositor with no wl_output would prove nothing");
+        assert!(
+            !advertised.is_empty(),
+            "a live compositor with no wl_output would prove nothing"
+        );
         println!("LIVE wl_output globals (name, advertised version): {advertised:?}");
 
         let (_events_tx, _events_rx) = channel();
@@ -2275,16 +2485,25 @@ mod tests {
         for (name, version) in &advertised {
             state.add_output(globals.registry(), *name, *version, &qh);
         }
-        queue.roundtrip(&mut state).expect("roundtrip for the v4 identity events");
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip for the v4 identity events");
 
         let mut published = Vec::new();
         state.rebuild_info(&crate::topology::NoTopology, &mut published);
-        assert_eq!(published.len(), advertised.len(), "every live wl_output must be collected");
+        assert_eq!(
+            published.len(),
+            advertised.len(),
+            "every live wl_output must be collected"
+        );
 
         for info in &published {
             println!(
                 "  output {} bound at v{} name={:?} description={:?} quality={:?}",
-                info.registry_name, info.bound_version, info.output_name, info.description,
+                info.registry_name,
+                info.bound_version,
+                info.output_name,
+                info.description,
                 info.selector_quality
             );
             let expected = advertised
@@ -2300,13 +2519,18 @@ mod tests {
         }
 
         assert!(
-            published.windows(2).all(|pair| pair[0].registry_name < pair[1].registry_name),
+            published
+                .windows(2)
+                .all(|pair| pair[0].registry_name < pair[1].registry_name),
             "published in ascending registry-name order: {published:?}"
         );
         println!(
             "LIVE: {} output(s) bound; selector_quality = {:?}",
             published.len(),
-            published.iter().map(|info| info.selector_quality).collect::<Vec<_>>()
+            published
+                .iter()
+                .map(|info| info.selector_quality)
+                .collect::<Vec<_>>()
         );
     }
 }

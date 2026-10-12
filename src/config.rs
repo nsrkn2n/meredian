@@ -38,10 +38,15 @@ use serde::Deserialize;
 use serde::de::Error as _;
 
 use crate::core::{
-    CoreConfig, CurveKind, FadeConfig, Multipliers, ScheduleConfig,
+    CoreConfig,
+    CurveKind,
+    FadeConfig,
+    Multipliers,
+    ScheduleConfig,
     // Two distinct types with the same name in two modules — exactly like
     // `CurveSection` vs `CurveKind`. The alias makes it impossible to confuse them.
-    ScheduleMode as CoreScheduleMode, TintConfig,
+    ScheduleMode as CoreScheduleMode,
+    TintConfig,
 };
 
 /// CORE-14: fades below this are **rejected** here.
@@ -224,7 +229,12 @@ impl LocationSection {
     /// This is `total` ONLY OVER A VALIDATED FILE — [`ConfigFile::validate`] has already rejected
     /// every out-of-range and non-finite value through [`validate_elevations`], which is why the
     /// `unwrap_or` below is the ABSENT case and never the rejected one.
-    pub fn event_angles(&self) -> (crate::core::solar::SolarAngle, crate::core::solar::SolarAngle) {
+    pub fn event_angles(
+        &self,
+    ) -> (
+        crate::core::solar::SolarAngle,
+        crate::core::solar::SolarAngle,
+    ) {
         let rise = self
             .elevation_low_deg
             .and_then(crate::core::solar::solar_angle_from_degrees)
@@ -358,7 +368,10 @@ fn normalise_selectors(
     for raw in entries {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(ConfigError::EmptySelectorEntry { key, empty_list_means });
+            return Err(ConfigError::EmptySelectorEntry {
+                key,
+                empty_list_means,
+            });
         }
         if !out.iter().any(|seen| seen == trimmed) {
             out.push(trimmed.to_owned());
@@ -757,7 +770,10 @@ impl std::fmt::Display for ConfigError {
             // Both halves of the asymmetry, in one message: the empty LIST is legal and means
             // `empty_list_means`; the empty STRING is the mistake. Naming the contrast is what
             // makes the rejection actionable rather than merely fatal.
-            Self::EmptySelectorEntry { key, empty_list_means } => write!(
+            Self::EmptySelectorEntry {
+                key,
+                empty_list_means,
+            } => write!(
                 f,
                 "[outputs] {key} contains an entry that is empty after trimming. An empty {key} \
                  LIST means {empty_list_means}, and that is the default — but an empty STRING \
@@ -891,7 +907,10 @@ fn validate_resilience(resilience: &ResilienceSection) -> Result<(), ConfigError
         return Ok(());
     };
     if got != 0 && got < MIN_REASSERT_SECS {
-        return Err(ConfigError::BadReassertSecs { got, min: MIN_REASSERT_SECS });
+        return Err(ConfigError::BadReassertSecs {
+            got,
+            min: MIN_REASSERT_SECS,
+        });
     }
     Ok(())
 }
@@ -1019,15 +1038,11 @@ impl ConfigFile {
         //    own — adding `Clone` to the DTO still leaves `map` moving the `Option`,
         //    so (a) needs two edits (the derive AND a `.clone()` here) where (b) needs
         //    one and adds no trait bound to a parse-only DTO.
-        let multipliers = self
-            .tint
-            .multipliers
-            .as_ref()
-            .map(|m| Multipliers {
-                r: m.r,
-                g: m.g,
-                b: m.b,
-            });
+        let multipliers = self.tint.multipliers.as_ref().map(|m| Multipliers {
+            r: m.r,
+            g: m.g,
+            b: m.b,
+        });
         let curve = match self.fade.curve {
             CurveSection::Linear => CurveKind::Linear,
             CurveSection::Smoothstep => CurveKind::Smoothstep,
@@ -1115,11 +1130,10 @@ pub struct Loaded {
 
 /// Parse a TOML document from memory and validate it, keeping the `[location]` section.
 pub fn parse_str_full(text: &str, origin: &Path) -> Result<Loaded, ConfigError> {
-    let raw: ConfigFile = toml::from_str(text)
-        .map_err(|source| ConfigError::Parse {
-            path: origin.into(),
-            source,
-        })?;
+    let raw: ConfigFile = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        path: origin.into(),
+        source,
+    })?;
     // The coordinate rules run inside `validate`, so the section handed out has been through them.
     let config = raw.validate()?;
     // A partial move, legal because `ConfigFile` has no `Drop`: the borrow `validate` took has
@@ -1131,7 +1145,12 @@ pub fn parse_str_full(text: &str, origin: &Path) -> Result<Loaded, ConfigError> 
     // RESILIENCE-2's interval. `validate` already ran `validate_resilience`, so the section handed
     // out is total over the two legal shapes; the caller resolves absence at the hand-off.
     let resilience = raw.resilience;
-    Ok(Loaded { config, location, outputs, resilience })
+    Ok(Loaded {
+        config,
+        location,
+        outputs,
+        resilience,
+    })
 }
 
 /// Parse a TOML document from memory and validate it.
@@ -1150,11 +1169,10 @@ pub fn load(path: &Path) -> Result<CoreConfig, ConfigError> {
 /// file would be a second chance for the two reads to disagree. It also keeps OUTPUTS-1's
 /// `[outputs]` vocabulary for the same reason — see [`Loaded::outputs`].
 pub fn load_full(path: &Path) -> Result<Loaded, ConfigError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|source| ConfigError::Read {
-            path: path.into(),
-            source,
-        })?;
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.into(),
+        source,
+    })?;
     parse_str_full(&text, path)
 }
 
@@ -1283,7 +1301,10 @@ mod tests {
             cfg.schedule.on,
             NaiveTime::from_hms_opt(20, 0, 0).expect("20:00 is valid")
         );
-        assert_eq!(cfg.schedule.off, NaiveTime::from_hms_opt(7, 0, 0).expect("07:00 is valid"));
+        assert_eq!(
+            cfg.schedule.off,
+            NaiveTime::from_hms_opt(7, 0, 0).expect("07:00 is valid")
+        );
     }
 
     /// (c) fade below the floor rejected, with both numbers named.
@@ -1356,7 +1377,8 @@ mod tests {
             (
                 ConfigError::Parse {
                     path: PathBuf::from("/tmp/x.toml"),
-                    source: toml::from_str::<toml::Value>("[fade").expect_err("an unclosed table header must not parse"),
+                    source: toml::from_str::<toml::Value>("[fade")
+                        .expect_err("an unclosed table header must not parse"),
                 },
                 "/tmp/x.toml",
             ),
@@ -1375,7 +1397,10 @@ mod tests {
                 },
                 "duration_secs = 3",
             ),
-            (ConfigError::IntensityOutOfRange { got: 1.5 }, "intensity = 1.5"),
+            (
+                ConfigError::IntensityOutOfRange { got: 1.5 },
+                "intensity = 1.5",
+            ),
             (
                 ConfigError::MultiplierNegative {
                     channel: "g",
@@ -1408,7 +1433,10 @@ mod tests {
                 "[outputs] include",
             ),
             (
-                ConfigError::BadReassertSecs { got: 5, min: MIN_REASSERT_SECS },
+                ConfigError::BadReassertSecs {
+                    got: 5,
+                    min: MIN_REASSERT_SECS,
+                },
                 "reassert_secs = 5",
             ),
         ];
@@ -1427,7 +1455,8 @@ mod tests {
     fn defaults_match_the_core_defaults() {
         let cfg = parse_str("", Path::new("<test>")).expect("an empty document is valid");
         assert_eq!(
-            cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN,
+            cfg.tint.kelvin,
+            TintConfig::DEFAULT_KELVIN,
             "an omitted [tint] must not produce 0.0 K"
         );
         assert_eq!(cfg.tint.intensity, TintConfig::DEFAULT_INTENSITY);
@@ -1499,11 +1528,8 @@ mod tests {
     #[test]
     fn the_remaining_validation_rules_are_enforced() {
         for bad in ["-0.1", "1.5", "inf", "nan"] {
-            let err = parse_str(
-                &format!("[tint]\nintensity = {bad}\n"),
-                Path::new("<test>"),
-            )
-            .expect_err("intensity out of range must be rejected");
+            let err = parse_str(&format!("[tint]\nintensity = {bad}\n"), Path::new("<test>"))
+                .expect_err("intensity out of range must be rejected");
             assert!(
                 matches!(err, ConfigError::IntensityOutOfRange { .. }),
                 "intensity = {bad} gave the wrong variant: {err:?}"
@@ -1550,7 +1576,11 @@ mod tests {
         .expect("zero multipliers are legal");
         assert_eq!(
             cfg.tint.multipliers,
-            Some(Multipliers { r: 0.0, g: 0.5, b: 1.0 }),
+            Some(Multipliers {
+                r: 0.0,
+                g: 0.5,
+                b: 1.0
+            }),
             "multipliers must survive the parse->core seam unchanged"
         );
 
@@ -1670,8 +1700,8 @@ mod tests {
             ("[location]\nlat = nan\nlon = 0\n", "lat", "NaN"),
             ("[location]\nlat = 0\nlon = inf\n", "lon", "inf"),
         ] {
-            let err =
-                parse_str(doc, Path::new("<test>")).expect_err("an unusable coordinate is rejected");
+            let err = parse_str(doc, Path::new("<test>"))
+                .expect_err("an unusable coordinate is rejected");
             assert!(
                 matches!(err, ConfigError::BadCoordinates { .. }),
                 "{doc:?} gave the wrong variant: {err:?}"
@@ -1694,11 +1724,8 @@ mod tests {
     /// place, and the polar policy (LOCATION-11) exists precisely because such a place schedules.
     #[test]
     fn the_coordinate_boundaries_are_inclusive() {
-        let loaded = parse_str_full(
-            "[location]\nlat = 90\nlon = -180\n",
-            Path::new("<test>"),
-        )
-        .expect("the poles and the antimeridian are coordinates");
+        let loaded = parse_str_full("[location]\nlat = 90\nlon = -180\n", Path::new("<test>"))
+            .expect("the poles and the antimeridian are coordinates");
         assert_eq!(loaded.location.coordinates(), Some((90.0, -180.0)));
     }
 
@@ -1724,7 +1751,11 @@ mod tests {
         .expect("coordinates and thresholds coexist")
         .location;
         assert_eq!(both.coordinates(), Some((1.0, 2.0)));
-        assert_eq!(both.gate_config(), (10.0, 100_000.0), "the other default still applies");
+        assert_eq!(
+            both.gate_config(),
+            (10.0, 100_000.0),
+            "the other default still applies"
+        );
     }
 
     /// An unknown key in the coordinate table is still rejected, so adding `lat`/`lon` did not
@@ -1751,7 +1782,12 @@ mod tests {
     /// no-op OUTPUTS-4 exists to prevent.
     #[test]
     fn an_absent_table_and_an_empty_include_both_mean_every_output() {
-        for doc in ["", "[outputs]\n", "[outputs]\ninclude = []\n", "[outputs]\nexclude = []\n"] {
+        for doc in [
+            "",
+            "[outputs]\n",
+            "[outputs]\ninclude = []\n",
+            "[outputs]\nexclude = []\n",
+        ] {
             let loaded = parse_str_full(doc, Path::new("<test>"))
                 .unwrap_or_else(|e| panic!("{doc:?} must load: {e}"));
             assert!(
@@ -1776,7 +1812,10 @@ mod tests {
         .expect("a well-formed selection loads");
         assert_eq!(loaded.outputs.include, vec!["eDP-1", "DP-1"]);
         assert_eq!(loaded.outputs.exclude, vec!["HDMI-A-1"]);
-        assert!(!loaded.outputs.is_all(), "a named include is not the all-selection");
+        assert!(
+            !loaded.outputs.is_all(),
+            "a named include is not the all-selection"
+        );
     }
 
     /// Trim, then deduplicate preserving FIRST-SEEN order. A repeated entry is a harmless
@@ -1804,9 +1843,21 @@ mod tests {
     #[test]
     fn an_empty_string_entry_is_a_config_error_and_not_an_empty_list() {
         for (doc, key, list_means) in [
-            ("[outputs]\ninclude = [\"DP-1\", \"\"]\n", "include", "every output is selected"),
-            ("[outputs]\ninclude = [\"   \"]\n", "include", "every output is selected"),
-            ("[outputs]\nexclude = [\"\"]\n", "exclude", "nothing is subtracted"),
+            (
+                "[outputs]\ninclude = [\"DP-1\", \"\"]\n",
+                "include",
+                "every output is selected",
+            ),
+            (
+                "[outputs]\ninclude = [\"   \"]\n",
+                "include",
+                "every output is selected",
+            ),
+            (
+                "[outputs]\nexclude = [\"\"]\n",
+                "exclude",
+                "nothing is subtracted",
+            ),
         ] {
             let err = parse_str(doc, Path::new("<test>"))
                 .expect_err("an empty entry must be rejected, not silently dropped");
@@ -1891,10 +1942,17 @@ mod tests {
         // The raw field keeps absence distinguishable from an explicit zero, so no reader of the
         // section can conflate them by forgetting the resolver.
         let absent = parse_str_full("", Path::new("<test>")).expect("empty doc");
-        assert_eq!(absent.resilience.reassert_secs, None, "absent is None, not Some(0)");
+        assert_eq!(
+            absent.resilience.reassert_secs, None,
+            "absent is None, not Some(0)"
+        );
         let zero = parse_str_full("[resilience]\nreassert_secs = 0\n", Path::new("<test>"))
             .expect("explicit zero");
-        assert_eq!(zero.resilience.reassert_secs, Some(0), "explicit zero is Some(0)");
+        assert_eq!(
+            zero.resilience.reassert_secs,
+            Some(0),
+            "explicit zero is Some(0)"
+        );
     }
 
     /// 🔴 **THE FLOOR, AND IT NAMES EVERYTHING A USER NEEDS.** `1..MIN_REASSERT_SECS` is refused
@@ -1917,7 +1975,10 @@ mod tests {
                 msg.contains("resilience.reassert_secs"),
                 "the message must name the key: {msg}"
             );
-            assert!(msg.contains(&got.to_string()), "the message must name the value: {msg}");
+            assert!(
+                msg.contains(&got.to_string()),
+                "the message must name the value: {msg}"
+            );
             assert!(
                 msg.contains(&MIN_REASSERT_SECS.to_string()),
                 "the message must name the floor: {msg}"
@@ -1939,19 +2000,31 @@ mod tests {
     /// table did not quietly turn off `deny_unknown_fields` for it.
     #[test]
     fn an_unknown_resilience_key_is_rejected() {
-        let err = parse_str("[resilience]\nreassert_interval = 300\n", Path::new("<test>"))
-            .expect_err("a misspelled key must be rejected");
+        let err = parse_str(
+            "[resilience]\nreassert_interval = 300\n",
+            Path::new("<test>"),
+        )
+        .expect_err("a misspelled key must be rejected");
         let msg = err.to_string();
-        assert!(msg.contains("unknown field"), "the message must classify the failure: {msg}");
-        assert!(msg.contains("`reassert_interval`"), "the message must name the key: {msg}");
+        assert!(
+            msg.contains("unknown field"),
+            "the message must classify the failure: {msg}"
+        );
+        assert!(
+            msg.contains("`reassert_interval`"),
+            "the message must name the key: {msg}"
+        );
     }
 
     /// A quoted number is a TYPE error, not a silent stringly-typed accept: `"300"` must be the
     /// existing `Parse` class, so the value's type is enforced by serde before any range rule runs.
     #[test]
     fn a_quoted_resilience_interval_is_a_type_error() {
-        let err = parse_str("[resilience]\nreassert_secs = \"300\"\n", Path::new("<test>"))
-            .expect_err("a string is not an integer number of seconds");
+        let err = parse_str(
+            "[resilience]\nreassert_secs = \"300\"\n",
+            Path::new("<test>"),
+        )
+        .expect_err("a string is not an integer number of seconds");
         assert!(
             matches!(err, ConfigError::Parse { .. }),
             "a quoted number must be the existing Parse class, got: {err:?}"

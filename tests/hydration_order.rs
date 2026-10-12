@@ -15,19 +15,17 @@
 //! that order, and a `contains` assertion could not distinguish six steps from five.
 
 use meredian::adapters::fake::FakeBackend;
+use meredian::backend::CtMarshal;
 use meredian::backend::CtmBackend;
 use meredian::backend::ProbeResult;
-use meredian::backend::CtMarshal;
 use meredian::core::engine::{Frame, TimeSample};
 use meredian::core::mat3::{ColorDomain, Mat3};
-use meredian::reconcile::Reconciler;
-use meredian::core::{
-    CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig,
-};
+use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::hydration::{
     Hydrated, HydrationError, RecordingSink, STEP_CONFIG, STEP_IDENTITY, STEP_OUTPUTS, STEP_PROBE,
     STEP_SCHEDULE, STEP_TIMER,
 };
+use meredian::reconcile::Reconciler;
 
 /// The identity payload, s24.8. Measured, and the value step 4 must write on EVERY output.
 const IDENTITY_WIRE: [i32; 9] = [256, 0, 0, 0, 256, 0, 0, 0, 256];
@@ -45,7 +43,10 @@ fn two_outputs() -> FakeBackend {
 fn cfg() -> CoreConfig {
     CoreConfig {
         tint: TintConfig::default(),
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig::default(),
     }
 }
@@ -63,8 +64,15 @@ fn manual_cfg() -> CoreConfig {
     };
     CoreConfig {
         tint: TintConfig::default(),
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
-        schedule: ScheduleConfig { mode: ScheduleMode::Manual, on: time(18, 0), off: time(6, 0) },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
+        schedule: ScheduleConfig {
+            mode: ScheduleMode::Manual,
+            on: time(18, 0),
+            off: time(6, 0),
+        },
     }
 }
 
@@ -99,14 +107,28 @@ fn run(
 fn hydration_runs_the_six_steps_in_exactly_the_required_order() {
     let mut backend = two_outputs();
     let (sink, out) = run(&mut backend, cfg(), sample());
-    assert!(out.is_ok(), "hydration over a Present FakeBackend must succeed");
+    assert!(
+        out.is_ok(),
+        "hydration over a Present FakeBackend must succeed"
+    );
 
     assert_eq!(
         sink.seen,
-        vec![STEP_CONFIG, STEP_PROBE, STEP_OUTPUTS, STEP_IDENTITY, STEP_SCHEDULE, STEP_TIMER],
+        vec![
+            STEP_CONFIG,
+            STEP_PROBE,
+            STEP_OUTPUTS,
+            STEP_IDENTITY,
+            STEP_SCHEDULE,
+            STEP_TIMER
+        ],
         "the six steps must run in the required order, as a whole-vector equality"
     );
-    assert_eq!(sink.seen.len(), 6, "exactly six steps, not 'at least these six'");
+    assert_eq!(
+        sink.seen.len(),
+        6,
+        "exactly six steps, not 'at least these six'"
+    );
     assert_eq!(
         sink.labels,
         meredian::hydration::HYDRATION_LABELS.to_vec(),
@@ -128,7 +150,11 @@ fn hydration_records_a_step_before_the_work_the_next_step_reports() {
     assert!(out.is_ok());
     assert_eq!(sink.details.len(), 6);
     for (i, detail) in sink.details.iter().enumerate() {
-        assert!(!detail.trim().is_empty(), "step {} reported nothing to say: {detail:?}", i + 1);
+        assert!(
+            !detail.trim().is_empty(),
+            "step {} reported nothing to say: {detail:?}",
+            i + 1
+        );
     }
     // And the LAST step's detail names a timer decision, so a hydration that armed nothing is visible
     // rather than silent.
@@ -152,8 +178,16 @@ fn hydration_applies_identity_explicitly_to_every_output() {
 
     backend.flush();
     let commits = backend.commits();
-    assert_eq!(commits.len(), 1, "hydration must commit exactly once, the identity apply");
-    assert_eq!(commits[0].writes.len(), 2, "the commit must cover BOTH outputs");
+    assert_eq!(
+        commits.len(),
+        1,
+        "hydration must commit exactly once, the identity apply"
+    );
+    assert_eq!(
+        commits[0].writes.len(),
+        2,
+        "the commit must cover BOTH outputs"
+    );
     for (registry_name, payload) in &commits[0].writes {
         assert_eq!(
             *payload, IDENTITY_WIRE,
@@ -178,14 +212,17 @@ fn hydration_applies_identity_explicitly_to_every_output() {
         "the tinted payload is what the contrast turns on, so it is pinned against the codec itself"
     );
     let all: Vec<u32> = backend.outputs().iter().map(|o| o.registry_name).collect();
-    warm.reconcile(&mut backend, &tint, &all).expect("a LinearLight frame is always appliable");
+    warm.reconcile(&mut backend, &tint, &all)
+        .expect("a LinearLight frame is always appliable");
     backend.flush();
     assert_eq!(
-        backend.commits()[0].writes[0].1, TINTED_WIRE,
+        backend.commits()[0].writes[0].1,
+        TINTED_WIRE,
         "the pre-condition of the contrast: the tinted write really IS the tinted payload"
     );
     assert_ne!(
-        backend.commits()[0].writes[0].1, IDENTITY_WIRE,
+        backend.commits()[0].writes[0].1,
+        IDENTITY_WIRE,
         "…and it is not identity, which is the whole point of running it first"
     );
 
@@ -198,7 +235,9 @@ fn hydration_applies_identity_explicitly_to_every_output() {
     // accident.
     let mut backend2 = two_outputs();
     let all2: Vec<u32> = backend2.outputs().iter().map(|o| o.registry_name).collect();
-    Reconciler::s24_8().reconcile(&mut backend2, &tint, &all2).expect("appliable");
+    Reconciler::s24_8()
+        .reconcile(&mut backend2, &tint, &all2)
+        .expect("appliable");
     // ⚠️ FLUSH BEFORE HYDRATION, and this is a MEASURED property of `FakeBackend`, not a style choice:
     // there is exactly ONE staging slot, so a second `apply` REPLACES the first and the tint would
     // never become a commit at all. Reading `commits()` is therefore not enough — the staged state has
@@ -208,9 +247,16 @@ fn hydration_applies_identity_explicitly_to_every_output() {
     let (_s, out2) = run(&mut backend2, cfg(), sample());
     assert!(out2.is_ok());
     backend2.flush();
-    assert_eq!(backend2.commits().len(), 2, "the tint commit, then hydration's identity commit");
+    assert_eq!(
+        backend2.commits().len(),
+        2,
+        "the tint commit, then hydration's identity commit"
+    );
     let identity_payload = backend2.commits()[1].writes[0].1;
-    assert_eq!(identity_payload, IDENTITY_WIRE, "the second commit is identity");
+    assert_eq!(
+        identity_payload, IDENTITY_WIRE,
+        "the second commit is identity"
+    );
     assert_ne!(
         identity_payload, TINTED_WIRE,
         "identity and the tint MUST differ, or the whole identity assertion is vacuous"
@@ -235,7 +281,10 @@ fn hydration_refuses_a_nested_session_without_writing_a_ctm() {
     );
     match out {
         Err(HydrationError::RefusedNested { ancestor }) => {
-            assert_eq!(ancestor, "Hyprland", "the refusal carries the ancestor the detector named")
+            assert_eq!(
+                ancestor, "Hyprland",
+                "the refusal carries the ancestor the detector named"
+            )
         }
         Ok(_) => panic!("a refused session must not hydrate, but hydration returned Ok"),
         Err(other) => panic!("expected RefusedNested, got {other:?}"),
@@ -246,15 +295,24 @@ fn hydration_refuses_a_nested_session_without_writing_a_ctm() {
         0,
         "the refusal must write NO CTM — the check sits above the compositor contact"
     );
-    assert_eq!(backend.applies().len(), 0, "and must not even reach `apply`");
-    assert_eq!(sink.seen.len(), 0, "and must not report any of the six steps");
+    assert_eq!(
+        backend.applies().len(),
+        0,
+        "and must not even reach `apply`"
+    );
+    assert_eq!(
+        sink.seen.len(),
+        0,
+        "and must not report any of the six steps"
+    );
 
     // ---- THE POSITIVE CONTROL, SAME TEST. The identical harness with no refusal must reach hydration
     // and commit at least once. If this arm ever stopped committing, the zero-commit assertion above
     // would have stopped meaning anything.
     let mut ok_backend = two_outputs();
     let mut ok_sink = RecordingSink::default();
-    let ok = meredian::hydration::hydrate_checked(&mut ok_sink, cfg(), &mut ok_backend, sample(), None);
+    let ok =
+        meredian::hydration::hydrate_checked(&mut ok_sink, cfg(), &mut ok_backend, sample(), None);
     assert!(ok.is_ok(), "the unrefused arm must hydrate");
     ok_backend.flush();
     assert!(
@@ -285,7 +343,9 @@ fn hydration_refusal_maps_to_exit_five_specifically() {
     let decl = main_src
         .lines()
         .find(|l| l.starts_with("const EXIT_REFUSED"))
-        .expect("src/main.rs must still define EXIT_REFUSED — 03-03's position-3 check depends on it");
+        .expect(
+            "src/main.rs must still define EXIT_REFUSED — 03-03's position-3 check depends on it",
+        );
     let value: u8 = decl
         .rsplit('=')
         .next()
@@ -293,10 +353,18 @@ fn hydration_refusal_maps_to_exit_five_specifically() {
         .trim()
         .trim_end_matches(';')
         .parse()
-        .unwrap_or_else(|e| panic!("EXIT_REFUSED must be a plain integer literal, got {decl:?}: {e}"));
+        .unwrap_or_else(|e| {
+            panic!("EXIT_REFUSED must be a plain integer literal, got {decl:?}: {e}")
+        });
     assert_eq!(value, 5, "BACKEND-13's refusal must declare 5");
-    assert_ne!(value, 2, "2 is the usage / no-capability code, which is a DIFFERENT failure");
-    assert_ne!(value, 4, "4 is the bad-config code, which is a DIFFERENT failure");
+    assert_ne!(
+        value, 2,
+        "2 is the usage / no-capability code, which is a DIFFERENT failure"
+    );
+    assert_ne!(
+        value, 4,
+        "4 is the bad-config code, which is a DIFFERENT failure"
+    );
 
     // And the constant is INLINED NOWHERE ELSE: every refusal arm routes through the one mapping.
     //
@@ -321,13 +389,17 @@ fn hydration_refusal_maps_to_exit_five_specifically() {
         "the one permitted occurrence must be inside the mapping, not at a call site"
     );
     assert!(
-        !main_src.replace(mapping, "").contains("ExitCode::from(EXIT_REFUSED)"),
+        !main_src
+            .replace(mapping, "")
+            .contains("ExitCode::from(EXIT_REFUSED)"),
         "no refusal arm may inline the constant"
     );
     // The mapping is a pure function of the LIBRARY'S ERROR TYPE, which is what makes it drivable from
     // a test at all. The signature is asserted because it is the thing M46 defeated.
     assert!(
-        main_src.contains("fn hydration_exit_code(e: &meredian::hydration::HydrationError) -> ExitCode"),
+        main_src.contains(
+            "fn hydration_exit_code(e: &meredian::hydration::HydrationError) -> ExitCode"
+        ),
         "the mapping must take the library's error type — that signature is what makes the exit code \
          testable rather than merely declared"
     );
@@ -384,7 +456,8 @@ fn hydration_refusal_maps_to_exit_five_specifically() {
     let mut absent = two_outputs();
     absent.set_capability(ProbeResult::Absent);
     let mut sink2 = RecordingSink::default();
-    let no_cap = meredian::hydration::hydrate_checked(&mut sink2, cfg(), &mut absent, sample(), None);
+    let no_cap =
+        meredian::hydration::hydrate_checked(&mut sink2, cfg(), &mut absent, sample(), None);
     assert!(
         matches!(no_cap, Err(HydrationError::NoCapability { .. })),
         "no-capability is a different error from the refusal"
@@ -411,10 +484,20 @@ fn hydration_does_not_read_the_clock_or_the_filesystem() {
     assert!(out_b.is_ok());
     b.flush();
 
-    assert_eq!(sink_a.seen, sink_b.seen, "the step sequence must be identical across runs");
+    assert_eq!(
+        sink_a.seen, sink_b.seen,
+        "the step sequence must be identical across runs"
+    );
     assert_eq!(sink_a.labels, sink_b.labels, "and so must the labels");
-    assert_eq!(sink_a.details, sink_b.details, "and every detail string — a clock read would move them");
-    assert_eq!(a.commits(), b.commits(), "and the committed payloads, byte for byte");
+    assert_eq!(
+        sink_a.details, sink_b.details,
+        "and every detail string — a clock read would move them"
+    );
+    assert_eq!(
+        a.commits(),
+        b.commits(),
+        "and the committed payloads, byte for byte"
+    );
 
     // ---- THE CONTRAST. Different samples MUST produce different details, or "deterministic" is
     // satisfied by a function that returns constants. This is what makes the equality above a claim
@@ -425,7 +508,10 @@ fn hydration_does_not_read_the_clock_or_the_filesystem() {
     // 18:00 — the same instant — so a six-hour contrast is unsatisfiable for a structural reason
     // rather than an informative one. A full day crosses the boundary: the phase flips Night → Day and
     // the armed deadline moves.
-    let later = TimeSample { utc_now: sample().utc_now + chrono::Duration::days(1), ..sample() };
+    let later = TimeSample {
+        utc_now: sample().utc_now + chrono::Duration::days(1),
+        ..sample()
+    };
     let (sink_c, out_c) = run(&mut c, manual_cfg(), later);
     assert!(out_c.is_ok());
     assert_ne!(
@@ -445,7 +531,10 @@ fn hydration_does_not_read_the_clock_or_the_filesystem() {
         .zip(sink_c.details.iter())
         .filter(|(x, y)| x != y)
         .count();
-    assert!(differing > 0, "at least one step's detail must depend on the instant");
+    assert!(
+        differing > 0,
+        "at least one step's detail must depend on the instant"
+    );
     assert_eq!(
         sink_c.seen, sink_a.seen,
         "…and the ORDER must be identical regardless, which is the actual requirement"

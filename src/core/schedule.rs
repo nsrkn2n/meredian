@@ -40,7 +40,10 @@ use crate::core::solar::{Location, SolarAngle, SolarError, SunTimes, solar_at};
 pub enum ScheduleKind {
     Auto,
     /// `on` is the fade START to Night; `off` is the fade START to Day (G-5).
-    Manual { on: NaiveTime, off: NaiveTime },
+    Manual {
+        on: NaiveTime,
+        off: NaiveTime,
+    },
 }
 
 /// The scheduler. One timer slot, one generation counter, one phase.
@@ -280,7 +283,10 @@ impl Schedule {
                             }
                             // Which side of TODAY's window we want depends on the phase
                             // we are actually in, not on the phase we last decided.
-                            let side = match self.phase { Phase::Day => set, Phase::Night => rise };
+                            let side = match self.phase {
+                                Phase::Day => set,
+                                Phase::Night => rise,
+                            };
                             if candidate.is_none() && side > now {
                                 // The date whose window SUPPLIED the deadline. Distinct
                                 // from `solar_today`'s date, which is the window `now`
@@ -324,11 +330,15 @@ impl Schedule {
             ScheduleKind::Manual { on, off } => {
                 // CORE-11/P-15: manual rules stay as `NaiveTime` and are RE-RESOLVED on
                 // every recompute, including every UTC-offset change.
-                let time = match self.phase { Phase::Night => on, Phase::Day => off };
+                let time = match self.phase {
+                    Phase::Night => on,
+                    Phase::Day => off,
+                };
                 for date in std::iter::once(local_date).chain(local_date.succ_opt()) {
                     let naive = date.and_time(time);
                     let resolution = resolve_local(naive, &offset, self.dst_policy);
-                    self.notices.extend(resolution.notices(time, self.dst_policy));
+                    self.notices
+                        .extend(resolution.notices(time, self.dst_policy));
                     let chosen = resolution.choose(self.dst_policy);
                     if chosen > now {
                         self.armed_from_local_date = Some(date);
@@ -357,7 +367,10 @@ impl Schedule {
             // Deadline moved (or appeared/disappeared): bump the generation.
             _ => {
                 self.generation = self.generation.next();
-                self.next = at.map(|at_utc| TransitionTimer { at_utc, generation: self.generation });
+                self.next = at.map(|at_utc| TransitionTimer {
+                    at_utc,
+                    generation: self.generation,
+                });
             }
         }
     }
@@ -431,19 +444,28 @@ mod tests {
     /// London, the mid-latitude golden site (`51.5074, -0.1278` — pinned exactly,
     /// because 1° of longitude is ≈ 4 minutes).
     fn london() -> Location {
-        Location { lat: 51.5074, lon: -0.1278 }
+        Location {
+            lat: 51.5074,
+            lon: -0.1278,
+        }
     }
 
     /// Tromsø, inside the Arctic Circle: the polar-night golden site
     /// (`69.65, 18.96`).
     fn tromso() -> Location {
-        Location { lat: 69.65, lon: 18.96 }
+        Location {
+            lat: 69.65,
+            lon: 18.96,
+        }
     }
 
     /// Sydney — southern hemisphere, and far enough east that its local date differs
     /// from UTC's for part of the day, so a location change genuinely moves deadlines.
     fn sydney() -> Location {
-        Location { lat: -33.8688, lon: 151.2093 }
+        Location {
+            lat: -33.8688,
+            lon: 151.2093,
+        }
     }
 
     fn base() -> DateTime<Utc> {
@@ -490,7 +512,9 @@ mod tests {
         s.set_location(london());
         s.recompute(RecomputeReason::Startup, base(), utc());
 
-        let t = s.transition().expect("a location plus a live schedule must arm something");
+        let t = s
+            .transition()
+            .expect("a location plus a live schedule must arm something");
         // Phase starts at Night, so the first deadline is the RISE.
         let golden_rise = base() + Duration::hours(8) + Duration::minutes(6); // 08:06 UTC
         assert!(
@@ -500,7 +524,11 @@ mod tests {
             t.at_utc,
             (t.at_utc - golden_rise).num_seconds()
         );
-        assert_eq!(s.snapshot().armed_at_utc, Some(t.at_utc), "the snapshot agrees with the slot");
+        assert_eq!(
+            s.snapshot().armed_at_utc,
+            Some(t.at_utc),
+            "the snapshot agrees with the slot"
+        );
         assert_eq!(
             s.snapshot().armed_from_local_date,
             Some(d(2025, 1, 1)),
@@ -512,7 +540,11 @@ mod tests {
             "arming over `None` bumps the generation from 0"
         );
         // The invariant itself: one `Option`, so two timers cannot be represented.
-        assert_eq!(s.next, Some(t), "the single slot holds exactly the intent `transition()` reports");
+        assert_eq!(
+            s.next,
+            Some(t),
+            "the single slot holds exactly the intent `transition()` reports"
+        );
     }
 
     /// CORE-11's "solar is absolute": a civil-offset change must NOT move a solar
@@ -539,7 +571,8 @@ mod tests {
             "CORE-11: solar instants are held as DateTime<Utc> and are never re-shifted"
         );
         assert_eq!(
-            before_timer.at_utc, after.armed_at_utc.expect("still armed"),
+            before_timer.at_utc,
+            after.armed_at_utc.expect("still armed"),
             "so the armed deadline is unchanged in UTC terms"
         );
         assert_eq!(
@@ -557,11 +590,19 @@ mod tests {
 
         s.recompute(RecomputeReason::Startup, base(), utc());
         let at_utc_offset = s.transition().expect("armed").at_utc;
-        assert_eq!(at_utc_offset, base() + Duration::hours(8), "08:00 at +00:00 is 08:00Z");
+        assert_eq!(
+            at_utc_offset,
+            base() + Duration::hours(8),
+            "08:00 at +00:00 is 08:00Z"
+        );
 
         s.recompute(RecomputeReason::OffsetChanged, base(), plus_one_hour());
         let at_plus_one = s.transition().expect("still armed").at_utc;
-        assert_eq!(at_plus_one, base() + Duration::hours(7), "08:00 at +01:00 is 07:00Z");
+        assert_eq!(
+            at_plus_one,
+            base() + Duration::hours(7),
+            "08:00 at +01:00 is 07:00Z"
+        );
 
         assert_eq!(
             at_utc_offset - at_plus_one,
@@ -570,7 +611,10 @@ mod tests {
         );
         assert_eq!(
             s.kind_check(),
-            ScheduleKind::Manual { on: hm(8, 0), off: hm(7, 0) },
+            ScheduleKind::Manual {
+                on: hm(8, 0),
+                off: hm(7, 0)
+            },
             "the RULE is unchanged; only its resolution moved"
         );
     }
@@ -585,7 +629,11 @@ mod tests {
     #[test]
     fn a_timer_armed_across_a_spring_forward_boundary_still_fires() {
         // 2025-03-30: the day London's clock jumps 01:00Z → 02:00 BST.
-        let start = NaiveDate::from_ymd_opt(2025, 3, 30).expect("valid").and_hms_opt(1, 0, 0).expect("valid").and_utc();
+        let start = NaiveDate::from_ymd_opt(2025, 3, 30)
+            .expect("valid")
+            .and_hms_opt(1, 0, 0)
+            .expect("valid")
+            .and_utc();
 
         let mut s = Schedule::unresolved();
         s.set_location(london());
@@ -594,7 +642,11 @@ mod tests {
         let gen_before = s.generation();
 
         // 30 minutes later the civil offset has become +01:00.
-        s.recompute(RecomputeReason::OffsetChanged, start + Duration::minutes(30), plus_one_hour());
+        s.recompute(
+            RecomputeReason::OffsetChanged,
+            start + Duration::minutes(30),
+            plus_one_hour(),
+        );
         let after = s.transition().expect("still armed after the jump");
 
         assert_eq!(
@@ -602,10 +654,15 @@ mod tests {
             "the armed instant is absolute; the clock moving an hour cannot move it"
         );
         assert_eq!(
-            gen_before, s.generation(),
+            gen_before,
+            s.generation(),
             "so the deadline did not move and the in-flight callback is still honoured"
         );
-        assert_eq!(after.generation, s.generation(), "the timer's own generation is current");
+        assert_eq!(
+            after.generation,
+            s.generation(),
+            "the timer's own generation is current"
+        );
     }
 
     /// The stale-callback guard's data half: moving the deadline invalidates the OLD
@@ -626,9 +683,19 @@ mod tests {
         s.recompute(RecomputeReason::LocationAccepted, base(), utc());
         let current = s.transition().expect("re-armed");
 
-        assert_ne!(gen_before, s.generation(), "moving the deadline MUST bump the generation");
-        assert_ne!(stale, current, "so the old TransitionTimer no longer equals the current one");
-        assert_ne!(stale.at_utc, current.at_utc, "and it points at a different instant");
+        assert_ne!(
+            gen_before,
+            s.generation(),
+            "moving the deadline MUST bump the generation"
+        );
+        assert_ne!(
+            stale, current,
+            "so the old TransitionTimer no longer equals the current one"
+        );
+        assert_ne!(
+            stale.at_utc, current.at_utc,
+            "and it points at a different instant"
+        );
         assert_eq!(
             current.generation,
             s.generation(),
@@ -643,30 +710,50 @@ mod tests {
     /// and "a location has been accepted", which is the other way `next` is `None`.
     #[test]
     fn local_day_rollover_recomputes() {
-        let polar_noon = d(2025, 12, 21).and_hms_opt(12, 0, 0).expect("valid").and_utc();
+        let polar_noon = d(2025, 12, 21)
+            .and_hms_opt(12, 0, 0)
+            .expect("valid")
+            .and_utc();
         let mut s = Schedule::unresolved();
         s.set_location(tromso());
         s.recompute(RecomputeReason::Startup, polar_noon, utc());
-assert!(s.transition().is_none(), "polar night arms nothing");
-        assert_eq!(s.snapshot().armed_from_local_date, None, "and nothing is armed from a date");
+        assert!(s.transition().is_none(), "polar night arms nothing");
+        assert_eq!(
+            s.snapshot().armed_from_local_date,
+            None,
+            "and nothing is armed from a date"
+        );
 
         // 2025-12-22T00:30Z is the next local day, and the sun is still down in Tromsø —
         // so the recompute honestly finds nothing again rather than inventing a deadline.
         assert!(
             s.refresh_on_local_day_rollover(
-                d(2025, 12, 22).and_hms_opt(0, 30, 0).expect("valid").and_utc(),
+                d(2025, 12, 22)
+                    .and_hms_opt(0, 30, 0)
+                    .expect("valid")
+                    .and_utc(),
                 utc()
             ),
             "the local day moved on, so a recompute happens"
         );
-        assert!(s.transition().is_none(), "and a still-polar date produces NO timer");
+        assert!(
+            s.transition().is_none(),
+            "and a still-polar date produces NO timer"
+        );
         let notices = s.take_notices();
         assert!(
-            notices.iter().any(|n| matches!(n, Notice::ScheduleRecomputed { reason: RecomputeReason::LocalDayRollover })),
+            notices.iter().any(|n| matches!(
+                n,
+                Notice::ScheduleRecomputed {
+                    reason: RecomputeReason::LocalDayRollover
+                }
+            )),
             "CORE-12(b) names its own trigger in the notices; got {notices:?}"
         );
         assert!(
-            notices.contains(&Notice::PolarNight { date: d(2025, 12, 22) }),
+            notices.contains(&Notice::PolarNight {
+                date: d(2025, 12, 22)
+            }),
             "and the NEW day's polar status is named too, so a site that stays dark is \
              reported every day rather than going quiet; got {notices:?}"
         );
@@ -682,13 +769,22 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         s.set_location(tromso());
         s.recompute(
             RecomputeReason::Startup,
-            d(2025, 12, 21).and_hms_opt(12, 0, 0).expect("valid").and_utc(),
+            d(2025, 12, 21)
+                .and_hms_opt(12, 0, 0)
+                .expect("valid")
+                .and_utc(),
             utc(),
         );
-        assert!(s.transition().is_none(), "sanity: polar night has nothing armed");
+        assert!(
+            s.transition().is_none(),
+            "sanity: polar night has nothing armed"
+        );
 
         s.set_location(london());
-        assert!(s.refresh_on_local_day_rollover(at(0), utc()), "the local day moved on");
+        assert!(
+            s.refresh_on_local_day_rollover(at(0), utc()),
+            "the local day moved on"
+        );
         let t = s.transition().expect("a fresh timer IS armed");
         assert_eq!(s.snapshot().armed_from_local_date, Some(d(2025, 1, 1)));
         assert!(t.at_utc > at(0), "and it is in the future");
@@ -705,7 +801,11 @@ assert!(s.transition().is_none(), "polar night arms nothing");
     fn local_day_rollover_does_not_recompute_when_the_armed_deadline_is_for_the_new_day() {
         let mut s = Schedule::unresolved();
         s.set_location(london());
-        s.recompute(RecomputeReason::Startup, base() + Duration::hours(22), utc());
+        s.recompute(
+            RecomputeReason::Startup,
+            base() + Duration::hours(22),
+            utc(),
+        );
         let armed = s.transition().expect("armed");
         assert_eq!(
             s.snapshot().armed_from_local_date,
@@ -720,7 +820,11 @@ assert!(s.transition().is_none(), "polar night arms nothing");
             "midnight of the day the timer was armed for changes nothing"
         );
         assert_eq!(s.generation(), gen_at_arm, "so the generation is untouched");
-        assert_eq!(s.transition(), Some(armed), "and the very same timer is still armed");
+        assert_eq!(
+            s.transition(),
+            Some(armed),
+            "and the very same timer is still armed"
+        );
         assert!(s.take_notices().is_empty(), "and no recompute is announced");
     }
 
@@ -735,7 +839,11 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         let mut s = Schedule::unresolved();
         s.set_location(london());
         // Noon on day N: we are in the Day half, so the deadline is tonight's sunset.
-        s.recompute(RecomputeReason::Startup, base() + Duration::hours(12), utc());
+        s.recompute(
+            RecomputeReason::Startup,
+            base() + Duration::hours(12),
+            utc(),
+        );
         s.transition().expect("armed for tonight's sunset");
         assert_eq!(s.snapshot().armed_from_local_date, Some(d(2025, 1, 1)));
         assert_eq!(s.phase(), Phase::Day);
@@ -743,16 +851,30 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         let _ = s.take_notices();
 
         // Midnight: the sunset callback never arrived.
-        assert!(s.refresh_on_local_day_rollover(at(1), utc()), "the day moved on, so rebuild");
+        assert!(
+            s.refresh_on_local_day_rollover(at(1), utc()),
+            "the day moved on, so rebuild"
+        );
 
         let fresh = s.transition().expect("a new deadline is armed");
-        assert!(fresh.at_utc > at(1), "and it is in the FUTURE, never the one just passed");
+        assert!(
+            fresh.at_utc > at(1),
+            "and it is in the FUTURE, never the one just passed"
+        );
         assert_ne!(
             fresh.generation, gen_dead,
             "so the dead timer's callback is stale and cannot advance the schedule"
         );
-        assert_eq!(fresh.generation, s.generation(), "and the live timer is current");
-        assert_eq!(s.phase(), Phase::Night, "00:01 is Night, and the phase is re-derived");
+        assert_eq!(
+            fresh.generation,
+            s.generation(),
+            "and the live timer is current"
+        );
+        assert_eq!(
+            s.phase(),
+            Phase::Night,
+            "00:01 is Night, and the phase is re-derived"
+        );
     }
 
     /// Judgement call 5, made visible. CONTEXT says a recompute "that moves the deadline"
@@ -768,8 +890,16 @@ assert!(s.transition().is_none(), "polar night arms nothing");
 
         // Same instant, same offset, different REASON: the deadline is identical.
         s.recompute(RecomputeReason::LocationAccepted, base(), utc());
-        assert_eq!(s.generation(), gen_at_arm, "an unmoved deadline keeps its generation");
-        assert_eq!(s.transition(), Some(first), "and the very same timer is still armed");
+        assert_eq!(
+            s.generation(),
+            gen_at_arm,
+            "an unmoved deadline keeps its generation"
+        );
+        assert_eq!(
+            s.transition(),
+            Some(first),
+            "and the very same timer is still armed"
+        );
 
         // Contrast: clearing the deadline DOES bump it, because the adapter has to be
         // told to cancel its slot and a late callback must not resurrect it.
@@ -777,7 +907,11 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         cleared.set_location(tromso());
         cleared.recompute(RecomputeReason::Startup, at(360), utc()); // 2025-12-27, polar night
         assert!(cleared.transition().is_none());
-        assert_eq!(cleared.generation(), TimerGeneration(0), "None over None bumps nothing");
+        assert_eq!(
+            cleared.generation(),
+            TimerGeneration(0),
+            "None over None bumps nothing"
+        );
     }
 
     /// The provisional v0.1 polar policy, on the real polar-night golden site: the whole
@@ -799,11 +933,17 @@ assert!(s.transition().is_none(), "polar night arms nothing");
             s.transition().is_none(),
             "polar night arms NO timer: there is no instant to transition at"
         );
-        assert_eq!(s.snapshot().solar_today, None, "and no solar window is stored");
+        assert_eq!(
+            s.snapshot().solar_today,
+            None,
+            "and no solar window is stored"
+        );
         assert_eq!(s.phase(), Phase::Night, "the whole day is Night");
         let notices = s.take_notices();
         assert!(
-            notices.iter().any(|n| matches!(n, Notice::PolarNight { date } if *date == d(2025, 12, 21))),
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::PolarNight { date } if *date == d(2025, 12, 21))),
             "and the date is NAMED rather than silently treated as 'no data'; got {notices:?}"
         );
     }
@@ -820,7 +960,11 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         s.set_manual(hm(20, 0), hm(7, 0));
 
         // Noon: we are in the Night half, so the next deadline is `on` = 20:00 today.
-        s.recompute(RecomputeReason::Startup, base() + Duration::hours(12), utc());
+        s.recompute(
+            RecomputeReason::Startup,
+            base() + Duration::hours(12),
+            utc(),
+        );
         let first = s.transition().expect("armed at on");
         assert_eq!(
             first.at_utc,
@@ -837,7 +981,10 @@ assert!(s.transition().is_none(), "polar night arms nothing");
             base() + Duration::days(1) + Duration::hours(7),
             "off resolves to TOMORROW 07:00, which is what wrapping midnight means"
         );
-        assert!(second.at_utc > first.at_utc, "and the deadline moved FORWARD, never into the past");
+        assert!(
+            second.at_utc > first.at_utc,
+            "and the deadline moved FORWARD, never into the past"
+        );
 
         // `on == off` is deliberately not policed here.
         let mut degenerate = Schedule::unresolved();
@@ -856,9 +1003,17 @@ assert!(s.transition().is_none(), "polar night arms nothing");
     fn unresolved_arms_nothing_and_starts_at_night() {
         let s = Schedule::unresolved();
         assert_eq!(s.transition(), None, "no location means no deadline");
-        assert_eq!(s.phase(), Phase::Night, "and no knowledge means Night, not Day");
+        assert_eq!(
+            s.phase(),
+            Phase::Night,
+            "and no knowledge means Night, not Day"
+        );
         assert_eq!(s.generation(), TimerGeneration(0));
-        assert_eq!(s.snapshot().kind, ScheduleKind::Auto, "Auto is the default mode");
+        assert_eq!(
+            s.snapshot().kind,
+            ScheduleKind::Auto,
+            "Auto is the default mode"
+        );
 
         // `phase_at` with no solar window falls back to the stored phase, which is what
         // a MANUAL schedule always does.
@@ -903,13 +1058,20 @@ assert!(s.transition().is_none(), "polar night arms nothing");
 
         s.advance(set, utc()); // sunset -> Night, armed for TOMORROW's sunrise
         let tomorrow = s.transition().expect("armed for tomorrow").at_utc;
-        assert!(tomorrow > set, "and the next deadline is tomorrow's sunrise");
+        assert!(
+            tomorrow > set,
+            "and the next deadline is tomorrow's sunrise"
+        );
 
         // 20:00 tonight: the schedule's stored phase is Night and the computed one agrees,
         // even though the stored window is tomorrow's.
         let evening = base() + Duration::hours(20);
         assert_eq!(s.phase(), Phase::Night);
-        assert_eq!(s.phase_at(evening), Phase::Night, "20:00 after a 16:01 sunset is Night");
+        assert_eq!(
+            s.phase_at(evening),
+            Phase::Night,
+            "20:00 after a 16:01 sunset is Night"
+        );
 
         // And at 12:00 the stored phase is Day, so the computed one must be Day too -
         // which it can only be if the window being judged against is TODAY's.
@@ -920,7 +1082,11 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         s2.advance(rise2, utc());
         let noon = base() + Duration::hours(12);
         assert!(noon > rise2, "12:00 is after the sunrise");
-        assert_eq!(s2.phase_at(noon), Phase::Day, "12:00 between rise and set is Day");
+        assert_eq!(
+            s2.phase_at(noon),
+            Phase::Day,
+            "12:00 between rise and set is Day"
+        );
         assert_eq!(s2.phase(), Phase::Day);
     }
 
@@ -939,10 +1105,16 @@ assert!(s.transition().is_none(), "polar night arms nothing");
         let evening = base() + Duration::hours(20);
         s.recompute(RecomputeReason::WakeSkew, evening, utc());
         let t = s.transition().expect("re-armed");
-        assert!(t.at_utc > evening, "the new deadline is in the FUTURE, never the one just passed");
+        assert!(
+            t.at_utc > evening,
+            "the new deadline is in the FUTURE, never the one just passed"
+        );
         // And the phase was re-derived from today's window, so it says Night.
-        assert_eq!(s.phase(), Phase::Night, "20:00 after a 16:01 sunset is Night, whatever we last decided");
+        assert_eq!(
+            s.phase(),
+            Phase::Night,
+            "20:00 after a 16:01 sunset is Night, whatever we last decided"
+        );
         assert_eq!(s.phase_at(evening), Phase::Night);
     }
-
 }

@@ -71,7 +71,10 @@ pub const KDE_CONFLICT_TOOL: &str = "KDE Night Light";
 pub enum ConflictState {
     /// A competing tool is ACTIVE on this surface. `tool` is the human name
     /// ("GNOME Night Light"), `token` the machine token ("gnome-night-light-active").
-    Active { tool: &'static str, token: &'static str },
+    Active {
+        tool: &'static str,
+        token: &'static str,
+    },
     /// Looked, and nothing else owns the surface.
     Inactive,
     /// Could not look (bus unreachable, property missing, service absent, build
@@ -389,14 +392,25 @@ mod tests {
 
         assert_eq!(
             state,
-            ConflictState::Active { tool: GNOME_CONFLICT_TOOL, token: GNOME_CONFLICT_TOKEN }
+            ConflictState::Active {
+                tool: GNOME_CONFLICT_TOOL,
+                token: GNOME_CONFLICT_TOKEN
+            }
         );
         assert!(state.is_active());
         assert_eq!(state.token(), Some(GNOME_CONFLICT_TOKEN));
 
-        let note = state.report_note().expect("an active conflict must be reported");
-        assert!(note.contains(GNOME_CONFLICT_TOOL), "the note must NAME the tool: {note}");
-        assert!(note.contains(GNOME_CONFLICT_TOKEN), "the note must carry the token: {note}");
+        let note = state
+            .report_note()
+            .expect("an active conflict must be reported");
+        assert!(
+            note.contains(GNOME_CONFLICT_TOOL),
+            "the note must NAME the tool: {note}"
+        );
+        assert!(
+            note.contains(GNOME_CONFLICT_TOKEN),
+            "the note must carry the token: {note}"
+        );
         assert!(
             note.contains("disable the desktop environment's night light"),
             "the note must tell the user WHAT to turn off: {note}"
@@ -423,7 +437,10 @@ mod tests {
 
         match &state {
             ConflictState::Unknown { reason } => {
-                assert!(reason.contains("unreachable"), "the reason must be carried: {reason}")
+                assert!(
+                    reason.contains("unreachable"),
+                    "the reason must be carried: {reason}"
+                )
             }
             other => panic!("an error must be Unknown, never {other:?}"),
         }
@@ -448,7 +465,10 @@ mod tests {
 
         assert_eq!(
             state,
-            ConflictState::Active { tool: KDE_CONFLICT_TOOL, token: KDE_CONFLICT_TOKEN }
+            ConflictState::Active {
+                tool: KDE_CONFLICT_TOOL,
+                token: KDE_CONFLICT_TOKEN
+            }
         );
         let recorded = calls(&rx);
         assert_eq!(
@@ -466,7 +486,10 @@ mod tests {
     #[test]
     fn kde_false_is_inactive_and_kde_error_is_unknown() {
         let (fake, _rx) = FakeRead::scripted(Ok(false));
-        assert_eq!(read_conflict_with(CompositorKind::Kde, &fake), ConflictState::Inactive);
+        assert_eq!(
+            read_conflict_with(CompositorKind::Kde, &fake),
+            ConflictState::Inactive
+        );
 
         let (fake, _rx) = FakeRead::scripted(Err("org.kde.KWin is not running".into()));
         let state = read_conflict_with(CompositorKind::Kde, &fake);
@@ -490,14 +513,26 @@ mod tests {
             "Hyprland's conflict arrives as BackendEvent::Conflict through the adapter, \
              never through a D-Bus read"
         );
-        assert_eq!(calls(&rx).len(), 0, "the Hyprland arm must not touch the bus at all");
+        assert_eq!(
+            calls(&rx).len(),
+            0,
+            "the Hyprland arm must not touch the bus at all"
+        );
     }
 
     #[test]
     fn sway_wlroots_and_unknown_are_inactive_and_never_read() {
-        for kind in [CompositorKind::Sway, CompositorKind::Wlroots, CompositorKind::Unknown] {
+        for kind in [
+            CompositorKind::Sway,
+            CompositorKind::Wlroots,
+            CompositorKind::Unknown,
+        ] {
             let (fake, rx) = FakeRead::scripted(Ok(true));
-            assert_eq!(read_conflict_with(kind, &fake), ConflictState::Inactive, "{kind:?}");
+            assert_eq!(
+                read_conflict_with(kind, &fake),
+                ConflictState::Inactive,
+                "{kind:?}"
+            );
             assert_eq!(calls(&rx).len(), 0, "{kind:?} must not read any bus");
         }
     }
@@ -521,8 +556,15 @@ mod tests {
             ConflictState::Inactive,
             "meredian writes nothing on X11 (Q-15), so there is no surface here to fight over"
         );
-        assert_eq!(calls(&rx).len(), 0, "the X11 arm must not touch the bus at all");
-        assert!(state.report_note().is_none(), "and an inactive surface has nothing to report");
+        assert_eq!(
+            calls(&rx).len(),
+            0,
+            "the X11 arm must not touch the bus at all"
+        );
+        assert!(
+            state.report_note().is_none(),
+            "and an inactive surface has nothing to report"
+        );
 
         // The half that makes this arm honest: a GNOME session on X11 is still GNOME, because the
         // hint is the only signal that can name the DE — and `detect()`'s kind is X11 there.
@@ -539,9 +581,21 @@ mod tests {
     fn surface_kind_prefers_the_hint_but_never_overrides_hyprland() {
         use CompositorKind::{Gnome, Hyprland, Kde, Sway, Unknown};
 
-        assert_eq!(surface_kind(Unknown, Some(Gnome)), Gnome, "a GNOME session's kind is Unknown");
-        assert_eq!(surface_kind(Unknown, Some(Kde)), Kde, "a KDE session's kind is Unknown");
-        assert_eq!(surface_kind(Unknown, None), Unknown, "no hint and no probe answer: Unknown");
+        assert_eq!(
+            surface_kind(Unknown, Some(Gnome)),
+            Gnome,
+            "a GNOME session's kind is Unknown"
+        );
+        assert_eq!(
+            surface_kind(Unknown, Some(Kde)),
+            Kde,
+            "a KDE session's kind is Unknown"
+        );
+        assert_eq!(
+            surface_kind(Unknown, None),
+            Unknown,
+            "no hint and no probe answer: Unknown"
+        );
         assert_eq!(surface_kind(Unknown, Some(Sway)), Sway);
         assert_eq!(
             surface_kind(Hyprland, Some(Gnome)),

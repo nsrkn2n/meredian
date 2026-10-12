@@ -34,17 +34,17 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration as StdDuration;
 
 use calloop::channel as cchan;
 use chrono::{Duration, FixedOffset, NaiveTime, TimeZone, Utc};
 
 use meredian::adapters::fake::FakeBackend;
+use meredian::control::{Override, Verb};
 use meredian::core::engine::{Engine, TimeSample};
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
-use meredian::control::{Override, Verb};
 use meredian::daemon::{self, AppState, CoreMsg};
 
 const BUSCTL: &str = "busctl";
@@ -83,7 +83,10 @@ impl PrivateBus {
             .spawn()?;
         let mut line = String::new();
         BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
-        Ok(Self { child, address: line.trim().to_string() })
+        Ok(Self {
+            child,
+            address: line.trim().to_string(),
+        })
     }
 }
 
@@ -97,7 +100,10 @@ impl Drop for PrivateBus {
 /// 🔴 THE MISSING-TOOL GUARD: SKIP loudly rather than fail for an environmental reason.
 fn private_bus(test: &str) -> Option<PrivateBus> {
     for tool in ["dbus-daemon", BUSCTL] {
-        let found = Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().ok()?;
+        let found = Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .ok()?;
         if !found.status.success() {
             eprintln!("SKIP {test}: no `{tool}` on PATH — missing tool, not a code failure.");
             return None;
@@ -158,7 +164,10 @@ fn core_config() -> CoreConfig {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 10, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 10,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -173,14 +182,25 @@ fn core_config() -> CoreConfig {
 /// recorded when the fade began, so a test built on the wall clock would depend on how long the
 /// monitor took to attach — which is exactly the flake this file must not have.
 fn anchor() -> TimeSample {
-    let utc = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).single().expect("a valid civil instant");
-    TimeSample { utc_now: utc, offset: offset(), monotonic_elapsed: None }
+    let utc = Utc
+        .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+        .single()
+        .expect("a valid civil instant");
+    TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 /// The same anchor, `by` later. Mirrors `tests/control_thread.rs`'s helper, which cannot be shared
 /// across crates for the reason the module comment gives.
 fn at(by: Duration) -> TimeSample {
-    TimeSample { utc_now: anchor().utc_now + by, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: anchor().utc_now + by,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 /// 🔴 SAMPLE TIME IS COMPRESSED, AND THIS IS THE WHOLE ANTI-FLAKE STORY.
@@ -204,7 +224,10 @@ const PUMP_REAL_PERIOD: StdDuration = StdDuration::from_millis(5);
 const SETTLE: StdDuration = StdDuration::from_millis(1500);
 
 struct Served {
-    #[allow(dead_code, reason = "held for its Drop: releases org.meredian.Meredian")]
+    #[allow(
+        dead_code,
+        reason = "held for its Drop: releases org.meredian.Meredian"
+    )]
     connection: zbus::blocking::Connection,
     tx: cchan::Sender<CoreMsg>,
     /// 🔴 THE SHARED SAMPLE CLOCK. The pump advances it and the test reads it, so a fade started at
@@ -273,10 +296,17 @@ fn serve_on(address: &str) -> Served {
         }
     });
 
-    let connection = daemon::serve_control_plane_at(tx.clone(), offset(), address)
-        .expect("🔴 a freshly spawned private bus must be connectable. `None` means the seam is \
-                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.");
-    Served { connection, tx, now_ms, _pump: pump, _loop_thread: loop_thread }
+    let connection = daemon::serve_control_plane_at(tx.clone(), offset(), address).expect(
+        "🔴 a freshly spawned private bus must be connectable. `None` means the seam is \
+                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.",
+    );
+    Served {
+        connection,
+        tx,
+        now_ms,
+        _pump: pump,
+        _loop_thread: loop_thread,
+    }
 }
 
 /// Override the loop's state over the real inward channel, so the fade test drives the SAME path a
@@ -286,9 +316,15 @@ fn set_override(served: &Served, verb: Verb, arg: Option<bool>) -> Override {
     let observed = at(Duration::milliseconds(served.now_ms.load(Ordering::SeqCst)));
     served
         .tx
-        .send(CoreMsg::SetOverride { verb, arg, observed, reply })
+        .send(CoreMsg::SetOverride {
+            verb,
+            arg,
+            observed,
+            reply,
+        })
         .expect("the loop must accept an override");
-    rx.recv_timeout(StdDuration::from_secs(2)).expect("the loop must answer an override")
+    rx.recv_timeout(StdDuration::from_secs(2))
+        .expect("the loop must answer an override")
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +354,10 @@ impl Monitor {
 /// EMITTED rather than what was intended. An in-process proxy could be satisfied by a mocked
 /// emitter; this cannot.
 fn captured(address: &str, action: impl FnOnce()) -> String {
-    let monitor = Monitor::start(address).expect("🔴 `busctl monitor` must be runnable — the \
-                                                    SKIP guard proves the tool exists first");
+    let monitor = Monitor::start(address).expect(
+        "🔴 `busctl monitor` must be runnable — the \
+                                                    SKIP guard proves the tool exists first",
+    );
     std::thread::sleep(ATTACH_SETTLE);
     action();
     std::thread::sleep(DRAIN_SETTLE);
@@ -404,7 +442,12 @@ fn settle() {
     std::thread::sleep(SETTLE);
 }
 
-fn busctl_call(address: &str, member: &str, signature: &str, argument: &str) -> std::process::Output {
+fn busctl_call(
+    address: &str,
+    member: &str,
+    signature: &str,
+    argument: &str,
+) -> std::process::Output {
     Command::new(BUSCTL)
         .args([
             "--address",
@@ -545,7 +588,8 @@ fn an_override_that_changes_nothing_broadcasts_nothing() {
 /// here, so the "exactly two" assertion is a real bound and not a tautology.
 #[test]
 fn state_changed_is_broadcast_once_at_fade_start_and_once_at_fade_end() {
-    let Some(bus) = private_bus("state_changed_is_broadcast_once_at_fade_start_and_once_at_fade_end")
+    let Some(bus) =
+        private_bus("state_changed_is_broadcast_once_at_fade_start_and_once_at_fade_end")
     else {
         return;
     };
@@ -561,7 +605,8 @@ fn state_changed_is_broadcast_once_at_fade_start_and_once_at_fade_end() {
         // and then keeps ticking, which is exactly the "a settled fade stays quiet" check.
         let landed = set_override(&_served, Verb::Off, None);
         assert_eq!(
-            landed, Override::OffForNow,
+            landed,
+            Override::OffForNow,
             "🔴 the setup `off` must land on off-for-now, or this is measuring a different transition"
         );
     });
@@ -661,7 +706,8 @@ fn an_idle_daemon_broadcasts_no_fade_boundary() {
 /// `properties_changed_is_broadcast_when_the_override_really_changes`, which reads the bus.
 #[test]
 fn the_interface_declares_state_changed_under_its_correct_name_and_signature() {
-    let Some(bus) = private_bus("the_interface_declares_state_changed_under_its_correct_name_and_signature")
+    let Some(bus) =
+        private_bus("the_interface_declares_state_changed_under_its_correct_name_and_signature")
     else {
         return;
     };
@@ -679,7 +725,10 @@ fn the_interface_declares_state_changed_under_its_correct_name_and_signature() {
         ])
         .output()
         .expect("busctl must be runnable");
-    assert!(out.status.success(), "🔴 introspection must succeed on a served interface");
+    assert!(
+        out.status.success(),
+        "🔴 introspection must succeed on a served interface"
+    );
     let listing = String::from_utf8_lossy(&out.stdout).to_string();
 
     // 🔴 `.StateChanged signal bd` — the SIGNATURE is pinned alongside the name, because a signal
@@ -724,9 +773,7 @@ fn the_interface_declares_state_changed_under_its_correct_name_and_signature() {
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             match (f.first(), f.get(1)) {
-                (Some(name), Some(kind)) if *kind == "signal" => {
-                    Some(name.trim_start_matches('.'))
-                }
+                (Some(name), Some(kind)) if *kind == "signal" => Some(name.trim_start_matches('.')),
                 _ => None,
             }
         })

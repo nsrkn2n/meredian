@@ -46,7 +46,10 @@ impl FakeTopology {
         for member in members {
             groups.insert((*member).to_string(), source.to_string());
         }
-        Self { groups, reported: true }
+        Self {
+            groups,
+            reported: true,
+        }
     }
 
     /// Two independent clone groups in one topology, so a multi-monitor configuration can be
@@ -59,14 +62,20 @@ impl FakeTopology {
                 map.insert((*member).to_string(), (*source).to_string());
             }
         }
-        Self { groups: map, reported: true }
+        Self {
+            groups: map,
+            reported: true,
+        }
     }
 
     /// A source that COULD NOT LOOK: no groups, and an availability that says so. This is the
     /// state a host without `hyprctl` reaches, and the one that must be distinguishable from a
     /// source that looked and found nothing.
     pub fn absent() -> Self {
-        Self { groups: BTreeMap::new(), reported: false }
+        Self {
+            groups: BTreeMap::new(),
+            reported: false,
+        }
     }
 
     /// The map, for a witness that wants to inspect it rather than ask the trait.
@@ -84,7 +93,9 @@ impl OutputTopology for FakeTopology {
         if self.reported {
             Availability::Reported
         } else {
-            Availability::Absent { reason: "the fixture's source could not look".to_string() }
+            Availability::Absent {
+                reason: "the fixture's source could not look".to_string(),
+            }
         }
     }
 }
@@ -123,7 +134,10 @@ pub fn cloning(
     quality: SelectorQuality,
     mirror_of: Option<&str>,
 ) -> OutputInfo {
-    OutputInfo { mirror_of: mirror_of.map(str::to_string), ..output(registry_name, output_name, description, quality) }
+    OutputInfo {
+        mirror_of: mirror_of.map(str::to_string),
+        ..output(registry_name, output_name, description, quality)
+    }
 }
 
 /// 🔴 **THE MIRRORED PAIR THIS PHASE IS ABOUT.** `DP-1` and `DP-2` in group `DP-1`, BOTH
@@ -133,8 +147,20 @@ pub fn cloning(
 /// through.
 pub fn mirrored_pair() -> Vec<OutputInfo> {
     vec![
-        cloning(3, "DP-1", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
-        cloning(4, "DP-2", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
+        cloning(
+            3,
+            "DP-1",
+            "Dell AW3423DW",
+            SelectorQuality::Stable,
+            Some("DP-1"),
+        ),
+        cloning(
+            4,
+            "DP-2",
+            "Dell AW3423DW",
+            SelectorQuality::Stable,
+            Some("DP-1"),
+        ),
     ]
 }
 
@@ -151,9 +177,27 @@ pub fn three_live_outputs() -> Vec<OutputInfo> {
 /// A three-way mirror, for the case where more than two monitors share one CRTC.
 pub fn three_way_mirror() -> Vec<OutputInfo> {
     vec![
-        cloning(3, "DP-1", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
-        cloning(4, "DP-2", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
-        cloning(5, "DP-3", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
+        cloning(
+            3,
+            "DP-1",
+            "Dell AW3423DW",
+            SelectorQuality::Stable,
+            Some("DP-1"),
+        ),
+        cloning(
+            4,
+            "DP-2",
+            "Dell AW3423DW",
+            SelectorQuality::Stable,
+            Some("DP-1"),
+        ),
+        cloning(
+            5,
+            "DP-3",
+            "Dell AW3423DW",
+            SelectorQuality::Stable,
+            Some("DP-1"),
+        ),
     ]
 }
 

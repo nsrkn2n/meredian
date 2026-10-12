@@ -60,26 +60,30 @@ mod bus;
 
 use bus::*;
 
-use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::time::Duration as StdDuration;
 
 use meredian::location::{
-    AcquireError, BackoffSchedule, FIRST_FIX_TIMEOUT, Fix, FixSource,
+    AcquireError, BackoffSchedule, CLIENT_INTERFACE, FIRST_FIX_TIMEOUT, Fix, FixSource,
     GEOCLUE_BUS_ADDRESS_VAR, LOCATION_INTERFACE, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome,
-    CLIENT_INTERFACE, offer_path,
-    ServeSeams, default_gate_config, acquire_and_start, pump, read_location, serve_with,
+    ServeSeams, acquire_and_start, default_gate_config, offer_path, pump, read_location,
+    serve_with,
 };
 
 #[test]
 fn the_settled_sequence_sets_four_properties_in_order() {
-    let Some(fx) = Fixture::start("the_settled_sequence_sets_four_properties_in_order", false, Recipe::Default)
-    else {
+    let Some(fx) = Fixture::start(
+        "the_settled_sequence_sets_four_properties_in_order",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
 
-    let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds against the fake");
+    let acquired =
+        acquire_and_start(&conn).expect("the settled sequence succeeds against the fake");
 
     let journal = fx.sets.snapshot();
 
@@ -108,7 +112,10 @@ fn the_settled_sequence_sets_four_properties_in_order() {
     // F1: no `NewClient(desktop_id)`-shaped entry point anywhere in the module. 🔴 COMMENTS STRIPPED:
     // the module's own prose says "No `NewClient(desktop_id)` exists in GeoClue2", so a raw count
     // finds that sentence and fails a module that never invented the method.
-    let src = strip_comments(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs")));
+    let src = strip_comments(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/location.rs"
+    )));
     let needle = format!("New{}Client", "");
     assert_eq!(
         src.matches(&needle).count(),
@@ -129,7 +136,9 @@ fn the_settled_sequence_sets_four_properties_in_order() {
          stripping comments had also removed code, the check above would pass vacuously."
     );
     assert_eq!(
-        strip_comments(&format!("// {needle} in prose only\nfn f() {{}}\n")).matches(&needle).count(),
+        strip_comments(&format!("// {needle} in prose only\nfn f() {{}}\n"))
+            .matches(&needle)
+            .count(),
         0,
         "🔴 and the counterpart: prose alone must NOT satisfy it, which is the whole reason for \
          stripping"
@@ -148,8 +157,11 @@ fn the_settled_sequence_sets_four_properties_in_order() {
 /// journal would be empty.
 #[test]
 fn everything_after_get_client_uses_the_same_connection() {
-    let Some(fx) = Fixture::start("everything_after_get_client_uses_the_same_connection", false, Recipe::Default)
-    else {
+    let Some(fx) = Fixture::start(
+        "everything_after_get_client_uses_the_same_connection",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -180,19 +192,23 @@ fn everything_after_get_client_uses_the_same_connection() {
 #[test]
 fn subscribe_happens_before_start() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs"));
-    let body = extract_body(src, "pub fn acquire_and_start")
-        .expect("`acquire_and_start` has a body");
+    let body =
+        extract_body(src, "pub fn acquire_and_start").expect("`acquire_and_start` has a body");
 
     // 🔴 RUNTIME-ASSEMBLED. Neither needle may appear literally in `src/location.rs`'s prose.
     let receive = format!("receive_location{}", "_updated");
     let start = format!("client.{}()", "start");
 
     let receive_at = body.find(&receive).unwrap_or_else(|| {
-        panic!("the body must subscribe with `{receive}` — a client that starts before subscribing \
-                can miss the first fix permanently")
+        panic!(
+            "the body must subscribe with `{receive}` — a client that starts before subscribing \
+                can miss the first fix permanently"
+        )
     });
     let start_at = body.find(&start).unwrap_or_else(|| {
-        panic!("the body must call `client.start()` at all — LOCATION-1's settled sequence ends there")
+        panic!(
+            "the body must call `client.start()` at all — LOCATION-1's settled sequence ends there"
+        )
     });
     assert!(
         receive_at < start_at,
@@ -210,8 +226,12 @@ fn subscribe_happens_before_start() {
         // `&str`, so a cloned `String` would not type-check.
         &swapped
     });
-    let swapped_receive = swapped_body.find(&receive).expect("the synthetic string has the needle");
-    let swapped_start = swapped_body.find(&start).expect("the synthetic string has the other needle");
+    let swapped_receive = swapped_body
+        .find(&receive)
+        .expect("the synthetic string has the needle");
+    let swapped_start = swapped_body
+        .find(&start)
+        .expect("the synthetic string has the other needle");
     assert!(
         swapped_receive > swapped_start,
         "🔴 PLANTED POSITIVE: the SAME comparison must report the WRONG order on a swapped string. \
@@ -234,7 +254,10 @@ fn subscribe_happens_before_start() {
              crossed the bus. {why}"
         )
     });
-    assert_eq!(fix.lat, LATITUDE, "the signal crossed the bus and the reader read the served object");
+    assert_eq!(
+        fix.lat, LATITUDE,
+        "the signal crossed the bus and the reader read the served object"
+    );
 }
 
 /// 🔴 **LOCATION-1's ORDERING, PROVED BEHAVIOURALLY AND RACE-FREE — and this is the half that cannot
@@ -242,8 +265,11 @@ fn subscribe_happens_before_start() {
 /// came after `Start()`, this fix would never arrive.
 #[test]
 fn a_signal_emitted_right_after_acquisition_is_not_missed() {
-    let Some(fx) = Fixture::start("a_signal_emitted_right_after_acquisition_is_not_missed", false, Recipe::Default)
-    else {
+    let Some(fx) = Fixture::start(
+        "a_signal_emitted_right_after_acquisition_is_not_missed",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -258,7 +284,10 @@ fn a_signal_emitted_right_after_acquisition_is_not_missed() {
              Start. {why}"
         )
     });
-    assert_eq!(fix.lat, LATITUDE, "and it is the served object's latitude, not a default");
+    assert_eq!(
+        fix.lat, LATITUDE,
+        "and it is the served object's latitude, not a default"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +299,11 @@ fn a_signal_emitted_right_after_acquisition_is_not_missed() {
 /// explanation exists. Discarding it turns an actionable error into "something went wrong".
 #[test]
 fn a_denied_start_is_reported_with_the_error_s_own_words() {
-    let Some(fx) = Fixture::start("a_denied_start_is_reported_with_the_error_s_own_words", true, Recipe::Default)
-    else {
+    let Some(fx) = Fixture::start(
+        "a_denied_start_is_reported_with_the_error_s_own_words",
+        true,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -281,7 +313,8 @@ fn a_denied_start_is_reported_with_the_error_s_own_words() {
     // 🔴 THE PLANTED POSITIVE, and it is the OTHER HALF of this test's pair: the success variant's
     // fake — the same fake with `deny_start` false — produces `Ok`, so a classifier that ALWAYS
     // returned `StartDenied` fails here.
-    let Some(ok_fixture) = Fixture::start("the success half of the pair", false, Recipe::Default) else {
+    let Some(ok_fixture) = Fixture::start("the success half of the pair", false, Recipe::Default)
+    else {
         return;
     };
     let ok_conn = ok_fixture.client();
@@ -306,11 +339,7 @@ fn a_denied_start_is_reported_with_the_error_s_own_words() {
 
     assert!(!words.is_empty(), "the reported words must be non-empty");
 
-    let error_name = format!(
-        "{}Error.{}",
-        "org.freedesktop.DBus.",
-        "AccessDenied"
-    );
+    let error_name = format!("{}Error.{}", "org.freedesktop.DBus.", "AccessDenied");
     assert!(
         words.contains(&error_name),
         "🔴 F4/D5: the report must name the D-Bus error `{error_name}`. Got: {words:?}"
@@ -330,7 +359,11 @@ fn a_denied_start_is_reported_with_the_error_s_own_words() {
 /// has been emitted, `Location` is `/`, and nothing failed.
 #[test]
 fn a_started_client_with_no_fix_is_not_a_denial() {
-    let Some(fx) = Fixture::start("a_started_client_with_no_fix_is_not_a_denial", false, Recipe::Default) else {
+    let Some(fx) = Fixture::start(
+        "a_started_client_with_no_fix_is_not_a_denial",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -362,15 +395,21 @@ fn a_started_client_with_no_fix_is_not_a_denial() {
 /// [`LATITUDE`], so both alternatives are asserted **absent**.
 #[test]
 fn the_object_path_comes_from_the_signal_s_new_argument() {
-    let Some(fx) = Fixture::start("the_object_path_comes_from_the_signal_s_new_argument", false, Recipe::DefaultPlusAlt)
-    else {
+    let Some(fx) = Fixture::start(
+        "the_object_path_comes_from_the_signal_s_new_argument",
+        false,
+        Recipe::DefaultPlusAlt,
+    ) else {
         return;
     };
     let conn = fx.client();
     let acquired = acquire_and_start(&conn).expect("the settled sequence succeeds");
 
     // 🔴 The two objects carry DIFFERENT latitudes, so the assertion distinguishes them.
-    assert_ne!(ALT_LATITUDE, LATITUDE, "the two served objects must differ, or nothing is proved");
+    assert_ne!(
+        ALT_LATITUDE, LATITUDE,
+        "the two served objects must differ, or nothing is proved"
+    );
 
     fx.emit(NO_FIX, ALT_LOCATION_PATH);
 
@@ -386,8 +425,14 @@ fn the_object_path_comes_from_the_signal_s_new_argument() {
         "🔴 PLANTED POSITIVE: the arriving value must NOT be the default object's. Both are \
          asserted, so a reader that returned the default cannot pass."
     );
-    assert_eq!(fix.lon, ALT_LONGITUDE, "and the longitude came from the same object");
-    assert_eq!(fix.accuracy_m, ALT_ACCURACY_M, "and the accuracy, in metres");
+    assert_eq!(
+        fix.lon, ALT_LONGITUDE,
+        "and the longitude came from the same object"
+    );
+    assert_eq!(
+        fix.accuracy_m, ALT_ACCURACY_M,
+        "and the accuracy, in metres"
+    );
     assert_eq!(
         fix.timestamp, ALT_TIMESTAMP,
         "🔴 `tt` is two UNSIGNED 64-bit values, read through the D-Bus types rather than stringly"
@@ -398,8 +443,11 @@ fn the_object_path_comes_from_the_signal_s_new_argument() {
 /// another, reading `old` returns the wrong fix. This kills exactly that mistake.
 #[test]
 fn the_fix_is_read_from_the_new_path_and_not_the_old_one() {
-    let Some(fx) = Fixture::start("the_fix_is_read_from_the_new_path_and_not_the_old_one", false, Recipe::DefaultPlusAlt)
-    else {
+    let Some(fx) = Fixture::start(
+        "the_fix_is_read_from_the_new_path_and_not_the_old_one",
+        false,
+        Recipe::DefaultPlusAlt,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -432,7 +480,11 @@ fn the_fix_is_read_from_the_new_path_and_not_the_old_one() {
 /// Both needles are assembled at RUNTIME so this file's own source cannot satisfy its own check.
 #[test]
 fn nothing_is_read_from_the_slash_path() {
-    let Some(fx) = Fixture::start("nothing_is_read_from_the_slash_path", false, Recipe::Default) else {
+    let Some(fx) = Fixture::start(
+        "nothing_is_read_from_the_slash_path",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -475,8 +527,7 @@ fn nothing_is_read_from_the_slash_path() {
 #[test]
 fn exactly_one_get_all_call_lives_in_read_location() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs"));
-    let body = extract_body(src, "pub fn read_location")
-        .expect("`read_location` has a body");
+    let body = extract_body(src, "pub fn read_location").expect("`read_location` has a body");
 
     // 🔴 THE NEEDLE IS `get_all(` — AN OPENING PAREN, NOT `get_all()`. `Properties.GetAll` takes the
     // interface name, so the production call reads `props.get_all(iface)`; a needle of `get_all()`
@@ -536,8 +587,11 @@ fn exactly_one_get_all_call_lives_in_read_location() {
 /// would otherwise satisfy `dropped > 0`.
 #[test]
 fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
-    let Some(fx) = Fixture::start("a_full_path_queue_drops_instead_of_blocking_on_a_live_bus", false, Recipe::Default)
-    else {
+    let Some(fx) = Fixture::start(
+        "a_full_path_queue_drops_instead_of_blocking_on_a_live_bus",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
 
@@ -552,7 +606,10 @@ fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
             accepted += 1;
         }
     }
-    assert_eq!(accepted, PATH_QUEUE_CAPACITY, "🔴 PLANTED POSITIVE: the first {PATH_QUEUE_CAPACITY} paths must be ACCEPTED");
+    assert_eq!(
+        accepted, PATH_QUEUE_CAPACITY,
+        "🔴 PLANTED POSITIVE: the first {PATH_QUEUE_CAPACITY} paths must be ACCEPTED"
+    );
 
     // 🔴 **THE OVER-CAPACITY OFFERS RUN IN A *DETACHED* THREAD, SO A BLOCKING `offer_path` FAILS THIS
     // TEST INSTEAD OF HANGING THE GATE.** With `send` in place of `try_send` these five calls never
@@ -584,21 +641,36 @@ fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
             patience()
         )
     });
-    assert_eq!(refused, 5, "🔴 and the five past capacity must be REFUSED, not queued");
+    assert_eq!(
+        refused, 5,
+        "🔴 and the five past capacity must be REFUSED, not queued"
+    );
 
     // The pump drains what is there and stops on a DROPPED stop sender — the convention
     // `src/daemon.rs:660` uses.
     drop(path_tx);
     let (_stop_tx, stop_rx) = channel::<String>();
-    let report = pump(path_rx, &stop_rx, PUMP_POLL, |p| read_location(&conn, p), |_| {});
+    let report = pump(
+        path_rx,
+        &stop_rx,
+        PUMP_POLL,
+        |p| read_location(&conn, p),
+        |_| {},
+    );
 
-    assert_eq!(report.no_fix, 0, "the reader produced real fixes, so none is a 'no fix yet'");
+    assert_eq!(
+        report.no_fix, 0,
+        "the reader produced real fixes, so none is a 'no fix yet'"
+    );
     assert_eq!(
         report.fixes, PATH_QUEUE_CAPACITY,
         "🔴 PLANTED POSITIVE: the pump must have READ at least one fix against the real bus. A run \
          that dropped everything and read nothing satisfies `dropped > 0` on its own."
     );
-    assert_eq!(report.read_failures, 0, "every served path is readable, so no read failed");
+    assert_eq!(
+        report.read_failures, 0,
+        "every served path is readable, so no read failed"
+    );
     assert!(
         refused > 0,
         "🔴 D3: a full queue drops and COUNTS. Refusals were {refused}."
@@ -622,8 +694,11 @@ fn a_full_path_queue_drops_instead_of_blocking_on_a_live_bus() {
 /// pins the two-interface shape of LOCATION-1's sequence.
 #[test]
 fn the_introspection_xml_carries_the_five_geoclue_property_names() {
-    let Some(fx) = Fixture::start("the_introspection_xml_carries_the_five_geoclue_property_names", false, Recipe::Default)
-    else {
+    let Some(fx) = Fixture::start(
+        "the_introspection_xml_carries_the_five_geoclue_property_names",
+        false,
+        Recipe::Default,
+    ) else {
         return;
     };
     let conn = fx.client();
@@ -653,7 +728,13 @@ fn the_introspection_xml_carries_the_five_geoclue_property_names() {
         );
     }
 
-    for name in ["DesktopId", "RequestedAccuracyLevel", "DistanceThreshold", "TimeThreshold", "Location"] {
+    for name in [
+        "DesktopId",
+        "RequestedAccuracyLevel",
+        "DistanceThreshold",
+        "TimeThreshold",
+        "Location",
+    ] {
         assert!(
             xml.contains(&format!("\"{name}\"")),
             "🔴 the Client interface must expose the property `{name}` under exactly that wire name. \
@@ -688,7 +769,8 @@ fn the_manifest_keeps_tokio_out_of_the_zbus_feature_list() {
 
     // 🔴 THE PLANTED POSITIVE: the SAME check must reject a synthetic manifest that DOES carry the
     // feature. A checker that reads nothing passes vacuously.
-    let synthetic = format!("zbus = {{ version = \"5\", default-features = false, features = [{needle}] }}\n");
+    let synthetic =
+        format!("zbus = {{ version = \"5\", default-features = false, features = [{needle}] }}\n");
     let synthetic_line = synthetic
         .lines()
         .find(|line| line.trim_start().starts_with("zbus"))
@@ -719,17 +801,25 @@ fn the_geoclue_switch_does_not_move_the_control_plane() {
         "D7's switch is GeoClue-scoped"
     );
     assert_eq!(
-        meredian::control::client::BUS_ADDRESS_VAR, "DBUS_SESSION_BUS_ADDRESS",
+        meredian::control::client::BUS_ADDRESS_VAR,
+        "DBUS_SESSION_BUS_ADDRESS",
         "🔴 D7: the CONTROL PLANE's switch must be untouched. If it moved, `meredian toggle` would \
          probe a bus it was never told about and CONTROL-7's exit-70 taxonomy would start lying."
     );
     assert_ne!(
-        GEOCLUE_BUS_ADDRESS_VAR, meredian::control::client::BUS_ADDRESS_VAR,
+        GEOCLUE_BUS_ADDRESS_VAR,
+        meredian::control::client::BUS_ADDRESS_VAR,
         "🔴 the two switches must be DISTINCT variables — sharing one would make the override global."
     );
     // The interface constants the proxy declares, spelled the way the wire spells them.
-    assert_eq!(CLIENT_INTERFACE, "org.freedesktop.GeoClue2.Client", "the client interface name");
-    assert_eq!(LOCATION_INTERFACE, "org.freedesktop.GeoClue2.Location", "the location interface name");
+    assert_eq!(
+        CLIENT_INTERFACE, "org.freedesktop.GeoClue2.Client",
+        "the client interface name"
+    );
+    assert_eq!(
+        LOCATION_INTERFACE, "org.freedesktop.GeoClue2.Location",
+        "the location interface name"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +895,9 @@ fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
             gate_ceiling()
         );
         drop(stop_tx);
-        worker.join().expect("serve_with returns once its stop sender drops")
+        worker
+            .join()
+            .expect("serve_with returns once its stop sender drops")
     });
 
     let ServeOutcome::Stopped(report) = outcome else {
@@ -895,7 +987,9 @@ fn the_accepted_message_carries_the_fix_quality() {
             gate_ceiling()
         );
         drop(stop_tx);
-        worker.join().expect("serve_with returns once its stop sender drops")
+        worker
+            .join()
+            .expect("serve_with returns once its stop sender drops")
     });
 
     let ServeOutcome::Stopped(report) = outcome else {
@@ -908,7 +1002,9 @@ fn the_accepted_message_carries_the_fix_quality() {
     );
 
     match rx.try_recv() {
-        Ok(meredian::daemon::CoreMsg::LocationAccepted { location, quality, .. }) => {
+        Ok(meredian::daemon::CoreMsg::LocationAccepted {
+            location, quality, ..
+        }) => {
             assert_eq!(
                 quality.source,
                 FixSource::Geoclue,
@@ -932,7 +1028,10 @@ fn the_accepted_message_carries_the_fix_quality() {
                 location.lat, LATITUDE,
                 "and `Location` is still `{{ lat, lon }}` — `src/core/` is untouched"
             );
-            assert_eq!(location.lon, LONGITUDE, "and the longitude came from the same object");
+            assert_eq!(
+                location.lon, LONGITUDE,
+                "and the longitude came from the same object"
+            );
         }
         other => panic!(
             "🔴 a 3 km fix must be ACCEPTED and posted with its quality. Got: {:?}",
@@ -971,8 +1070,15 @@ fn a_denied_start_now_retries_with_backoff_instead_of_parking() {
     let schedule = fast_schedule();
     let (_cache_dir, cache_path) = scratch_cache();
 
-    let (worker, done_rx) =
-        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log, &cache_path);
+    let (worker, done_rx) = serve_in_background(
+        &fx,
+        inward,
+        stop_rx,
+        schedule,
+        FIRST_FIX_TIMEOUT,
+        &log,
+        &cache_path,
+    );
 
     // 🔴 THE RETRY HALF. 05-01's code answered exactly ONE `Start()` ever — parked after the
     // denial — so a count above one is the whole difference between advisory and retrying.
@@ -1015,7 +1121,9 @@ fn a_denied_start_now_retries_with_backoff_instead_of_parking() {
              there is nothing to summarise. Got: {other:?}"
         ),
     }
-    worker.join().expect("the worker returns once its stop sender drops");
+    worker
+        .join()
+        .expect("the worker returns once its stop sender drops");
 }
 
 /// 🔴 **F4's OTHER FAILURE CLASS, AND THE PLANNER'S DECISION RECORDED IN CODE.** `Start()`
@@ -1123,8 +1231,15 @@ fn stop_during_a_backoff_sleep_returns_immediately() {
         factor: 2,
     };
 
-    let (worker, done_rx) =
-        serve_in_background(&fx, inward, stop_rx, cap_sized, FIRST_FIX_TIMEOUT, &log, &cache_path);
+    let (worker, done_rx) = serve_in_background(
+        &fx,
+        inward,
+        stop_rx,
+        cap_sized,
+        FIRST_FIX_TIMEOUT,
+        &log,
+        &cache_path,
+    );
 
     // The advisory IS the witness that the sleep has begun: it is printed before the wait.
     assert!(
@@ -1241,8 +1356,15 @@ fn an_authorising_retry_clears_the_warned_flag() {
     fx.deny_next_start();
     let (inward, _rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
     let (stop_tx, stop_rx) = channel::<String>();
-    let (worker, done_rx) =
-        serve_in_background(&fx, inward, stop_rx, schedule, FIRST_FIX_TIMEOUT, &log, &cache_path);
+    let (worker, done_rx) = serve_in_background(
+        &fx,
+        inward,
+        stop_rx,
+        schedule,
+        FIRST_FIX_TIMEOUT,
+        &log,
+        &cache_path,
+    );
     assert!(
         wait_until(|| fx.starts() >= 4, gate_ceiling()),
         "🔴 run two's denial must also RETRY — the attempt journal counts runs, not processes"
@@ -1262,9 +1384,18 @@ fn an_authorising_retry_clears_the_warned_flag() {
     // still queued (nothing drained it), and a queued message is returned before the senders'
     // disconnection, so this distinguishes "one arrived" from "nothing arrived".
     match rx.try_recv() {
-        Ok(meredian::daemon::CoreMsg::LocationAccepted { location, quality, .. }) => {
-            assert_eq!(location.lat, LATITUDE, "and it is the served object's coordinates");
-            assert_eq!(quality.source, FixSource::Geoclue, "sourced from the live provider");
+        Ok(meredian::daemon::CoreMsg::LocationAccepted {
+            location, quality, ..
+        }) => {
+            assert_eq!(
+                location.lat, LATITUDE,
+                "and it is the served object's coordinates"
+            );
+            assert_eq!(
+                quality.source,
+                FixSource::Geoclue,
+                "sourced from the live provider"
+            );
         }
         other => panic!(
             "🔴 the accepted fix must have been posted inward in run one. Got: {}",

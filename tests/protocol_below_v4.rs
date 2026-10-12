@@ -35,11 +35,11 @@
 #![cfg(feature = "backend-hyprland")]
 
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output;
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch as CliDispatch, Proxy, QueueHandle};
@@ -48,7 +48,7 @@ use wayland_server::{Client, DataInit, Display, DisplayHandle, GlobalDispatch, N
 
 use meredian::adapters::hyprland::HyprlandBackend;
 use meredian::backend::{CtmBackend, OutputInfo, SelectorQuality};
-use meredian::outputs::{resolve_selector, Resolution};
+use meredian::outputs::{Resolution, resolve_selector};
 
 /// The server-side half of the CTM protocol, generated **here**.
 ///
@@ -62,7 +62,13 @@ use meredian::outputs::{resolve_selector, Resolution};
 /// clippy-clean by design and linting it would only move the noise.
 mod ctm {
     #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
-    #![allow(non_upper_case_globals, non_snake_case, unused_imports, missing_docs, clippy::all)]
+    #![allow(
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
 
     use wayland_server;
     use wayland_server::protocol::*;
@@ -186,11 +192,18 @@ struct Session {
 
 impl Session {
     fn start(manager_version: u32, wl_output_version: u32, output_count: usize) -> Self {
-        assert!(output_count >= 1, "a session with no outputs cannot be enumerated");
+        assert!(
+            output_count >= 1,
+            "a session with no outputs cannot be enumerated"
+        );
 
-        let mut display: Display<FixtureState> = Display::new().expect("Display::new (no compositor needed)");
+        let mut display: Display<FixtureState> =
+            Display::new().expect("Display::new (no compositor needed)");
         let mut handle = display.handle();
-        handle.create_global::<FixtureState, srv::HyprlandCtmControlManagerV1, ()>(manager_version, ());
+        handle.create_global::<FixtureState, srv::HyprlandCtmControlManagerV1, ()>(
+            manager_version,
+            (),
+        );
         for _ in 0..output_count {
             handle.create_global::<FixtureState, swl_output::WlOutput, u32>(
                 wl_output_version,
@@ -221,7 +234,11 @@ impl Session {
             })
             .expect("spawn the fixture thread");
 
-        Self { halt: Some(halt), stop, server: Some(server) }
+        Self {
+            halt: Some(halt),
+            stop,
+            server: Some(server),
+        }
     }
 
     /// The client end of the pair, for `Connection::from_socket`.
@@ -313,7 +330,8 @@ fn a_below_v4_session_produces_index_quality_and_resolves_only_by_registry_name(
     let mut session = Session::start(2, WL_OUTPUT_VERSION, 3);
     let conn = Connection::from_socket(session.client_socket()).expect("Connection::from_socket");
     // ── PART A: the wire, read by a client that has nothing to do with the adapter. ──────────
-    let (globals, mut queue) = registry_queue_init::<WireProbe>(&conn).expect("registry_queue_init");
+    let (globals, mut queue) =
+        registry_queue_init::<WireProbe>(&conn).expect("registry_queue_init");
     let advertised: Vec<(u32, u32)> = globals
         .contents()
         .clone_list()
@@ -321,7 +339,11 @@ fn a_below_v4_session_produces_index_quality_and_resolves_only_by_registry_name(
         .filter(|g| g.interface == "wl_output")
         .map(|g| (g.name, g.version))
         .collect();
-    assert_eq!(advertised.len(), 3, "the fixture advertises three wl_outputs");
+    assert_eq!(
+        advertised.len(),
+        3,
+        "the fixture advertises three wl_outputs"
+    );
     for (_name, version) in &advertised {
         assert_eq!(
             *version, WL_OUTPUT_VERSION,
@@ -331,19 +353,23 @@ fn a_below_v4_session_produces_index_quality_and_resolves_only_by_registry_name(
 
     let mut probe = WireProbe::default();
     for (name, _) in &advertised {
-        let proxy = globals.registry().bind::<wl_output::WlOutput, u32, WireProbe>(
-            *name,
-            WL_OUTPUT_VERSION,
-            &queue.handle(),
-            *name,
-        );
+        let proxy = globals
+            .registry()
+            .bind::<wl_output::WlOutput, u32, WireProbe>(
+                *name,
+                WL_OUTPUT_VERSION,
+                &queue.handle(),
+                *name,
+            );
         assert_eq!(
             proxy.version(),
             WL_OUTPUT_VERSION,
             "the bound WlOutput must report the advertised version"
         );
     }
-    queue.roundtrip(&mut probe).expect("roundtrip over the below-v4 session");
+    queue
+        .roundtrip(&mut probe)
+        .expect("roundtrip over the below-v4 session");
     assert!(
         probe.names.is_empty(),
         "name is since=4: it CANNOT arrive on a v3 session, and an event that cannot arrive is the \
@@ -357,9 +383,14 @@ fn a_below_v4_session_produces_index_quality_and_resolves_only_by_registry_name(
     drop(globals);
 
     // ── PART B: the PRODUCTION derivation, over the same socket. ─────────────────────────────
-    let backend = HyprlandBackend::from_connection(conn)
-        .expect("the fixture's v2 manager and three v3 outputs are enough to construct the adapter");
-    assert_eq!(backend.manager_version(), 2, "the adapter's own `2..=2` rule still applies");
+    let backend = HyprlandBackend::from_connection(conn).expect(
+        "the fixture's v2 manager and three v3 outputs are enough to construct the adapter",
+    );
+    assert_eq!(
+        backend.manager_version(),
+        2,
+        "the adapter's own `2..=2` rule still applies"
+    );
 
     let outputs: &[OutputInfo] = backend.outputs();
     assert_eq!(outputs.len(), 3);
@@ -410,7 +441,11 @@ fn a_below_v4_session_produces_index_quality_and_resolves_only_by_registry_name(
     for (position, name) in registry_names.iter().enumerate() {
         let resolved = resolve_selector(&name.to_string(), outputs)
             .unwrap_or_else(|| panic!("registry name {name} must resolve"));
-        assert_eq!(resolved.resolution, Resolution::ByIndex, "only the index step can answer");
+        assert_eq!(
+            resolved.resolution,
+            Resolution::ByIndex,
+            "only the index step can answer"
+        );
         assert_eq!(resolved.registry_name, *name);
         assert_eq!(resolved.quality, SelectorQuality::Index);
         assert_eq!(
@@ -441,7 +476,8 @@ fn the_same_fixture_at_v4_delivers_both_identity_events() {
     let mut session = Session::start(2, 4, 1);
     let conn = Connection::from_socket(session.client_socket()).expect("Connection::from_socket");
 
-    let (globals, mut queue) = registry_queue_init::<WireProbe>(&conn).expect("registry_queue_init");
+    let (globals, mut queue) =
+        registry_queue_init::<WireProbe>(&conn).expect("registry_queue_init");
     let advertised: Vec<(u32, u32)> = globals
         .contents()
         .clone_list()
@@ -450,19 +486,29 @@ fn the_same_fixture_at_v4_delivers_both_identity_events() {
         .map(|g| (g.name, g.version))
         .collect();
     assert_eq!(advertised.len(), 1);
-    assert_eq!(advertised[0].1, 4, "the positive control must really be a v4 global");
+    assert_eq!(
+        advertised[0].1, 4,
+        "the positive control must really be a v4 global"
+    );
 
     let mut probe = WireProbe::default();
-    let proxy = globals.registry().bind::<wl_output::WlOutput, u32, WireProbe>(
-        advertised[0].0,
-        4,
-        &queue.handle(),
-        advertised[0].0,
-    );
+    let proxy = globals
+        .registry()
+        .bind::<wl_output::WlOutput, u32, WireProbe>(
+            advertised[0].0,
+            4,
+            &queue.handle(),
+            advertised[0].0,
+        );
     assert_eq!(proxy.version(), 4);
-    queue.roundtrip(&mut probe).expect("roundtrip over the v4 session");
+    queue
+        .roundtrip(&mut probe)
+        .expect("roundtrip over the v4 session");
     assert_eq!(probe.names, vec!["MEREDIAN-INTERGRATION-FAKE".to_string()]);
-    assert_eq!(probe.descriptions, vec!["a v4-only identity event".to_string()]);
+    assert_eq!(
+        probe.descriptions,
+        vec!["a v4-only identity event".to_string()]
+    );
     drop(queue);
     drop(globals);
 
@@ -476,7 +522,10 @@ fn the_same_fixture_at_v4_delivers_both_identity_events() {
         "at v4 both events arrive, so the derivation reports Stable — the honest contrast with the \
          below-v4 session"
     );
-    assert_eq!(resolve_selector("MEREDIAN-INTERGRATION-FAKE", outputs).map(|r| r.registry_name), Some(outputs[0].registry_name));
+    assert_eq!(
+        resolve_selector("MEREDIAN-INTERGRATION-FAKE", outputs).map(|r| r.registry_name),
+        Some(outputs[0].registry_name)
+    );
 
     session.stop();
 }

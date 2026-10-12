@@ -28,7 +28,11 @@ pub enum Phase {
 /// `Schedule` resolves the wall-clock rule to a concrete instant on every recompute
 /// (CORE-11) before it ever reaches here.
 pub fn phase_at(now: DateTime<Utc>, rise: DateTime<Utc>, set: DateTime<Utc>) -> Phase {
-    if now >= rise && now < set { Phase::Day } else { Phase::Night }
+    if now >= rise && now < set {
+        Phase::Day
+    } else {
+        Phase::Night
+    }
 }
 
 #[cfg(test)]
@@ -61,7 +65,11 @@ mod tests {
     /// four boundaries is asserted individually rather than sampled in the interior.
     #[test]
     fn day_is_the_half_open_interval_rise_inclusive_set_exclusive() {
-        assert_eq!(phase_at(rise(), rise(), set()), Phase::Day, "at sunrise we are Day");
+        assert_eq!(
+            phase_at(rise(), rise(), set()),
+            Phase::Day,
+            "at sunrise we are Day"
+        );
         assert_eq!(
             phase_at(rise() - TimeDelta::milliseconds(1), rise(), set()),
             Phase::Night,
@@ -72,7 +80,11 @@ mod tests {
             Phase::Day,
             "one millisecond BEFORE sunset we are still Day"
         );
-        assert_eq!(phase_at(set(), rise(), set()), Phase::Night, "at sunset we are already Night");
+        assert_eq!(
+            phase_at(set(), rise(), set()),
+            Phase::Night,
+            "at sunset we are already Night"
+        );
     }
 
     /// The wrap case: outside `[rise, set)` on EITHER side is Night, not "unknown"
@@ -80,12 +92,28 @@ mod tests {
     /// a supported configuration) still yields a total function.
     #[test]
     fn outside_the_window_is_night_on_both_sides() {
-        assert_eq!(phase_at(at(0), rise(), set()), Phase::Night, "well before sunrise");
-        assert_eq!(phase_at(at(23 * 3600), rise(), set()), Phase::Night, "well after sunset");
+        assert_eq!(
+            phase_at(at(0), rise(), set()),
+            Phase::Night,
+            "well before sunrise"
+        );
+        assert_eq!(
+            phase_at(at(23 * 3600), rise(), set()),
+            Phase::Night,
+            "well after sunset"
+        );
         // And a full sweep of the interior is Day with no hole in the middle.
         for hour in 0..24 {
-            let want = if (RISE_HOUR..SET_HOUR).contains(&hour) { Phase::Day } else { Phase::Night };
-            assert_eq!(phase_at(at(hour * 3600), rise(), set()), want, "at hour {hour}");
+            let want = if (RISE_HOUR..SET_HOUR).contains(&hour) {
+                Phase::Day
+            } else {
+                Phase::Night
+            };
+            assert_eq!(
+                phase_at(at(hour * 3600), rise(), set()),
+                want,
+                "at hour {hour}"
+            );
         }
     }
 

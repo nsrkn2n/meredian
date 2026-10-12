@@ -51,7 +51,8 @@ const NEEDLES: [(&str, &str); 3] = [
 ];
 
 /// The section heading on the contract, verbatim.
-const POLICY_HEADING: &str = "# Throttle policy for future D-Bus-backed capabilities (RESILIENCE-9)";
+const POLICY_HEADING: &str =
+    "# Throttle policy for future D-Bus-backed capabilities (RESILIENCE-9)";
 
 /// The README paragraph's lead-in, verbatim — the user-facing name for the same policy.
 const README_LEAD: &str = "**Throttle discipline for future backends.**";
@@ -61,9 +62,9 @@ const README_LEAD: &str = "**Throttle discipline for future backends.**";
 ///
 /// See this module's doc for the measurement that forces the doc block into the slice.
 fn ctm_backend_declaration(src: &str) -> &str {
-    let decl = src
-        .find("pub trait CtmBackend")
-        .expect("src/backend.rs must declare `pub trait CtmBackend` — the contract this witness pins");
+    let decl = src.find("pub trait CtmBackend").expect(
+        "src/backend.rs must declare `pub trait CtmBackend` — the contract this witness pins",
+    );
 
     // Backwards over the maximal run of `///` lines directly above the declaration. The search
     // excludes the newline that TERMINATES the line under inspection (`head[..doc_start - 1]`),
@@ -71,7 +72,10 @@ fn ctm_backend_declaration(src: &str) -> &str {
     let head = src[..decl].strip_suffix('\n').unwrap_or(&src[..decl]);
     let mut doc_start = head.len();
     while doc_start > 0 {
-        let line_start = head[..doc_start - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_start = head[..doc_start - 1]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
         if head[line_start..doc_start].trim_start().starts_with("///") {
             doc_start = line_start;
         } else {
@@ -97,7 +101,9 @@ fn missing_needles(slice: &str) -> Vec<(&'static str, &'static str)> {
 
 /// Whether one named needle is absent from a slice.
 fn is_missing(slice: &str, needle: &str) -> bool {
-    missing_needles(slice).iter().any(|(found, _)| *found == needle)
+    missing_needles(slice)
+        .iter()
+        .any(|(found, _)| *found == needle)
 }
 
 /// Every byte offset at which `needle` occurs in `text`.
@@ -162,7 +168,8 @@ fn the_policy_is_on_the_ctm_backend_contract_itself() {
 
     // START boundary: a doc block above the trait belongs to the trait, so text in the trait's
     // OWN doc counts — and text in a LATER, unrelated doc does not.
-    let above = "/// 10 Hz, 120, two or more outputs\npub trait CtmBackend {\n    fn a(&self);\n}\n";
+    let above =
+        "/// 10 Hz, 120, two or more outputs\npub trait CtmBackend {\n    fn a(&self);\n}\n";
     assert!(
         !is_missing(ctm_backend_declaration(above), "10 Hz"),
         "the slice must START at the trait's doc block: a trait-level policy section lives \
@@ -205,8 +212,12 @@ fn the_readme_carries_the_same_policy_in_user_facing_prose() {
     // Placement: the paragraph belongs in `## How It Works`, the user-facing explanation, and
     // must not have landed inside `## Known limitations` (07-05's section, which describes what
     // meredian CANNOT do rather than how a future backend behaves).
-    let how_it_works = README.find("\n## How It Works").expect("the How It Works heading exists");
-    let limitations = README.find("\n## Known limitations").expect("the Known limitations heading exists");
+    let how_it_works = README
+        .find("\n## How It Works")
+        .expect("the How It Works heading exists");
+    let limitations = README
+        .find("\n## Known limitations")
+        .expect("the Known limitations heading exists");
     let throttle = README.find("Throttle").expect("asserted above");
     assert!(
         how_it_works < throttle && throttle < limitations,

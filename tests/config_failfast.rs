@@ -203,10 +203,7 @@ fn a_complete_coordinate_pair_is_valid() {
 /// A HALF pair is exit 4: a half coordinate is how a silent wrong-place schedule starts.
 #[test]
 fn a_half_coordinate_pair_is_a_config_error() {
-    for doc in [
-        "[location]\nlat = 51.5074\n",
-        "[location]\nlon = -0.1278\n",
-    ] {
+    for doc in ["[location]\nlat = 51.5074\n", "[location]\nlon = -0.1278\n"] {
         assert_eq!(
             run_check_config(doc),
             4,
@@ -250,20 +247,14 @@ fn the_coordinate_boundaries_are_accepted() {
 /// which an exit code alone cannot witness.
 #[test]
 fn the_coordinate_error_message_names_the_key_value_and_range() {
-    let err = meredian::config::parse_str(
-        "[location]\nlat = 91\nlon = 0\n",
-        Path::new("<test>"),
-    )
-    .expect_err("91 is not a latitude");
+    let err = meredian::config::parse_str("[location]\nlat = 91\nlon = 0\n", Path::new("<test>"))
+        .expect_err("91 is not a latitude");
     let msg = err.to_string();
     assert!(
         msg.contains("lat"),
         "the message must name the offending key: {msg}"
     );
-    assert!(
-        msg.contains("91"),
-        "…and the offending value: {msg}"
-    );
+    assert!(msg.contains("91"), "…and the offending value: {msg}");
     assert!(
         msg.contains("[-90, 90]"),
         "…and the legal range, so the fix is obvious: {msg}"
@@ -458,11 +449,8 @@ fn an_empty_include_selects_every_output_and_is_not_an_error() {
 /// static error class a misspelled `[tint]` key gets, not a new mechanism.
 #[test]
 fn an_unknown_outputs_key_is_a_config_error() {
-    let err = meredian::config::parse_str(
-        "[outputs]\ninclde = [\"DP-1\"]\n",
-        Path::new("<test>"),
-    )
-    .expect_err("a misspelled key must be rejected");
+    let err = meredian::config::parse_str("[outputs]\ninclde = [\"DP-1\"]\n", Path::new("<test>"))
+        .expect_err("a misspelled key must be rejected");
     assert!(
         matches!(err, meredian::config::ConfigError::Parse { .. }),
         "the existing Parse class, not a new one: {err:?}"
@@ -537,7 +525,10 @@ fn the_selection_survives_into_the_loaded_shape() {
     let loaded =
         meredian::config::parse_str_full("[outputs]\ninclude = [\"eDP-1\"]\n", Path::new("<test>"))
             .expect("a named include loads");
-    assert!(!loaded.outputs.is_all(), "a named include is not the all-selection");
+    assert!(
+        !loaded.outputs.is_all(),
+        "a named include is not the all-selection"
+    );
     assert_eq!(loaded.outputs.include, vec!["eDP-1"]);
 
     let defaults = meredian::config::parse_str_full("", Path::new("<test>"))

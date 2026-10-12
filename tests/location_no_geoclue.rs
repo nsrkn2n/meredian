@@ -35,8 +35,8 @@ mod bus;
 
 use bus::*;
 
-use std::sync::mpsc::channel;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
@@ -73,7 +73,11 @@ fn midday() -> DateTime<Utc> {
 }
 
 fn at(base: DateTime<Utc>, elapsed: Duration, offset: FixedOffset) -> TimeSample {
-    TimeSample { utc_now: base + elapsed, offset, monotonic_elapsed: Some(elapsed) }
+    TimeSample {
+        utc_now: base + elapsed,
+        offset,
+        monotonic_elapsed: Some(elapsed),
+    }
 }
 
 /// A backoff sized for a TEST: 20 ms initial, 160 ms cap, doubling. The local spelling of the shared
@@ -97,7 +101,10 @@ fn state() -> AppState {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         // AUTO, which is what makes solar times resolve at all — a Manual schedule would resolve
         // `on`/`off` from wall-clock rules and never look at the location.
         schedule: ScheduleConfig::default(),
@@ -118,14 +125,24 @@ fn state() -> AppState {
 /// is orthogonal to it, so the payload (`location`, `quality`) is the seed's own and only `observed`
 /// is pinned. This is the same injection `tests/location_recompute.rs` performs throughout.
 fn post_seed_at(state: &mut AppState, msgs: Vec<CoreMsg>, observed: TimeSample) {
-    assert_eq!(msgs.len(), 1, "tier 1 and tier 4 each post exactly ONE seed");
-    let CoreMsg::LocationAccepted { location, quality, .. } = msgs.into_iter().next().expect("one seed")
+    assert_eq!(
+        msgs.len(),
+        1,
+        "tier 1 and tier 4 each post exactly ONE seed"
+    );
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = msgs.into_iter().next().expect("one seed")
     else {
         unreachable!("asserted one LocationAccepted above");
     };
     daemon::handle_core_msg(
         state,
-        CoreMsg::LocationAccepted { location, quality, observed },
+        CoreMsg::LocationAccepted {
+            location,
+            quality,
+            observed,
+        },
     );
 }
 
@@ -139,9 +156,7 @@ fn post_seed_at(state: &mut AppState, msgs: Vec<CoreMsg>, observed: TimeSample) 
 fn wait_for_attempt(path: &std::path::Path, n: u32) -> bool {
     wait_until(
         || match read_record_at(path) {
-            Some(CacheRecord::Advisory { reason, .. }) => {
-                reason.contains(&format!("retry {n},"))
-            }
+            Some(CacheRecord::Advisory { reason, .. }) => reason.contains(&format!("retry {n},")),
             _ => false,
         },
         gate_ceiling(),
@@ -178,26 +193,41 @@ fn config_coords_solar_schedule_works_with_geoclue_entirely_absent() {
 
     // The seed IS posted, and it carries the Config provenance (no measurement).
     let plan = plan_startup(mode, coords, None, midday().timestamp().max(0) as u64);
-    assert_eq!(plan, StartupPlan::UseConfig { lat: LONDON.0, lon: LONDON.1 });
+    assert_eq!(
+        plan,
+        StartupPlan::UseConfig {
+            lat: LONDON.0,
+            lon: LONDON.1
+        }
+    );
     let seeds = startup_seeds(&plan, utc_offset());
-    let CoreMsg::LocationAccepted { location, quality, .. } = &seeds[0] else {
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = &seeds[0]
+    else {
         panic!("tier 1 seeds a LocationAccepted; got {:?}", seeds[0]);
     };
-    assert_eq!(quality.source, FixSource::Config, "tier 1's provenance is Config");
-    assert_eq!(quality.accuracy_m, None, "and a typed coordinate has no measurement");
+    assert_eq!(
+        quality.source,
+        FixSource::Config,
+        "tier 1's provenance is Config"
+    );
+    assert_eq!(
+        quality.accuracy_m, None,
+        "and a typed coordinate has no measurement"
+    );
     assert_eq!((location.lat, location.lon), LONDON);
 
     // …and the engine arms a REAL solar deadline from it.
     let mut st = state();
-    post_seed_at(
-        &mut st,
-        seeds,
-        at(midday(), Duration::zero(), utc_offset()),
-    );
+    post_seed_at(&mut st, seeds, at(midday(), Duration::zero(), utc_offset()));
     let snap = st.engine.snapshot();
     assert_eq!(
         snap.location,
-        Some(Location { lat: LONDON.0, lon: LONDON.1 }),
+        Some(Location {
+            lat: LONDON.0,
+            lon: LONDON.1
+        }),
         "the ONLY writer of `snapshot().location` is the LocationAccepted arm"
     );
     let armed = snap
@@ -239,9 +269,9 @@ fn config_coords_solar_schedule_works_with_geoclue_entirely_absent() {
     //
     // This is the half that separates "the schedule works" from "the daemon crashed". The empty bus
     // is the surrogate for `systemctl --user stop geoclue`.
-    let Some(fx) = Fixture::with_empty_bus(
-        "config_coords_solar_schedule_works_with_geoclue_entirely_absent",
-    ) else {
+    let Some(fx) =
+        Fixture::with_empty_bus("config_coords_solar_schedule_works_with_geoclue_entirely_absent")
+    else {
         return;
     };
     let fx = Arc::new(fx);
@@ -370,9 +400,9 @@ fn empty_bus_names_the_reason_in_the_record() {
     // it reads `retry 2`; stdout prints once, so it reads `retry 1`. Both name the same failure, so
     // the numbers differ while the words do not.
     assert!(
-        log.lines()
-            .iter()
-            .any(|l| l.contains("ServiceUnknown") && l.contains("retry 1,") && l.contains("retrying in")),
+        log.lines().iter().any(|l| l.contains("ServiceUnknown")
+            && l.contains("retry 1,")
+            && l.contains("retrying in")),
         "🔴 the printed advisory must name the same failure, at the attempt it was printed for: {:?}",
         log.lines()
     );
@@ -406,8 +436,7 @@ fn empty_bus_names_the_reason_in_the_record() {
 #[test]
 fn cached_fix_drives_schedule_while_bus_is_silent() {
     // ── HALF A: a fresh fix record, a silent bus, and the record survives.
-    let Some(fx) = Fixture::with_empty_bus("cached_fix_drives_schedule_while_bus_is_silent")
-    else {
+    let Some(fx) = Fixture::with_empty_bus("cached_fix_drives_schedule_while_bus_is_silent") else {
         return;
     };
     let fx = Arc::new(fx);
@@ -442,26 +471,36 @@ fn cached_fix_drives_schedule_while_bus_is_silent() {
     );
 
     // ── AND THE SCHEDULE ACTUALLY RESOLVES FROM IT.
-    let plan = plan_startup(&ScheduleMode::Auto, None, Some(&CacheFix::from_fix(
-        LONDON.0,
-        LONDON.1,
-        ACCURACY_M,
-        TS.0,
+    let plan = plan_startup(
+        &ScheduleMode::Auto,
+        None,
+        Some(&CacheFix::from_fix(
+            LONDON.0, LONDON.1, ACCURACY_M, TS.0, now_s,
+        )),
         now_s,
-    )), now_s);
+    );
     let seeds = startup_seeds(&plan, utc_offset());
-    let CoreMsg::LocationAccepted { location: _, quality, .. } = &seeds[0] else {
+    let CoreMsg::LocationAccepted {
+        location: _,
+        quality,
+        ..
+    } = &seeds[0]
+    else {
         panic!("tier 4 seeds a LocationAccepted; got {:?}", seeds[0]);
     };
-    assert_eq!(quality.source, FixSource::Cache, "tier 4's provenance is Cache");
-    assert_eq!(quality.accuracy_m, Some(ACCURACY_M), "a cache record carries a measurement");
+    assert_eq!(
+        quality.source,
+        FixSource::Cache,
+        "tier 4's provenance is Cache"
+    );
+    assert_eq!(
+        quality.accuracy_m,
+        Some(ACCURACY_M),
+        "a cache record carries a measurement"
+    );
 
     let mut st = state();
-    post_seed_at(
-        &mut st,
-        seeds,
-        at(midday(), Duration::zero(), utc_offset()),
-    );
+    post_seed_at(&mut st, seeds, at(midday(), Duration::zero(), utc_offset()));
     let armed = st
         .engine
         .snapshot()
@@ -539,7 +578,12 @@ fn cached_fix_drives_schedule_while_bus_is_silent() {
     let Some(fx) = Fixture::start(
         "cached_fix_drives_schedule_then_a_live_feed_is_lost",
         false,
-        Recipe::Fix(Fix { lat: LONDON.0, lon: LONDON.1, accuracy_m: ACCURACY_M, timestamp: TS }),
+        Recipe::Fix(Fix {
+            lat: LONDON.0,
+            lon: LONDON.1,
+            accuracy_m: ACCURACY_M,
+            timestamp: TS,
+        }),
     ) else {
         return;
     };
@@ -593,7 +637,10 @@ fn cached_fix_drives_schedule_while_bus_is_silent() {
 
     assert!(
         wait_until(
-            || matches!(read_record_at(&cache_path), Some(CacheRecord::Advisory { .. })),
+            || matches!(
+                read_record_at(&cache_path),
+                Some(CacheRecord::Advisory { .. })
+            ),
             gate_ceiling()
         ),
         "🔴 after THIS run accepted a live fix, losing the provider IS an honest `unavailable`, so \

@@ -134,7 +134,10 @@ pub struct Reconciler {
 impl Reconciler {
     /// Drive the diff with an arbitrary codec.
     pub fn new(marshal: Box<dyn CtMarshal>) -> Self {
-        Self { marshal, applied: HashMap::new() }
+        Self {
+            marshal,
+            applied: HashMap::new(),
+        }
     }
 
     /// The production codec, [`S24_8`]. What BACKEND-14 and CORE-7 are verified against.
@@ -174,13 +177,24 @@ impl Reconciler {
     /// caller.
     ///
     /// ### ⚠️ THIS IS THE ONE SIGNATURE. Four parameters, `Result` return.
-    pub fn reconcile(&mut self, be: &mut dyn CtmBackend, frame: &Frame, selected: &[u32]) -> Result<usize, AdapterError> {
+    pub fn reconcile(
+        &mut self,
+        be: &mut dyn CtmBackend,
+        frame: &Frame,
+        selected: &[u32],
+    ) -> Result<usize, AdapterError> {
         let target = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &frame.matrix);
         // The complement's desired payload goes through the SAME encoder as the target's, so the
         // diff below compares exactly what the adapter will send (it decodes identity through the
         // same codec route).
         let identity = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &Mat3::IDENTITY);
-        let desired = |n: u32| if selected.contains(&n) { target } else { identity };
+        let desired = |n: u32| {
+            if selected.contains(&n) {
+                target
+            } else {
+                identity
+            }
+        };
         // COPY THE REGISTRY NAMES OUT so the borrow of `*be` ends here. Holding
         // `let outputs = be.outputs();` across `be.apply_selection(frame, selected)` is
         // `error[E0502]: cannot borrow *be as mutable because it is also borrowed as immutable`,
@@ -194,7 +208,9 @@ impl Reconciler {
 
         // PER OUTPUT: the selection decides each output's desired payload, so a changed selection
         // with an unchanged frame is a change, and vice versa.
-        let changed = names.iter().any(|n| self.applied.get(n) != Some(&desired(*n)));
+        let changed = names
+            .iter()
+            .any(|n| self.applied.get(n) != Some(&desired(*n)));
         if !changed {
             return Ok(0); // no redundant encoded update is COMMITTED
         }
@@ -228,7 +244,11 @@ impl Reconciler {
         let target = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &frame.matrix);
         let identity = QuantizedMatrix::from_matrix(self.marshal.as_ref(), &Mat3::IDENTITY);
         for o in be.outputs() {
-            let desired = if selected.contains(&o.registry_name) { target } else { identity };
+            let desired = if selected.contains(&o.registry_name) {
+                target
+            } else {
+                identity
+            };
             self.applied.insert(o.registry_name, desired);
         }
     }
@@ -304,7 +324,11 @@ pub fn assert_no_repeated_encoded_frames(
     frames: &[Frame],
     committed: &[bool],
 ) -> Vec<usize> {
-    assert_eq!(frames.len(), committed.len(), "one committed flag per frame");
+    assert_eq!(
+        frames.len(),
+        committed.len(),
+        "one committed flag per frame"
+    );
     let mut bad: Vec<usize> = Vec::new();
     let mut last: Option<(usize, [i32; 9])> = None;
     for (i, (frame, did)) in frames.iter().zip(committed).enumerate() {
@@ -327,7 +351,7 @@ pub fn assert_no_repeated_encoded_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::fake::{linear, FakeBackend, FakeOutput};
+    use crate::adapters::fake::{FakeBackend, FakeOutput, linear};
     use crate::adapters::probe::extreme_frame;
     use crate::core::mat3::ColorDomain;
 
@@ -336,17 +360,32 @@ mod tests {
     /// that wrote only some of them.
     fn three_outputs() -> FakeBackend {
         FakeBackend::new(vec![
-            FakeOutput { id: 10, mirror_of: None },
-            FakeOutput { id: 11, mirror_of: None },
-            FakeOutput { id: 12, mirror_of: None },
+            FakeOutput {
+                id: 10,
+                mirror_of: None,
+            },
+            FakeOutput {
+                id: 11,
+                mirror_of: None,
+            },
+            FakeOutput {
+                id: 12,
+                mirror_of: None,
+            },
         ])
     }
 
     /// Two live outputs — the fixture the per-output payload witnesses use.
     fn two_outputs() -> FakeBackend {
         FakeBackend::new(vec![
-            FakeOutput { id: 10, mirror_of: None },
-            FakeOutput { id: 11, mirror_of: None },
+            FakeOutput {
+                id: 10,
+                mirror_of: None,
+            },
+            FakeOutput {
+                id: 11,
+                mirror_of: None,
+            },
         ])
     }
 
@@ -364,7 +403,9 @@ mod tests {
     /// transposition, so a mirrored-pair "identical" assertion built on one could not tell a
     /// correct write from a transposed one). Defined locally because the fake's copy is
     /// `#[cfg(test)]`-private to that module.
-    const ASYMMETRIC: Mat3 = Mat3 { c: [1.0, 0.10, 0.20, 0.05, 0.90, 0.30, 0.15, 0.25, 0.80] };
+    const ASYMMETRIC: Mat3 = Mat3 {
+        c: [1.0, 0.10, 0.20, 0.05, 0.90, 0.30, 0.15, 0.25, 0.80],
+    };
     /// The exact payload `ASYMMETRIC` encodes to (`0.10 * 256 = 25.6 -> 25`, …), as literals.
     const ASYMMETRIC_WIRE: [i32; 9] = [256, 25, 51, 12, 230, 76, 38, 64, 204];
     /// The identity payload on the wire.
@@ -384,14 +425,26 @@ mod tests {
         // would pass the assertion above, and it is used to decide whether "absent ⇒ identity" is
         // already satisfied — so a wrong `true` there means an output is never written.
         let warm = QuantizedMatrix::from_matrix(&S24_8, &Mat3::diagonal(1.0, 0.7, 0.45));
-        assert!(!warm.is_identity(), "a warm tint must not report as identity");
+        assert!(
+            !warm.is_identity(),
+            "a warm tint must not report as identity"
+        );
         assert_ne!(warm.wire(), q.wire());
 
         // And `is_identity` is CONSTRUCTED from the encoder, so a near-miss is not identity:
         // one LSB down on the red coefficient is a different payload.
-        let one_lsb_down = QuantizedMatrix::from_matrix(&S24_8, &Mat3 { c: std::array::from_fn(|i| {
-            if i == 0 { 1.0 - LSB } else { Mat3::IDENTITY.c[i] }
-        }) });
+        let one_lsb_down = QuantizedMatrix::from_matrix(
+            &S24_8,
+            &Mat3 {
+                c: std::array::from_fn(|i| {
+                    if i == 0 {
+                        1.0 - LSB
+                    } else {
+                        Mat3::IDENTITY.c[i]
+                    }
+                }),
+            },
+        );
         assert!(!one_lsb_down.is_identity());
     }
 
@@ -412,11 +465,16 @@ mod tests {
             Mat3::diagonal(i32::MAX as f64 / 256.0, 1.0e6, 0.0),
         ] {
             let q = QuantizedMatrix::from_matrix(&S24_8, &m);
-            let rebuilt = Mat3 { c: q.as_f64s(&S24_8) };
+            let rebuilt = Mat3 {
+                c: q.as_f64s(&S24_8),
+            };
             assert_eq!(S24_8.encode(&rebuilt), q.wire(), "round trip changed {q:?}");
             checked += 1;
         }
-        assert_eq!(checked, 6, "the table above is six matrices; a shrink here would weaken the test");
+        assert_eq!(
+            checked, 6,
+            "the table above is six matrices; a shrink here would weaken the test"
+        );
     }
 
     #[test]
@@ -429,7 +487,10 @@ mod tests {
         let a = QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY);
         let b = QuantizedMatrix::from_matrix(&S24_8, &Mat3::diagonal(1.0, 0.0, 0.0));
         assert!(seen.insert(a));
-        assert!(!seen.insert(a), "Eq + Hash must make equal payloads collapse in a set");
+        assert!(
+            !seen.insert(a),
+            "Eq + Hash must make equal payloads collapse in a set"
+        );
         assert!(seen.insert(b), "a different payload must not collapse");
     }
 
@@ -440,14 +501,27 @@ mod tests {
         let mut be = three_outputs();
         let sel = all(&be);
         let mut r = Reconciler::s24_8();
-        let n = r.reconcile(&mut be, &linear(Mat3::diagonal(1.0, 0.7, 0.45)), &sel).unwrap();
+        let n = r
+            .reconcile(&mut be, &linear(Mat3::diagonal(1.0, 0.7, 0.45)), &sel)
+            .unwrap();
         be.flush();
 
-        assert_eq!(n, 3, "the return value is the live output count, not a bool");
-        assert_eq!(be.commits().len(), 1);
-        assert_eq!(be.commits()[0].writes.len(), 3, "BACKEND-6: every live output, every commit");
         assert_eq!(
-            be.commits()[0].writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            n, 3,
+            "the return value is the live output count, not a bool"
+        );
+        assert_eq!(be.commits().len(), 1);
+        assert_eq!(
+            be.commits()[0].writes.len(),
+            3,
+            "BACKEND-6: every live output, every commit"
+        );
+        assert_eq!(
+            be.commits()[0]
+                .writes
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
             vec![10, 11, 12],
             "writes are in ascending registry-name order, so a test can index them"
         );
@@ -482,11 +556,16 @@ mod tests {
         // in `f64` (even with a tolerance) would write a payload the compositor cannot distinguish
         // from the previous one.
         let base = Mat3::diagonal(1.0, 0.7, 0.45);
-        let nudged = Mat3 { c: std::array::from_fn(|i| base.c[i] + LSB / 10.0) };
+        let nudged = Mat3 {
+            c: std::array::from_fn(|i| base.c[i] + LSB / 10.0),
+        };
 
         // Precondition, asserted so a future codec change reports HERE rather than mysteriously:
         // the two differ as `f64`…
-        assert_ne!(base, nudged, "the two matrices must differ in f64 for this test to mean anything");
+        assert_ne!(
+            base, nudged,
+            "the two matrices must differ in f64 for this test to mean anything"
+        );
         // …and agree on the wire.
         assert_eq!(
             S24_8.encode(&base),
@@ -513,7 +592,9 @@ mod tests {
         // The converse, so the test above cannot be satisfied by a diff that never fires.
         let base = Mat3::diagonal(1.0, 0.7, 0.45);
         // 1.0 -> 1.0 + LSB is exactly bucket 256 -> bucket 257.
-        let stepped = Mat3 { c: std::array::from_fn(|i| if i == 0 { base.c[i] + LSB } else { base.c[i] }) };
+        let stepped = Mat3 {
+            c: std::array::from_fn(|i| if i == 0 { base.c[i] + LSB } else { base.c[i] }),
+        };
         assert_ne!(S24_8.encode(&base), S24_8.encode(&stepped));
 
         let mut be = three_outputs();
@@ -521,7 +602,11 @@ mod tests {
         let mut r = Reconciler::s24_8();
         assert_eq!(r.reconcile(&mut be, &linear(base), &sel).unwrap(), 3);
         be.flush();
-        assert_eq!(r.reconcile(&mut be, &linear(stepped), &sel).unwrap(), 3, "a crossed boundary is a change");
+        assert_eq!(
+            r.reconcile(&mut be, &linear(stepped), &sel).unwrap(),
+            3,
+            "a crossed boundary is a change"
+        );
         be.flush();
         assert_eq!(be.commits().len(), 2);
         assert_ne!(be.commits()[0].writes[0].1, be.commits()[1].writes[0].1);
@@ -538,17 +623,27 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(1.0, 0.7, 0.45));
 
-        let err = r.reconcile(&mut be, &frame, &sel).expect_err("a refused apply must not report success");
+        let err = r
+            .reconcile(&mut be, &frame, &sel)
+            .expect_err("a refused apply must not report success");
         match err {
             AdapterError::Unavailable { ref detail } => assert_eq!(detail, "fake"),
             other => panic!("wrong error variant: {other:?}"),
         }
 
         // (b): the payload was NOT recorded, so the very next tick retries and succeeds.
-        assert_eq!(r.applied_len(), 0, "a failed apply must leave applied state untouched");
+        assert_eq!(
+            r.applied_len(),
+            0,
+            "a failed apply must leave applied state untouched"
+        );
         assert!(r.applied(10).is_none());
         assert_eq!(be.commits().len(), 0, "and no commit was recorded");
-        assert_eq!(be.applies().len(), 0, "the refusal is not recorded as an applied frame");
+        assert_eq!(
+            be.applies().len(),
+            0,
+            "the refusal is not recorded as an applied frame"
+        );
 
         assert_eq!(
             r.reconcile(&mut be, &frame, &sel).unwrap(),
@@ -564,7 +659,10 @@ mod tests {
         let mut be = FakeBackend::new(vec![]);
         let sel = all(&be);
         let mut r = Reconciler::s24_8();
-        assert_eq!(r.reconcile(&mut be, &linear(Mat3::IDENTITY), &sel).unwrap(), 0);
+        assert_eq!(
+            r.reconcile(&mut be, &linear(Mat3::IDENTITY), &sel).unwrap(),
+            0
+        );
         be.flush();
         assert_eq!(be.commits().len(), 0, "no outputs means no commit at all");
         assert_eq!(be.applies().len(), 0);
@@ -586,7 +684,11 @@ mod tests {
         // retire ones it has. Forgetting everything is the only safe reading.
         r.invalidate();
         assert_eq!(r.applied_len(), 0, "invalidate forgets every output");
-        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3, "so the next frame rewrites");
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &sel).unwrap(),
+            3,
+            "so the next frame rewrites"
+        );
         be.flush();
         assert_eq!(be.commits().len(), 2);
     }
@@ -600,7 +702,11 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let frame = linear(Mat3::diagonal(0.7, 0.44, 0.12));
 
-        assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 3, "a fresh reconciler writes");
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &sel).unwrap(),
+            3,
+            "a fresh reconciler writes"
+        );
         be.flush();
         assert_eq!(r.reconcile(&mut be, &frame, &sel).unwrap(), 0);
 
@@ -608,7 +714,11 @@ mod tests {
         let mut r2 = Reconciler::s24_8();
         r2.assume_applied(&be, &frame, &sel);
         assert_eq!(r2.applied_len(), 3, "every live output is marked");
-        assert_eq!(r2.reconcile(&mut be, &frame, &sel).unwrap(), 0, "so the identical write is skipped");
+        assert_eq!(
+            r2.reconcile(&mut be, &frame, &sel).unwrap(),
+            0,
+            "so the identical write is skipped"
+        );
         be.flush();
         assert_eq!(be.commits().len(), 1, "still only the first frame's commit");
 
@@ -637,8 +747,14 @@ mod tests {
         r.invalidate();
         let applied_for_two = QuantizedMatrix::from_matrix(&S24_8, &frame.matrix);
         let two = FakeBackend::new(vec![
-            FakeOutput { id: 10, mirror_of: None },
-            FakeOutput { id: 11, mirror_of: None },
+            FakeOutput {
+                id: 10,
+                mirror_of: None,
+            },
+            FakeOutput {
+                id: 11,
+                mirror_of: None,
+            },
         ]);
         let two_sel = all(&two);
         r.assume_applied(&two, &frame, &two_sel);
@@ -652,7 +768,11 @@ mod tests {
             "one unapplied output forces the whole frame — and the whole frame is what BACKEND-6 wants"
         );
         be.flush();
-        assert_eq!(be.commits()[1].writes.len(), 3, "all three, not just the missing one");
+        assert_eq!(
+            be.commits()[1].writes.len(),
+            3,
+            "all three, not just the missing one"
+        );
     }
 
     #[test]
@@ -668,9 +788,16 @@ mod tests {
             domain: ColorDomain::GammaEncoded,
             progress: 1.0,
         };
-        let err = r.reconcile(&mut be, &gamma, &sel).expect_err("a GammaEncoded frame must be refused");
+        let err = r
+            .reconcile(&mut be, &gamma, &sel)
+            .expect_err("a GammaEncoded frame must be refused");
         assert!(
-            matches!(err, AdapterError::UnsupportedDomain { got: ColorDomain::GammaEncoded }),
+            matches!(
+                err,
+                AdapterError::UnsupportedDomain {
+                    got: ColorDomain::GammaEncoded
+                }
+            ),
             "wrong variant: {err:?}"
         );
         assert_eq!(r.applied_len(), 0);
@@ -685,18 +812,32 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let frame = linear(ASYMMETRIC);
 
-        assert_eq!(r.reconcile(&mut be, &frame, &[10]).unwrap(), 2, "the count is the LIVE count");
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &[10]).unwrap(),
+            2,
+            "the count is the LIVE count"
+        );
         be.flush();
 
-        assert_eq!(be.commits().len(), 1, "one commit writes both payloads together");
+        assert_eq!(
+            be.commits().len(),
+            1,
+            "one commit writes both payloads together"
+        );
         assert_eq!(
             be.commits()[0].writes,
             vec![(10, ASYMMETRIC_WIRE), (11, IDENTITY_WIRE)],
             "the selected output carries the frame's target; the complement carries IDENTITY — \
              written, never omitted"
         );
-        assert_eq!(r.applied(10), Some(QuantizedMatrix::from_matrix(&S24_8, &ASYMMETRIC)));
-        assert_eq!(r.applied(11), Some(QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY)));
+        assert_eq!(
+            r.applied(10),
+            Some(QuantizedMatrix::from_matrix(&S24_8, &ASYMMETRIC))
+        );
+        assert_eq!(
+            r.applied(11),
+            Some(QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY))
+        );
     }
 
     #[test]
@@ -738,8 +879,14 @@ mod tests {
         let frame = linear(ASYMMETRIC);
 
         r.assume_applied(&be, &frame, &[10]);
-        assert_eq!(r.applied(10), Some(QuantizedMatrix::from_matrix(&S24_8, &ASYMMETRIC)));
-        assert_eq!(r.applied(11), Some(QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY)));
+        assert_eq!(
+            r.applied(10),
+            Some(QuantizedMatrix::from_matrix(&S24_8, &ASYMMETRIC))
+        );
+        assert_eq!(
+            r.applied(11),
+            Some(QuantizedMatrix::from_matrix(&S24_8, &Mat3::IDENTITY))
+        );
 
         assert_eq!(
             r.reconcile(&mut be, &frame, &[10]).unwrap(),
@@ -800,7 +947,9 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let mut committed = Vec::with_capacity(frames.len());
         for f in frames {
-            let written = r.reconcile(&mut be, f, &sel).expect("the fake never refuses unless told to");
+            let written = r
+                .reconcile(&mut be, f, &sel)
+                .expect("the fake never refuses unless told to");
             be.flush();
             committed.push(written > 0);
         }
@@ -810,7 +959,11 @@ mod tests {
     #[test]
     fn assert_no_repeated_encoded_frames_over_a_real_20hz_10s_fade_commits_fewer_than_200_times() {
         // 20 Hz x 10 s is 200 intervals, and there are 201 frames inclusive of both endpoints.
-        assert_eq!(FADE_HZ * FADE_SECONDS, FADE_STEPS as f64, "the constants must agree");
+        assert_eq!(
+            FADE_HZ * FADE_SECONDS,
+            FADE_STEPS as f64,
+            "the constants must agree"
+        );
         let frames = fade_frames();
         assert_eq!(frames.len(), FADE_STEPS + 1);
 
@@ -825,7 +978,10 @@ mod tests {
 
         // And the arithmetic, not just the assertion: commits strictly fewer than the 200 intervals
         // the fade spans, because s24.8 collapses some of them.
-        assert!(commits >= 2, "a 200-interval fade that committed {commits} times did not run");
+        assert!(
+            commits >= 2,
+            "a 200-interval fade that committed {commits} times did not run"
+        );
         assert!(
             commits <= FADE_STEPS,
             "commits={commits} exceeds the 200 intervals — the skip never fired"
@@ -843,7 +999,8 @@ mod tests {
         assert_eq!(
             f64_frames.len(),
             frames.len(),
-            "every one of the {} frames is a distinct `f64` matrix", frames.len()
+            "every one of the {} frames is a distinct `f64` matrix",
+            frames.len()
         );
         assert!(
             payloads.len() < f64_frames.len(),
@@ -906,7 +1063,10 @@ mod tests {
         // The run-of-three case, because `[true, false, true]` over three IDENTICAL frames still
         // reports `[0]` — an uncommitted frame between two committed ones does NOT break adjacency.
         let triple = vec![same, same_again, same_again];
-        assert_eq!(assert_no_repeated_encoded_frames(&S24_8, &triple, &[true, false, true]), vec![0]);
+        assert_eq!(
+            assert_no_repeated_encoded_frames(&S24_8, &triple, &[true, false, true]),
+            vec![0]
+        );
         // …and with all three committed there are TWO offending pairs, so `[0, 1]`, not `[0]`.
         assert_eq!(
             assert_no_repeated_encoded_frames(&S24_8, &triple, &[true, true, true]),
@@ -936,7 +1096,10 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert_no_repeated_encoded_frames(&S24_8, &frames, &committed)
         }));
-        assert!(result.is_err(), "a mismatched committed length must panic, not truncate");
+        assert!(
+            result.is_err(),
+            "a mismatched committed length must panic, not truncate"
+        );
     }
 
     // -- FadeDriving -------------------------------------------------------------------
@@ -963,8 +1126,16 @@ mod tests {
         be.flush();
         r.assume_applied(&be, &target, &sel);
         for _ in 0..199 {
-            assert_eq!(r.reconcile(&mut be, &target, &sel).unwrap(), 0, "no further write for the same target");
+            assert_eq!(
+                r.reconcile(&mut be, &target, &sel).unwrap(),
+                0,
+                "no further write for the same target"
+            );
         }
-        assert_eq!(be.commits().len(), 1, "200 ticks toward one target, one commit");
+        assert_eq!(
+            be.commits().len(),
+            1,
+            "200 ticks toward one target, one commit"
+        );
     }
 }

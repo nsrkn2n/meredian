@@ -75,17 +75,26 @@ struct FakeRead {
 
 impl FakeRead {
     fn new(answer: Result<bool, String>) -> Self {
-        Self { answer: Mutex::new(answer), calls: Mutex::new(Vec::new()) }
+        Self {
+            answer: Mutex::new(answer),
+            calls: Mutex::new(Vec::new()),
+        }
     }
 
     /// Change what every subsequent read answers — what makes "active, then inactive"
     /// expressible over ONE fake.
     fn set(&self, answer: Result<bool, String>) {
-        *self.answer.lock().expect("the fake's answer mutex is never poisoned") = answer;
+        *self
+            .answer
+            .lock()
+            .expect("the fake's answer mutex is never poisoned") = answer;
     }
 
     fn calls(&self) -> Vec<Call> {
-        self.calls.lock().expect("the fake's call mutex is never poisoned").clone()
+        self.calls
+            .lock()
+            .expect("the fake's call mutex is never poisoned")
+            .clone()
     }
 }
 
@@ -97,13 +106,19 @@ impl PropertyRead for FakeRead {
         interface: &str,
         property: &str,
     ) -> Result<bool, String> {
-        self.calls.lock().expect("the fake's call mutex is never poisoned").push(Call {
-            destination: destination.to_string(),
-            path: path.to_string(),
-            interface: interface.to_string(),
-            property: property.to_string(),
-        });
-        self.answer.lock().expect("the fake's answer mutex is never poisoned").clone()
+        self.calls
+            .lock()
+            .expect("the fake's call mutex is never poisoned")
+            .push(Call {
+                destination: destination.to_string(),
+                path: path.to_string(),
+                interface: interface.to_string(),
+                property: property.to_string(),
+            });
+        self.answer
+            .lock()
+            .expect("the fake's answer mutex is never poisoned")
+            .clone()
     }
 }
 
@@ -132,14 +147,25 @@ fn gnome_active_names_the_tool_and_the_token() {
 
     assert_eq!(
         state,
-        ConflictState::Active { tool: GNOME_CONFLICT_TOOL, token: GNOME_CONFLICT_TOKEN },
+        ConflictState::Active {
+            tool: GNOME_CONFLICT_TOOL,
+            token: GNOME_CONFLICT_TOKEN
+        },
         "🔴 NightLightActive=true must be Active, naming the concrete competing tool"
     );
     assert!(state.is_active());
 
-    let note = state.report_note().expect("an active conflict must produce a report note");
-    assert!(note.contains(GNOME_CONFLICT_TOOL), "the note must NAME the tool: {note}");
-    assert!(note.contains(GNOME_CONFLICT_TOKEN), "the note must carry the token: {note}");
+    let note = state
+        .report_note()
+        .expect("an active conflict must produce a report note");
+    assert!(
+        note.contains(GNOME_CONFLICT_TOOL),
+        "the note must NAME the tool: {note}"
+    );
+    assert!(
+        note.contains(GNOME_CONFLICT_TOKEN),
+        "the note must carry the token: {note}"
+    );
     assert!(
         note.contains("disable the desktop environment's night light"),
         "the note must tell the user WHAT to turn off: {note}"
@@ -171,7 +197,10 @@ fn gnome_error_is_unknown_never_inactive() {
 
     match &state {
         ConflictState::Unknown { reason } => {
-            assert!(reason.contains("unreachable"), "the reason must be carried: {reason}")
+            assert!(
+                reason.contains("unreachable"),
+                "the reason must be carried: {reason}"
+            )
         }
         other => panic!("🔴 an error must be Unknown, never {other:?}"),
     }
@@ -194,7 +223,10 @@ fn kde_reads_running_not_enabled() {
 
     assert_eq!(
         state,
-        ConflictState::Active { tool: KDE_CONFLICT_TOOL, token: KDE_CONFLICT_TOKEN }
+        ConflictState::Active {
+            tool: KDE_CONFLICT_TOOL,
+            token: KDE_CONFLICT_TOKEN
+        }
     );
 
     let recorded = fake.calls();
@@ -213,11 +245,17 @@ fn kde_reads_running_not_enabled() {
 #[test]
 fn kde_inactive_and_error_states_hold() {
     let fake = FakeRead::new(Ok(false));
-    assert_eq!(read_conflict_with(CompositorKind::Kde, &fake), ConflictState::Inactive);
+    assert_eq!(
+        read_conflict_with(CompositorKind::Kde, &fake),
+        ConflictState::Inactive
+    );
 
     let fake = FakeRead::new(Err("org.kde.KWin is not running".to_string()));
     let state = read_conflict_with(CompositorKind::Kde, &fake);
-    assert!(!matches!(state, ConflictState::Inactive), "an error is Unknown, not Inactive");
+    assert!(
+        !matches!(state, ConflictState::Inactive),
+        "an error is Unknown, not Inactive"
+    );
     assert!(!state.is_active());
     assert_eq!(state.report_note(), None);
 }
@@ -230,7 +268,10 @@ fn one_fake_can_flip_from_active_to_inactive() {
     assert!(read_conflict_with(CompositorKind::Gnome, &fake).is_active());
 
     fake.set(Ok(false));
-    assert_eq!(read_conflict_with(CompositorKind::Gnome, &fake), ConflictState::Inactive);
+    assert_eq!(
+        read_conflict_with(CompositorKind::Gnome, &fake),
+        ConflictState::Inactive
+    );
 }
 
 #[test]
@@ -246,14 +287,26 @@ fn hyprland_is_inactive_and_the_reader_is_never_called() {
         "🔴 Hyprland's conflict arrives as BackendEvent::Conflict through the adapter, NOT \
          through a D-Bus read — this function owns only the DE surfaces"
     );
-    assert_eq!(fake.calls().len(), 0, "the Hyprland arm must not touch the bus at all");
+    assert_eq!(
+        fake.calls().len(),
+        0,
+        "the Hyprland arm must not touch the bus at all"
+    );
 }
 
 #[test]
 fn sway_wlroots_and_unknown_are_inactive_and_never_read() {
-    for kind in [CompositorKind::Sway, CompositorKind::Wlroots, CompositorKind::Unknown] {
+    for kind in [
+        CompositorKind::Sway,
+        CompositorKind::Wlroots,
+        CompositorKind::Unknown,
+    ] {
         let fake = FakeRead::new(Ok(true));
-        assert_eq!(read_conflict_with(kind, &fake), ConflictState::Inactive, "{kind:?}");
+        assert_eq!(
+            read_conflict_with(kind, &fake),
+            ConflictState::Inactive,
+            "{kind:?}"
+        );
         assert_eq!(fake.calls().len(), 0, "{kind:?} must not read any bus");
     }
 }
@@ -271,7 +324,10 @@ fn sway_wlroots_and_unknown_are_inactive_and_never_read() {
 fn the_read_is_a_passive_get_and_never_the_flagless_accessor() {
     let src = include_str!("../src/conflict.rs");
 
-    assert!(src.contains("NoAutoStart"), "the passive flag must be present in src/conflict.rs");
+    assert!(
+        src.contains("NoAutoStart"),
+        "the passive flag must be present in src/conflict.rs"
+    );
     assert!(
         src.contains("call_with_flags"),
         "the flag can only travel on call_with_flags — the generated property accessor has no \
@@ -326,9 +382,9 @@ fn the_de_conflict_reaches_exit_three_through_the_one_exit_for() {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "dbus")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "dbus")]
 use std::sync::Arc;
+#[cfg(feature = "dbus")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Serializes the two env-touching tests. See the module doc's `set_var` note.
 #[cfg(feature = "dbus")]
@@ -437,7 +493,9 @@ fn gnome_live_reads_night_light_active_from_a_private_bus() {
         &bus,
         "org.gnome.SettingsDaemon.Color",
         "/org/gnome/SettingsDaemon/Color",
-        FakeColor { night_light_active: Arc::clone(&flag) },
+        FakeColor {
+            night_light_active: Arc::clone(&flag),
+        },
     );
 
     let _lock = ENV_LOCK.lock().expect("the env lock is never poisoned");
@@ -445,7 +503,10 @@ fn gnome_live_reads_night_light_active_from_a_private_bus() {
 
     assert_eq!(
         read_conflict_with(CompositorKind::Gnome, &meredian::conflict::SessionBus),
-        ConflictState::Active { tool: GNOME_CONFLICT_TOOL, token: GNOME_CONFLICT_TOKEN },
+        ConflictState::Active {
+            tool: GNOME_CONFLICT_TOOL,
+            token: GNOME_CONFLICT_TOKEN
+        },
         "🔴 the REAL SessionBus must read NightLightActive=true off the private bus — this is \
          the production read path, not a fake"
     );
@@ -469,7 +530,9 @@ fn kde_live_reads_running_from_a_private_bus() {
         &bus,
         "org.kde.KWin",
         "/org/kde/KWin/NightLight",
-        FakeKwinNightLight { running: Arc::clone(&flag) },
+        FakeKwinNightLight {
+            running: Arc::clone(&flag),
+        },
     );
 
     let _lock = ENV_LOCK.lock().expect("the env lock is never poisoned");
@@ -477,7 +540,10 @@ fn kde_live_reads_running_from_a_private_bus() {
 
     assert_eq!(
         read_conflict_with(CompositorKind::Kde, &meredian::conflict::SessionBus),
-        ConflictState::Active { tool: KDE_CONFLICT_TOOL, token: KDE_CONFLICT_TOKEN },
+        ConflictState::Active {
+            tool: KDE_CONFLICT_TOOL,
+            token: KDE_CONFLICT_TOKEN
+        },
         "🔴 the REAL SessionBus must read `running`=true off the private bus"
     );
 
@@ -495,8 +561,7 @@ fn kde_live_reads_running_from_a_private_bus() {
 #[cfg(feature = "dbus")]
 #[test]
 fn live_bus_without_services_is_unknown_never_inactive() {
-    let Some(bus) = bus::private_bus("live_bus_without_services_is_unknown_never_inactive")
-    else {
+    let Some(bus) = bus::private_bus("live_bus_without_services_is_unknown_never_inactive") else {
         return;
     };
 
@@ -509,9 +574,7 @@ fn live_bus_without_services_is_unknown_never_inactive() {
             ConflictState::Unknown { reason } => {
                 assert!(!reason.is_empty(), "the reason must say why: {reason}")
             }
-            other => panic!(
-                "🔴 with no service served, {kind:?} must be Unknown, never {other:?}"
-            ),
+            other => panic!("🔴 with no service served, {kind:?} must be Unknown, never {other:?}"),
         }
         assert!(
             !matches!(state, ConflictState::Inactive),

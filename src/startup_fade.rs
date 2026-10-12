@@ -80,7 +80,10 @@ pub enum ReconstructError {
     /// computed for yesterday would re-arm against the wrong side of the day boundary. Falling back to
     /// identity is correct: at a day boundary the fade genuinely restarts, and CORE-12's
     /// `refresh_on_local_day_rollover` is what re-arms it.
-    CrossesLocalDate { anchor_date: NaiveDate, now_date: NaiveDate },
+    CrossesLocalDate {
+        anchor_date: NaiveDate,
+        now_date: NaiveDate,
+    },
     /// The schedule is `Auto`, so its boundary came from solar times and this module cannot re-derive
     /// it from `kind` alone. Phase 5's geoclue path will supply the sunrise instant directly.
     NotManual,
@@ -178,7 +181,10 @@ pub fn shadow_anchor(
     // the two answers (it says *why* — a day boundary — and CORE-12's rollover is the thing that
     // re-arms). `startup_fade_refuses_to_reconstruct_across_a_local_date` pins that ordering.
     if anchor_date != now_date {
-        return Err(ReconstructError::CrossesLocalDate { anchor_date, now_date });
+        return Err(ReconstructError::CrossesLocalDate {
+            anchor_date,
+            now_date,
+        });
     }
     // The fade this anchor started is ALREADY OVER, so there is no in-flight fade to resume and
     // identity is the correct answer. Without this the module would hand back a shadow permanently
@@ -200,11 +206,7 @@ pub fn shadow_anchor(
 ///
 /// `duration` is the fade length from `CoreConfig::fade`; the caller passes it because this module
 /// deliberately does not re-derive configuration from a `Snapshot` (which carries no `CoreConfig`).
-pub fn reconstruct(
-    snapshot: &Snapshot,
-    now: DateTime<Utc>,
-    duration: Duration,
-) -> Option<Fade> {
+pub fn reconstruct(snapshot: &Snapshot, now: DateTime<Utc>, duration: Duration) -> Option<Fade> {
     let anchor = shadow_anchor(snapshot, now, duration).ok()?;
     let mut shadow = Fade::idle();
     // core's own `Curve` VALUE, moved across — never a re-derived curve kind.
@@ -227,7 +229,9 @@ mod tests {
     use crate::core::engine::{Engine, Frame, Input, TimeSample};
     use crate::core::fade::{Curve, FadeState};
     use crate::core::mat3::Mat3;
-    use crate::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
+    use crate::core::{
+        CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig,
+    };
 
     // -----------------------------------------------------------------------
     // The scenario, shared by every test.
@@ -263,7 +267,8 @@ mod tests {
     /// A local wall-clock instant on 2026-10-05. Returns the full `NaiveDateTime` — the type the
     /// assertion below compares against `naive_local()`, and the type `and_time` wants.
     fn ymd(h: u32, m: u32, s: u32) -> chrono::NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 10, 5).expect("2026-10-05 is a date")
+        NaiveDate::from_ymd_opt(2026, 10, 5)
+            .expect("2026-10-05 is a date")
             .and_hms_opt(h, m, s)
             .expect("valid wall clock")
     }
@@ -271,7 +276,9 @@ mod tests {
     /// `Utc.with_ymd_and_hms` returns `LocalResult`, which has no `expect` — its ergonomics are
     /// `.single()`, not `.expect()`. Measured: `no method named 'expect' found for enum LocalResult`.
     fn utc_at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).single().expect("valid UTC instant")
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s)
+            .single()
+            .expect("valid UTC instant")
     }
 
     /// 18:00 local = 22:00Z.
@@ -316,7 +323,12 @@ mod tests {
     /// (0.0, 3.703429355281207e-8, 0.5, 0.9910836762688615) — only the matrix depended on the tint,
     /// which is why an unspecified tint still looked right for three of the four assertions.
     fn tint_config() -> TintConfig {
-        TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false }
+        TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        }
     }
 
     /// A manual `on = 18:00` / `off = 06:00` config, 1800 s, smoothstep.
@@ -326,7 +338,10 @@ mod tests {
     fn core_config() -> CoreConfig {
         CoreConfig {
             tint: tint_config(),
-            fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+            fade: FadeConfig {
+                duration_secs: 1800,
+                curve: CurveKind::Smoothstep,
+            },
             schedule: ScheduleConfig {
                 mode: ScheduleMode::Manual,
                 on: NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -380,7 +395,11 @@ mod tests {
     }
 
     fn sample_at(utc: DateTime<Utc>, off: FixedOffset) -> TimeSample {
-        TimeSample { utc_now: utc, offset: off, monotonic_elapsed: None }
+        TimeSample {
+            utc_now: utc,
+            offset: off,
+            monotonic_elapsed: None,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -437,8 +456,11 @@ mod tests {
             ("+1_700_000ms", Duration::milliseconds(1_700_000)),
         ] {
             let at = anchor + elapsed;
-            let engine_frame =
-                engine.handle(Input::FadeTick { observed: sample_at(at, off) }).frame;
+            let engine_frame = engine
+                .handle(Input::FadeTick {
+                    observed: sample_at(at, off),
+                })
+                .frame;
             let shadow_frame = shadow.poll(at);
             assert_eq!(
                 shadow_frame, engine_frame,
@@ -461,11 +483,19 @@ mod tests {
             reconstruct(&snap, now_utc(), fade_duration()).expect("a shadow exists mid-fade");
 
         let at = anchor + Duration::milliseconds(900_000);
-        let f: Frame = shadow.poll(at).expect("the first poll at/after the anchor emits a frame");
+        let f: Frame = shadow
+            .poll(at)
+            .expect("the first poll at/after the anchor emits a frame");
 
         // The two regression anchors, EXACT.
-        assert_eq!(f.progress, 0.5, "raw t and smoothstep(t) coincide at 0.5 — asserted, not assumed");
-        assert_eq!(f.matrix.c[4], 0.8775171705552682, "the mid-fade quantised coefficient");
+        assert_eq!(
+            f.progress, 0.5,
+            "raw t and smoothstep(t) coincide at 0.5 — asserted, not assumed"
+        );
+        assert_eq!(
+            f.matrix.c[4], 0.8775171705552682,
+            "the mid-fade quantised coefficient"
+        );
 
         // The criterion-5 assertion on its own terms, PLUS its contrast.
         let payload = quantised(&f.matrix);
@@ -542,8 +572,10 @@ mod tests {
         let generation = engine.snapshot().schedule.generation;
 
         // HALF 1 — the synthetic fire WAS accepted (not a stale generation), and it started a fade.
-        let backdated =
-            engine.handle(Input::TransitionTimerFired { generation, observed: ts(anchor, mono()) });
+        let backdated = engine.handle(Input::TransitionTimerFired {
+            generation,
+            observed: ts(anchor, mono()),
+        });
         assert_eq!(
             engine.snapshot().fade,
             FadeState::FadingIn,
@@ -560,7 +592,9 @@ mod tests {
         );
 
         // HALF 2 — and ONE truthful tick later, with a monotonic source supplied, it is gone.
-        let after = engine.handle(Input::FadeTick { observed: ts(now_utc(), mono()) });
+        let after = engine.handle(Input::FadeTick {
+            observed: ts(now_utc(), mono()),
+        });
         let snap = engine.snapshot();
         assert_eq!(
             snap.fade,
@@ -568,7 +602,10 @@ mod tests {
             "the back-dated fade survived a truthful tick WITH a monotonic source, so the shadow \
              would not have been needed in the shipped daemon"
         );
-        assert_eq!(snap.current.c[4], 1.0, "the re-snap must be to IDENTITY, not to something else");
+        assert_eq!(
+            snap.current.c[4], 1.0,
+            "the re-snap must be to IDENTITY, not to something else"
+        );
         assert!(
             after
                 .notices
@@ -581,13 +618,18 @@ mod tests {
         // HALF 3 — THE MEASURED EXCEPTION, asserted so nobody "simplifies" the other way either.
         // With `monotonic_elapsed: None`, skew detection is OFF and the back-dating genuinely works.
         let mut permissive = Engine::new(core_config());
-        permissive.handle(Input::Startup(ts(now_utc(), Some(Duration::milliseconds(0)))));
+        permissive.handle(Input::Startup(ts(
+            now_utc(),
+            Some(Duration::milliseconds(0)),
+        )));
         let gen2 = permissive.snapshot().schedule.generation;
         permissive.handle(Input::TransitionTimerFired {
             generation: gen2,
             observed: ts(anchor, Some(Duration::milliseconds(0))),
         });
-        let ok = permissive.handle(Input::FadeTick { observed: ts(now_utc(), None) });
+        let ok = permissive.handle(Input::FadeTick {
+            observed: ts(now_utc(), None),
+        });
         assert_eq!(
             permissive.snapshot().fade,
             FadeState::FadingIn,
@@ -614,7 +656,10 @@ mod tests {
         // Row 1: `Auto` kind ⇒ `NotManual`, and `reconstruct` ⇒ `None`.
         let auto_cfg = CoreConfig {
             tint: tint_config(),
-            fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+            fade: FadeConfig {
+                duration_secs: 1800,
+                curve: CurveKind::Smoothstep,
+            },
             schedule: ScheduleConfig {
                 mode: ScheduleMode::Auto,
                 on: NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -652,7 +697,10 @@ mod tests {
         let before_tonight = utc_at(2026, 10, 5, 20, 0, 0); // 16:00 local
         let before_snap = startup_snapshot(off, before_tonight);
         match shadow_anchor(&before_snap, before_tonight, fade_duration()) {
-            Err(ReconstructError::CrossesLocalDate { anchor_date, now_date }) => {
+            Err(ReconstructError::CrossesLocalDate {
+                anchor_date,
+                now_date,
+            }) => {
                 assert_ne!(anchor_date, now_date, "the dates must genuinely differ")
             }
             other => panic!("expected CrossesLocalDate, got {other:?}"),
@@ -681,8 +729,12 @@ mod tests {
         // 18:29:59 local is 1799 s after the 18:00 boundary: the LAST second of an 1800 s fade.
         let just_in_flight = utc_at(2026, 10, 5, 22, 29, 59);
         assert!(
-            reconstruct(&startup_snapshot(off, just_in_flight), just_in_flight, fade_duration())
-                .is_some(),
+            reconstruct(
+                &startup_snapshot(off, just_in_flight),
+                just_in_flight,
+                fade_duration()
+            )
+            .is_some(),
             "1799 s into an 1800 s fade is still in flight; if this fails, `NotInAFade` is firing \
              too early and the completion guard is off by the whole fade"
         );
@@ -715,13 +767,22 @@ mod tests {
         let err = shadow_anchor(&snap, after_midnight, fade_duration())
             .expect_err("an anchor on a different local date must be refused");
         match err {
-            ReconstructError::CrossesLocalDate { anchor_date, now_date } => {
+            ReconstructError::CrossesLocalDate {
+                anchor_date,
+                now_date,
+            } => {
                 assert_ne!(
                     anchor_date, now_date,
                     "the whole point: the anchor must be on a DIFFERENT local date than now"
                 );
-                assert_eq!(now_date, NaiveDate::from_ymd_opt(2026, 10, 6).expect("date"));
-                assert_eq!(anchor_date, NaiveDate::from_ymd_opt(2026, 10, 5).expect("date"));
+                assert_eq!(
+                    now_date,
+                    NaiveDate::from_ymd_opt(2026, 10, 6).expect("date")
+                );
+                assert_eq!(
+                    anchor_date,
+                    NaiveDate::from_ymd_opt(2026, 10, 5).expect("date")
+                );
             }
             other => panic!("expected CrossesLocalDate, got {other:?}"),
         }
@@ -835,13 +896,15 @@ mod tests {
         let smooth_snap = startup_snapshot(off, now_utc());
         let mut smooth = reconstruct(&smooth_snap, now_utc(), fade_duration())
             .expect("a shadow exists mid-fade");
-        let smooth_frame = smooth.poll(at).expect("the first poll at/after the anchor emits");
+        let smooth_frame = smooth
+            .poll(at)
+            .expect("the first poll at/after the anchor emits");
 
         // Same anchor, same target, LINEAR curve: build the shadow and overwrite the curve VALUE.
         let mut linear = Fade::idle();
         linear.set_curve(Curve::Linear);
-        let anchor_instant =
-            shadow_anchor(&smooth_snap, now_utc(), fade_duration()).expect("an anchor exists mid-fade");
+        let anchor_instant = shadow_anchor(&smooth_snap, now_utc(), fade_duration())
+            .expect("an anchor exists mid-fade");
         linear.retarget(smooth_snap.target, anchor_instant, fade_duration());
         let linear_frame = linear.poll(at).expect("the first poll emits");
 
@@ -856,11 +919,13 @@ mod tests {
              implementation"
         );
         assert_eq!(
-            smooth_frame.progress,
-            SMOOTHSTEP_AT_QUARTER,
+            smooth_frame.progress, SMOOTHSTEP_AT_QUARTER,
             "the frame's progress must be the CURVE-APPLIED value"
         );
-        assert_eq!(linear_frame.progress, LINEAR_AT_QUARTER, "and linear's must be 0.25 exactly");
+        assert_eq!(
+            linear_frame.progress, LINEAR_AT_QUARTER,
+            "and linear's must be 0.25 exactly"
+        );
         // AND the negative: at t = 0.5 the two curves coincide, which is why no assertion here may
         // use that instant to detect a dropped curve.
         assert_eq!(SMOOTHSTEP_AT_HALF, LINEAR_AT_HALF);
@@ -876,9 +941,10 @@ mod tests {
     fn startup_shadow_polls_none_before_its_anchor() {
         let off = offset();
         let snap = startup_snapshot(off, now_utc());
-        let anchor = shadow_anchor(&snap, now_utc(), fade_duration()).expect("an anchor exists mid-fade");
-        let mut shadow = reconstruct(&snap, now_utc(), fade_duration())
-            .expect("a shadow exists mid-fade");
+        let anchor =
+            shadow_anchor(&snap, now_utc(), fade_duration()).expect("an anchor exists mid-fade");
+        let mut shadow =
+            reconstruct(&snap, now_utc(), fade_duration()).expect("a shadow exists mid-fade");
 
         // First poll AT the anchor emits, and is a real frame.
         let first = shadow.poll(anchor);
@@ -901,13 +967,22 @@ mod tests {
         // The shared scenario's own invariants, pinned HERE rather than in a test of their own, so
         // this module carries exactly the EIGHT named tests and `--lib` stays 279 (271 + 8).
         assert_eq!(offset_secs(), offset());
-        assert_eq!(ymd(18, 0, 0), anchor_utc().with_timezone(&offset()).naive_local());
-        assert_eq!(now_utc().with_timezone(&offset()).naive_local(), ymd(18, 15, 0));
+        assert_eq!(
+            ymd(18, 0, 0),
+            anchor_utc().with_timezone(&offset()).naive_local()
+        );
+        assert_eq!(
+            now_utc().with_timezone(&offset()).naive_local(),
+            ymd(18, 15, 0)
+        );
         assert_eq!(fade_duration().num_seconds(), 1800);
         // Identity's WIRE form, pinned independently of any frame under test, so the contrast in
         // `startup_shadow_reconstructs_the_interpolated_value_not_identity` rests on the codec and
         // not on a second frame's chance of being identity.
-        assert_eq!(quantised(&Mat3::IDENTITY), [256, 0, 0, 0, 256, 0, 0, 0, 256]);
+        assert_eq!(
+            quantised(&Mat3::IDENTITY),
+            [256, 0, 0, 0, 256, 0, 0, 0, 256]
+        );
 
         // The un-anchored counter-case, spelled out: `Fade::idle()` — which is what `reconstruct`
         // would return if `retarget` were deleted — emits NOTHING, ever.
@@ -917,9 +992,10 @@ mod tests {
             "an un-anchored Fade must emit nothing at any instant"
         );
         assert!(
-            unanchored.poll(anchor + Duration::milliseconds(900_000)).is_none(),
+            unanchored
+                .poll(anchor + Duration::milliseconds(900_000))
+                .is_none(),
             "and still nothing 15 minutes later — the exact defect criterion 5 forbids"
         );
     }
-
 }

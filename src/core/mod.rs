@@ -23,9 +23,9 @@ pub mod mat3;
 pub mod phase;
 pub mod schedule;
 pub mod solar;
-pub mod tint;
 #[cfg(test)]
 pub(crate) mod testkit;
+pub mod tint;
 
 // ---------------------------------------------------------------------------
 // Plain-data configuration. Deliberately free of serde and of any file I/O:

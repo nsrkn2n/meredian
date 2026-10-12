@@ -30,14 +30,20 @@ pub enum ColorDomain {
 }
 
 impl Mat3 {
-    pub const IDENTITY: Mat3 = Mat3 { c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] };
+    pub const IDENTITY: Mat3 = Mat3 {
+        c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    };
 
     /// A diagonal (band-)matrix — the only shape the tint model ever produces.
     pub fn diagonal(r: f64, g: f64, b: f64) -> Self {
-        Mat3 { c: [r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b] }
+        Mat3 {
+            c: [r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b],
+        }
     }
 
-    pub fn is_identity(&self) -> bool { *self == Mat3::IDENTITY }
+    pub fn is_identity(&self) -> bool {
+        *self == Mat3::IDENTITY
+    }
 
     /// `M(t) = a + t·(b − a)`, CORE-7's interpolation formula — evaluated in the
     /// algebraically-equivalent convex form `(1−t)·a + t·b`.
@@ -52,7 +58,10 @@ impl Mat3 {
     ///      sum — for EVERY `t`, with no runtime clamp. The subtraction form can
     ///      produce a tiny negative from cancellation near zero.
     pub fn lerp(a: &Mat3, b: &Mat3, t: f64) -> Self {
-        debug_assert!(t.is_finite(), "interpolation parameter must be finite, got {t}");
+        debug_assert!(
+            t.is_finite(),
+            "interpolation parameter must be finite, got {t}"
+        );
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
         // Index-free so the elementwise pairing cannot silently drift out of range: a
@@ -117,8 +126,14 @@ mod tests {
                         let t = f64::from(i) / 10_000.0;
                         let m = Mat3::lerp(&Mat3::IDENTITY, &target, t);
                         for (n, &co) in m.c.iter().enumerate() {
-                            assert!(co.is_finite(), "diag({r},{g},{b}) coefficient {n} not finite at t={t}");
-                            assert!(co >= 0.0, "diag({r},{g},{b}) coefficient {n} = {co} < 0 at t={t}");
+                            assert!(
+                                co.is_finite(),
+                                "diag({r},{g},{b}) coefficient {n} not finite at t={t}"
+                            );
+                            assert!(
+                                co >= 0.0,
+                                "diag({r},{g},{b}) coefficient {n} = {co} < 0 at t={t}"
+                            );
                         }
                     }
                 }
@@ -128,7 +143,10 @@ mod tests {
 
     #[test]
     fn identity_is_exact() {
-        assert_eq!(Mat3::IDENTITY.c, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            Mat3::IDENTITY.c,
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        );
         assert!(Mat3::IDENTITY.is_identity());
     }
 
@@ -155,7 +173,7 @@ mod tests {
         assert_eq!(clamp_non_negative(0.0), 0.0);
         assert_eq!(clamp_non_negative(-1e-9), 0.0);
         assert_eq!(clamp_non_negative(-1e-3), 0.0);
-        assert_eq!(clamp_non_negative(1e-9), 1e-9);          // exactly at the threshold: kept
+        assert_eq!(clamp_non_negative(1e-9), 1e-9); // exactly at the threshold: kept
         assert_eq!(clamp_non_negative(f64::NAN), 0.0);
         assert_eq!(clamp_non_negative(f64::INFINITY), 0.0);
         assert_eq!(clamp_non_negative(0.5), 0.5);

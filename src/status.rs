@@ -205,7 +205,10 @@ pub struct FamilySignals {
 
 impl Default for FamilySignals {
     fn default() -> Self {
-        Self { gnome_shell: Signal::Unreadable, kwin_bus_name: Signal::Unreadable }
+        Self {
+            gnome_shell: Signal::Unreadable,
+            kwin_bus_name: Signal::Unreadable,
+        }
     }
 }
 
@@ -233,7 +236,10 @@ impl FamilySignals {
         } else {
             Signal::Absent
         };
-        Self { gnome_shell, kwin_bus_name: Signal::Unreadable }
+        Self {
+            gnome_shell,
+            kwin_bus_name: Signal::Unreadable,
+        }
     }
 
     /// KDE is corroborated by [`KWIN_BUS_NAME`] on the session bus, via [`detect::NameSource`].
@@ -257,7 +263,10 @@ impl FamilySignals {
             }
             Err(_) => Signal::Unreadable,
         };
-        Self { gnome_shell: Signal::Unreadable, kwin_bus_name }
+        Self {
+            gnome_shell: Signal::Unreadable,
+            kwin_bus_name,
+        }
     }
 }
 
@@ -277,8 +286,14 @@ fn is_gnome_process(comm: &str) -> bool {
 /// and the two facts about the ancestry (`gnome-shell` present or not).
 pub fn signal_lines(s: FamilySignals) -> Vec<String> {
     vec![
-        format!("gnome-shell/mutter ancestor process: {}", signal_word(s.gnome_shell)),
-        format!("{KWIN_BUS_NAME} on the session bus: {}", signal_word(s.kwin_bus_name)),
+        format!(
+            "gnome-shell/mutter ancestor process: {}",
+            signal_word(s.gnome_shell)
+        ),
+        format!(
+            "{KWIN_BUS_NAME} on the session bus: {}",
+            signal_word(s.kwin_bus_name)
+        ),
     ]
 }
 
@@ -378,7 +393,13 @@ pub fn chosen_capability(
     };
 
     let notes = notes_for(&evidence);
-    ChosenCapability { kind, tint, write_path, evidence, notes }
+    ChosenCapability {
+        kind,
+        tint,
+        write_path,
+        evidence,
+        notes,
+    }
 }
 
 /// The one arm that is not Hyprland: a Kelvin dial, reported when the family is compiled in and
@@ -400,9 +421,10 @@ fn temperature_for(
         );
     }
     match signal {
-        Signal::Present => {
-            (TintCapability::Temperature, CapabilityEvidence::Confirmed(vec![corroborating.to_string()]))
-        }
+        Signal::Present => (
+            TintCapability::Temperature,
+            CapabilityEvidence::Confirmed(vec![corroborating.to_string()]),
+        ),
         Signal::Absent => (
             TintCapability::None,
             CapabilityEvidence::Contradicted(vec![format!(
@@ -627,7 +649,8 @@ pub fn polar_solar_note(lat: f64, lon: f64, local_date: chrono::NaiveDate) -> Op
 
 /// Everything `render` needs. Borrowed, not owned, so a caller builds the probe report once and
 /// hands out references — there is no second copy of any of this to drift.
-pub struct StatusView<'a> {    /// The raw `XDG_CURRENT_DESKTOP` value, or a placeholder when it is unset. Shown alongside
+pub struct StatusView<'a> {
+    /// The raw `XDG_CURRENT_DESKTOP` value, or a placeholder when it is unset. Shown alongside
     /// the *decided* kind so a user can see the difference between "niri" (raw) and `unknown`
     /// (decided) instead of only one of the two.
     pub session: &'a str,
@@ -712,8 +735,7 @@ pub fn render(v: &StatusView<'_>) -> String {
     out.push_str(&format!(
         "{indent}(the `verify:` line above is THIS report's probe self-test, which answers a \
          different question from the daemon's `verified`)\n",
-        indent = " "
-            .repeat(DAEMON_CONTACTED_INDENT)
+        indent = " ".repeat(DAEMON_CONTACTED_INDENT)
     ));
 
     out.push_str(&format!("settings: {}\n", v.settings_line));
@@ -734,7 +756,10 @@ pub fn render(v: &StatusView<'_>) -> String {
     out.push_str(&format!("location source: {}\n", v.location.source));
     out.push_str(&format!("location lat: {}\n", or_na(v.location.lat)));
     out.push_str(&format!("location lon: {}\n", or_na(v.location.lon)));
-    out.push_str(&format!("location accuracy_m: {}\n", or_na(v.location.accuracy_m)));
+    out.push_str(&format!(
+        "location accuracy_m: {}\n",
+        or_na(v.location.accuracy_m)
+    ));
     out.push_str(&format!(
         "location age_s: {}\n",
         match v.location.age_s {
@@ -754,7 +779,10 @@ pub fn render(v: &StatusView<'_>) -> String {
 
     // Exhaustive on purpose: a fifth evidence variant must be a COMPILE error here, not a silently
     // missing token in a report a user is reading.
-    out.push_str(&format!("evidence: {}\n", evidence_token(&v.chosen.evidence)));
+    out.push_str(&format!(
+        "evidence: {}\n",
+        evidence_token(&v.chosen.evidence)
+    ));
     let mut lines: Vec<&str> = Vec::new();
     match &v.chosen.evidence {
         CapabilityEvidence::Confirmed(l)
@@ -804,11 +832,11 @@ fn ctm_word(r: &ProbeResult) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        DAEMON_CONTACTED_INDENT, DAEMON_NOT_CONTACTED_LINE, LIVE_WINDOW_S, LocationStatus,
-        capability_line, chosen_capability, location_age, location_km, notes_for, render,
-        signal_lines, surface_line, temperature_for, CapabilityEvidence, ChosenCapability,
-        FamilySignals, Signal, StatusView, WritePath, HYPRLAND_CTM_NOT_IN_REGISTRY,
-        KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE, X11_GAMMA_DECLINED,
+        CapabilityEvidence, ChosenCapability, DAEMON_CONTACTED_INDENT, DAEMON_NOT_CONTACTED_LINE,
+        FamilySignals, HYPRLAND_CTM_NOT_IN_REGISTRY, KWIN_IS_KELVIN_ONLY, LIVE_WINDOW_S,
+        LocationStatus, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE, Signal, StatusView, WritePath,
+        X11_GAMMA_DECLINED, capability_line, chosen_capability, location_age, location_km,
+        notes_for, render, signal_lines, surface_line, temperature_for,
     };
     use crate::backend::{ProbeResult, TintCapability};
     use crate::control::STATUS_KEYS;
@@ -831,7 +859,9 @@ mod tests {
         fn well_known_names(&self) -> Result<Vec<String>, DetectError> {
             match &self.0 {
                 Ok(list) => Ok(list.clone()),
-                Err(why) => Err(DetectError::NamesUnavailable { detail: why.clone() }),
+                Err(why) => Err(DetectError::NamesUnavailable {
+                    detail: why.clone(),
+                }),
             }
         }
     }
@@ -845,12 +875,12 @@ mod tests {
     }
 
     /// The full enumeration every table test below walks, so "exhaustive" means one list.
-///
-/// 🔴 07-04: seven kinds. The array is the file's single source of truth for "every kind", and a
-/// sixth entry that is missing from it is invisible — the table would still pass, one kind at a
-/// time, while the guarantee it is there to provide quietly shrank. `the_two_tables_walk_every_kind`
-/// is the witness for the array itself.
-const ALL_KINDS: [CompositorKind; 7] = [
+    ///
+    /// 🔴 07-04: seven kinds. The array is the file's single source of truth for "every kind", and a
+    /// sixth entry that is missing from it is invisible — the table would still pass, one kind at a
+    /// time, while the guarantee it is there to provide quietly shrank. `the_two_tables_walk_every_kind`
+    /// is the witness for the array itself.
+    const ALL_KINDS: [CompositorKind; 7] = [
         CompositorKind::Hyprland,
         CompositorKind::Gnome,
         CompositorKind::Kde,
@@ -871,7 +901,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let mut v = Vec::new();
         for gnome_shell in ALL_SIGNALS {
             for kwin_bus_name in ALL_SIGNALS {
-                v.push(FamilySignals { gnome_shell, kwin_bus_name });
+                v.push(FamilySignals {
+                    gnome_shell,
+                    kwin_bus_name,
+                });
             }
         }
         v
@@ -891,7 +924,13 @@ const ALL_KINDS: [CompositorKind; 7] = [
     /// `authoritative: false` on purpose — a hint-only session is the realistic shape here, and no
     /// test in this file asserts on it, so deriving it would only hide a change.
     fn detection(kind: CompositorKind, hint: Option<CompositorKind>) -> Detection {
-        Detection { kind, hint, authoritative: false, evidence: Vec::new(), notes: Vec::new() }
+        Detection {
+            kind,
+            hint,
+            authoritative: false,
+            evidence: Vec::new(),
+            notes: Vec::new(),
+        }
     }
 
     /// Build a view over caller-owned borrows — no `Box::leak`, so the test allocates nothing and
@@ -954,10 +993,14 @@ const ALL_KINDS: [CompositorKind; 7] = [
             solar_note: None,
         };
         let d = detection(CompositorKind::Unknown, None);
-        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
-            gnome_shell: Signal::Absent,
-            kwin_bus_name: Signal::Absent,
-        });
+        let c = chosen_capability(
+            CompositorKind::Unknown,
+            &["hyprland"],
+            FamilySignals {
+                gnome_shell: Signal::Absent,
+                kwin_bus_name: Signal::Absent,
+            },
+        );
         let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
 
         // 🔴 THE BLOCK'S POSITION: after `settings:`, and before `evidence:`, in the order the
@@ -982,7 +1025,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
             "location accuracy_m: 3000",
             "location age_s: 120",
         ] {
-            assert!(text.contains(&format!("{line}\n")), "expected `{line}` in:\n{text}");
+            assert!(
+                text.contains(&format!("{line}\n")),
+                "expected `{line}` in:\n{text}"
+            );
         }
     }
 
@@ -1003,10 +1049,14 @@ const ALL_KINDS: [CompositorKind; 7] = [
             solar_note: None,
         };
         let d = detection(CompositorKind::Unknown, None);
-        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
-            gnome_shell: Signal::Absent,
-            kwin_bus_name: Signal::Absent,
-        });
+        let c = chosen_capability(
+            CompositorKind::Unknown,
+            &["hyprland"],
+            FamilySignals {
+                gnome_shell: Signal::Absent,
+                kwin_bus_name: Signal::Absent,
+            },
+        );
         let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
 
         for line in [
@@ -1017,7 +1067,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
             "location accuracy_m: n/a",
             "location age_s: n/a",
         ] {
-            assert!(text.contains(&format!("{line}\n")), "expected `{line}` in:\n{text}");
+            assert!(
+                text.contains(&format!("{line}\n")),
+                "expected `{line}` in:\n{text}"
+            );
         }
         // And the whole-line count, so a duplicated or dropped field line is visible.
         //
@@ -1056,13 +1109,23 @@ const ALL_KINDS: [CompositorKind; 7] = [
     #[test]
     fn location_accuracy_never_renders_inf() {
         let d = detection(CompositorKind::Unknown, None);
-        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
-            gnome_shell: Signal::Absent,
-            kwin_bus_name: Signal::Absent,
-        });
+        let c = chosen_capability(
+            CompositorKind::Unknown,
+            &["hyprland"],
+            FamilySignals {
+                gnome_shell: Signal::Absent,
+                kwin_bus_name: Signal::Absent,
+            },
+        );
         // The Config-coords shape is the one whose accuracy is genuinely ABSENT, and the one the
         // requirement's gate expects to read `n/a` — so it is the case that must not leak.
-        for accuracy in [None, Some(3000.0), Some(0.0), Some(f64::INFINITY), Some(f64::NAN)] {
+        for accuracy in [
+            None,
+            Some(3000.0),
+            Some(0.0),
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+        ] {
             let loc = LocationStatus {
                 label: "auto (geoclue, 3.0 km, 2 m ago)",
                 source: "auto",
@@ -1082,12 +1145,18 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 value, "inf",
                 "🔴 an infinity must never reach the text: accuracy={accuracy:?} rendered {value}"
             );
-            assert_ne!(value, "NaN", "🔴 and neither must a not-a-number: {accuracy:?}");
+            assert_ne!(
+                value, "NaN",
+                "🔴 and neither must a not-a-number: {accuracy:?}"
+            );
             assert_ne!(value, "", "🔴 and never a blank: {accuracy:?}");
             if accuracy.filter(|v| v.is_finite()).is_some() {
                 assert_eq!(value, format!("{}", accuracy.unwrap()));
             } else {
-                assert_eq!(value, "n/a", "absence and non-finite both read `n/a`: {accuracy:?}");
+                assert_eq!(
+                    value, "n/a",
+                    "absence and non-finite both read `n/a`: {accuracy:?}"
+                );
             }
         }
     }
@@ -1107,17 +1176,25 @@ const ALL_KINDS: [CompositorKind; 7] = [
             solar_note: None,
         };
         let d = detection(CompositorKind::Unknown, None);
-        let c = chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals {
-            gnome_shell: Signal::Absent,
-            kwin_bus_name: Signal::Absent,
-        });
+        let c = chosen_capability(
+            CompositorKind::Unknown,
+            &["hyprland"],
+            FamilySignals {
+                gnome_shell: Signal::Absent,
+                kwin_bus_name: Signal::Absent,
+            },
+        );
         let text = render(&view(&d, &c, &ProbeResult::Absent, &loc));
         assert!(
             text.contains("location: auto (cached, 3.0 km, 40 h ago)\n"),
             "{text}"
         );
         assert!(text.contains("location age_s: 144000\n"), "{text}");
-        assert_eq!(location_age(144_000), "40 h ago", "the human reading of 144 000 s");
+        assert_eq!(
+            location_age(144_000),
+            "40 h ago",
+            "the human reading of 144 000 s"
+        );
     }
 
     /// 🔴 **THE LIVE WINDOW'S OWN VALUE IS THE DECISION, SO IT IS ASSERTED rather than left as a
@@ -1132,7 +1209,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
     #[test]
     fn the_live_window_outlasts_a_first_fix_wait() {
         let first_fix = crate::location::FIRST_FIX_TIMEOUT.as_secs();
-        assert_eq!(LIVE_WINDOW_S, 900, "the documented default, and the plan's locked number");
+        assert_eq!(
+            LIVE_WINDOW_S, 900,
+            "the documented default, and the plan's locked number"
+        );
         assert!(
             LIVE_WINDOW_S >= 3 * first_fix,
             "a live window shorter than a few first-fix waits would label a freshly accepted fix \
@@ -1148,9 +1228,21 @@ const ALL_KINDS: [CompositorKind; 7] = [
     /// one of these, and the requirement's own example is what it would move.
     #[test]
     fn location_km_is_one_decimal_place() {
-        assert_eq!(location_km(3000.0), "3.0 km", "the REQUIREMENTS.md:645 example");
-        assert_eq!(location_km(30000.0), "30.0 km", "and not `30` — the decimal is the format");
-        assert_eq!(location_km(500.0), "0.5 km", "sub-kilometre is still one decimal");
+        assert_eq!(
+            location_km(3000.0),
+            "3.0 km",
+            "the REQUIREMENTS.md:645 example"
+        );
+        assert_eq!(
+            location_km(30000.0),
+            "30.0 km",
+            "and not `30` — the decimal is the format"
+        );
+        assert_eq!(
+            location_km(500.0),
+            "0.5 km",
+            "sub-kilometre is still one decimal"
+        );
         assert_eq!(location_km(0.0), "0.0 km");
     }
 
@@ -1163,16 +1255,32 @@ const ALL_KINDS: [CompositorKind; 7] = [
     #[test]
     fn location_age_uses_the_requirements_unit_letters() {
         assert_eq!(location_age(120), "2 m ago", "the example's `2 m ago`");
-        assert_eq!(location_age(59), "59 m ago", "sub-minute is still minutes, not seconds");
+        assert_eq!(
+            location_age(59),
+            "59 m ago",
+            "sub-minute is still minutes, not seconds"
+        );
         assert_eq!(location_age(60), "1 m ago", "…and 60 s IS a minute");
         assert_eq!(location_age(3_600), "1 h ago");
-        assert_eq!(location_age(144_000), "40 h ago", "the example's `40 h ago` — past a full day");
+        assert_eq!(
+            location_age(144_000),
+            "40 h ago",
+            "the example's `40 h ago` — past a full day"
+        );
         assert_eq!(location_age(172_800), "2 d ago", "…but two days is days");
         assert_eq!(location_age(3 * 86_400), "3 d ago");
-        assert_eq!(location_age(47 * 3_600), "47 h ago", "just under the day boundary");
+        assert_eq!(
+            location_age(47 * 3_600),
+            "47 h ago",
+            "just under the day boundary"
+        );
         // 🔴 THE PLANTED POSITIVE: an age nobody would hand-write, so the arithmetic is what is
         // being measured and not the table above.
-        assert_eq!(location_age(7_500), "2 h ago", "7500 s truncates to 2 h, never 2.08");
+        assert_eq!(
+            location_age(7_500),
+            "2 h ago",
+            "7500 s truncates to 2 h, never 2.08"
+        );
     }
 
     // ── capability mapping ─────────────────────────────────────────────────────
@@ -1206,7 +1314,11 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 }
             }
         }
-        assert_eq!(rows, 7 * 4 * 9, "the table must be walked in full, not sampled");
+        assert_eq!(
+            rows,
+            7 * 4 * 9,
+            "the table must be walked in full, not sampled"
+        );
         println!("rows checked: {rows}");
     }
 
@@ -1243,7 +1355,11 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let before = names.len();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), before, "two kinds share a short name: {names:?}");
+        assert_eq!(
+            names.len(),
+            before,
+            "two kinds share a short name: {names:?}"
+        );
         println!("kinds walked: {}", ALL_KINDS.len());
     }
 
@@ -1252,7 +1368,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let c = chosen_capability(
             CompositorKind::Gnome,
             &["gnome"],
-            FamilySignals { gnome_shell: Signal::Present, kwin_bus_name: Signal::Absent },
+            FamilySignals {
+                gnome_shell: Signal::Present,
+                kwin_bus_name: Signal::Absent,
+            },
         );
         assert_eq!(c.tint, TintCapability::Temperature);
         assert!(
@@ -1267,7 +1386,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let c = chosen_capability(
             CompositorKind::Kde,
             &["kwin"],
-            FamilySignals { gnome_shell: Signal::Absent, kwin_bus_name: Signal::Present },
+            FamilySignals {
+                gnome_shell: Signal::Absent,
+                kwin_bus_name: Signal::Present,
+            },
         );
         assert_eq!(c.tint, TintCapability::Temperature);
         assert!(
@@ -1279,14 +1401,18 @@ const ALL_KINDS: [CompositorKind; 7] = [
 
     #[test]
     fn status_reports_no_capability_for_a_family_whose_feature_is_not_compiled_in() {
-        for (kind, feature) in
-            [(CompositorKind::Gnome, "backend-gnome"), (CompositorKind::Kde, "backend-kwin")]
-        {
+        for (kind, feature) in [
+            (CompositorKind::Gnome, "backend-gnome"),
+            (CompositorKind::Kde, "backend-kwin"),
+        ] {
             for compiled in ALL_COMPILED {
                 let c = chosen_capability(
                     kind,
                     compiled,
-                    FamilySignals { gnome_shell: Signal::Present, kwin_bus_name: Signal::Present },
+                    FamilySignals {
+                        gnome_shell: Signal::Present,
+                        kwin_bus_name: Signal::Present,
+                    },
                 );
                 if compiled.iter().any(|f| f == &kind.short_name()) {
                     continue; // the family IS compiled here; another test owns that case
@@ -1312,13 +1438,21 @@ const ALL_KINDS: [CompositorKind; 7] = [
     }
 
     #[test]
-    fn status_reports_temperature_labelled_unconfirmed_when_the_corroborating_signal_cannot_be_read() {
+    fn status_reports_temperature_labelled_unconfirmed_when_the_corroborating_signal_cannot_be_read()
+     {
         let gnome = chosen_capability(
             CompositorKind::Gnome,
             &["gnome"],
-            FamilySignals { gnome_shell: Signal::Unreadable, kwin_bus_name: Signal::Unreadable },
+            FamilySignals {
+                gnome_shell: Signal::Unreadable,
+                kwin_bus_name: Signal::Unreadable,
+            },
         );
-        assert_eq!(gnome.tint, TintCapability::Temperature, "reporting None would UNDER-report");
+        assert_eq!(
+            gnome.tint,
+            TintCapability::Temperature,
+            "reporting None would UNDER-report"
+        );
         assert!(
             matches!(gnome.evidence, CapabilityEvidence::DesktopHintOnly(_)),
             "{:?}",
@@ -1328,23 +1462,47 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let kwin = chosen_capability(
             CompositorKind::Kde,
             &["kwin"],
-            FamilySignals { gnome_shell: Signal::Unreadable, kwin_bus_name: Signal::Unreadable },
+            FamilySignals {
+                gnome_shell: Signal::Unreadable,
+                kwin_bus_name: Signal::Unreadable,
+            },
         );
         assert_eq!(kwin.tint, TintCapability::Temperature);
-        assert!(matches!(kwin.evidence, CapabilityEvidence::DesktopHintOnly(_)), "{:?}", kwin.evidence);
+        assert!(
+            matches!(kwin.evidence, CapabilityEvidence::DesktopHintOnly(_)),
+            "{:?}",
+            kwin.evidence
+        );
     }
 
     #[test]
     fn status_reports_no_capability_when_the_corroborating_signal_contradicts_the_desktop_name() {
-        for (kind, short) in [(CompositorKind::Gnome, "gnome"), (CompositorKind::Kde, "kwin")] {
+        for (kind, short) in [
+            (CompositorKind::Gnome, "gnome"),
+            (CompositorKind::Kde, "kwin"),
+        ] {
             let signals = if kind == CompositorKind::Gnome {
-                FamilySignals { gnome_shell: Signal::Absent, kwin_bus_name: Signal::Unreadable }
+                FamilySignals {
+                    gnome_shell: Signal::Absent,
+                    kwin_bus_name: Signal::Unreadable,
+                }
             } else {
-                FamilySignals { gnome_shell: Signal::Unreadable, kwin_bus_name: Signal::Absent }
+                FamilySignals {
+                    gnome_shell: Signal::Unreadable,
+                    kwin_bus_name: Signal::Absent,
+                }
             };
             let c = chosen_capability(kind, &[short], signals);
-            assert_eq!(c.tint, TintCapability::None, "{kind:?} was contradicted by an independent read");
-            assert!(matches!(c.evidence, CapabilityEvidence::Contradicted(_)), "{:?}", c.evidence);
+            assert_eq!(
+                c.tint,
+                TintCapability::None,
+                "{kind:?} was contradicted by an independent read"
+            );
+            assert!(
+                matches!(c.evidence, CapabilityEvidence::Contradicted(_)),
+                "{:?}",
+                c.evidence
+            );
         }
     }
 
@@ -1355,7 +1513,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 let c = chosen_capability(
                     kind,
                     compiled,
-                    FamilySignals { gnome_shell: Signal::Unreadable, kwin_bus_name: Signal::Unreadable },
+                    FamilySignals {
+                        gnome_shell: Signal::Unreadable,
+                        kwin_bus_name: Signal::Unreadable,
+                    },
                 );
                 assert!(
                     !matches!(c.evidence, CapabilityEvidence::Confirmed(_)),
@@ -1392,7 +1553,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
                                 CompositorKind::X11 => reason == X11_GAMMA_DECLINED,
                                 other => panic!("{other:?} reported a temperature capability"),
                             };
-                            assert!(named, "{kind:?}'s reason must name its own family: {reason:?}");
+                            assert!(
+                                named,
+                                "{kind:?}'s reason must name its own family: {reason:?}"
+                            );
                         }
                         WritePath::Available => {
                             panic!("{kind:?} reported Temperature AND a write path")
@@ -1401,7 +1565,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 }
             }
         }
-        assert!(seen > 0, "the table produced no temperature report at all, so nothing was checked");
+        assert!(
+            seen > 0,
+            "the table produced no temperature report at all, so nothing was checked"
+        );
     }
 
     #[test]
@@ -1437,11 +1604,7 @@ const ALL_KINDS: [CompositorKind; 7] = [
 
         // And the consequence: with the default signals a claimed GNOME/KDE session is reported,
         // LABELLED — never withdrawn as though the read had come back negative.
-        let c = chosen_capability(
-            CompositorKind::Gnome,
-            &["gnome"],
-            FamilySignals::default(),
-        );
+        let c = chosen_capability(CompositorKind::Gnome, &["gnome"], FamilySignals::default());
         assert_eq!(c.tint, TintCapability::Temperature);
         assert!(
             matches!(c.evidence, CapabilityEvidence::DesktopHintOnly(_)),
@@ -1521,7 +1684,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
 
     #[test]
     fn status_signals_report_unreadable_when_the_bus_cannot_be_read() {
-        assert_eq!(FamilySignals::from_names(&names_err()).kwin_bus_name, Signal::Unreadable);
+        assert_eq!(
+            FamilySignals::from_names(&names_err()).kwin_bus_name,
+            Signal::Unreadable
+        );
         assert_eq!(
             FamilySignals::from_names(&names_err()).gnome_shell,
             Signal::Unreadable,
@@ -1538,7 +1704,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let c = chosen_capability(
             CompositorKind::Gnome,
             &["gnome"],
-            FamilySignals { gnome_shell: Signal::Present, kwin_bus_name: Signal::Absent },
+            FamilySignals {
+                gnome_shell: Signal::Present,
+                kwin_bus_name: Signal::Absent,
+            },
         );
         let ctm = ProbeResult::Present;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
@@ -1551,10 +1720,14 @@ const ALL_KINDS: [CompositorKind; 7] = [
     #[test]
     fn status_capability_line_is_the_string_both_surfaces_print() {
         for kind in ALL_KINDS {
-            let c = chosen_capability(kind, &["hyprland", "gnome", "kwin", "x11"], FamilySignals {
-                gnome_shell: Signal::Present,
-                kwin_bus_name: Signal::Present,
-            });
+            let c = chosen_capability(
+                kind,
+                &["hyprland", "gnome", "kwin", "x11"],
+                FamilySignals {
+                    gnome_shell: Signal::Present,
+                    kwin_bus_name: Signal::Present,
+                },
+            );
             let ctm = ProbeResult::Absent;
             let d = detection(kind, None);
             let text = render(&view(&d, &c, &ctm, &NO_LOC));
@@ -1585,7 +1758,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let c = chosen_capability(
             CompositorKind::Gnome,
             &["gnome"],
-            FamilySignals { gnome_shell: Signal::Present, kwin_bus_name: Signal::Absent },
+            FamilySignals {
+                gnome_shell: Signal::Present,
+                kwin_bus_name: Signal::Absent,
+            },
         );
         let ctm = ProbeResult::Absent;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
@@ -1597,7 +1773,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
             text.contains("daemon: not contacted"),
             "one space after the colon, like every other label in this report: {text}"
         );
-        assert!(text.contains("--json"), "and it must name the command that answers: {text}");
+        assert!(
+            text.contains("--json"),
+            "and it must name the command that answers: {text}"
+        );
 
         // (2) Every key the sentence names is a real key. Read out of the line rather than
         // restated, so the assertion is about what was SHIPPED and not about what a test author
@@ -1638,7 +1817,8 @@ const ALL_KINDS: [CompositorKind; 7] = [
         // The continuation line aligns under the value, so the block reads as one statement.
         let cont = " ".repeat(DAEMON_CONTACTED_INDENT);
         assert!(
-            text.lines().any(|l| l.starts_with(&cont) && l.contains("verify:")),
+            text.lines()
+                .any(|l| l.starts_with(&cont) && l.contains("verify:")),
             "the continuation must be indented to DAEMON_CONTACTED_INDENT and point at the probe \
              self-test: {text}"
         );
@@ -1649,7 +1829,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let c = chosen_capability(
             CompositorKind::Gnome,
             &["gnome"],
-            FamilySignals { gnome_shell: Signal::Unreadable, kwin_bus_name: Signal::Unreadable },
+            FamilySignals {
+                gnome_shell: Signal::Unreadable,
+                kwin_bus_name: Signal::Unreadable,
+            },
         );
         let ctm = ProbeResult::Absent;
         let d = detection(CompositorKind::Gnome, Some(CompositorKind::Gnome));
@@ -1680,7 +1863,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 out.push(line.trim_start_matches("  - ").to_string());
             }
         }
-        assert!(in_notes, "the render has no `notes:` section at all: {text:?}");
+        assert!(
+            in_notes,
+            "the render has no `notes:` section at all: {text:?}"
+        );
         out
     }
 
@@ -1717,7 +1903,11 @@ const ALL_KINDS: [CompositorKind; 7] = [
             Signal::Unreadable,
             "an ancestor process named gnome-shell or mutter",
         );
-        assert_eq!(tint, TintCapability::Temperature, "reporting None would UNDER-report");
+        assert_eq!(
+            tint,
+            TintCapability::Temperature,
+            "reporting None would UNDER-report"
+        );
         assert!(
             matches!(&evidence, CapabilityEvidence::DesktopHintOnly(_)),
             "the real constructor produced a different variant: {evidence:?}"
@@ -1746,8 +1936,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let notes = notes_block(&text);
 
         assert!(
-            notes.iter().any(|n| n.contains("this capability report is UNCONFIRMED")
-                && n.contains("rests on XDG_CURRENT_DESKTOP alone")),
+            notes
+                .iter()
+                .any(|n| n.contains("this capability report is UNCONFIRMED")
+                    && n.contains("rests on XDG_CURRENT_DESKTOP alone")),
             "the UNCONFIRMED note must be in the NOTES block. A report-wide `contains(\"UNCONFIRMED\")` \
              would pass here with the note deleted, because the evidence payload at `:320` says the \
              same word — which is exactly why A15 survived until now.\nnotes: {notes:?}\nfull \
@@ -1820,7 +2012,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 chosen_capability(
                     CompositorKind::Gnome,
                     &["gnome"],
-                    FamilySignals { gnome_shell: Signal::Present, kwin_bus_name: Signal::Absent },
+                    FamilySignals {
+                        gnome_shell: Signal::Present,
+                        kwin_bus_name: Signal::Absent,
+                    },
                 ),
                 MUTTER_CTM_IS_A_NO_OP,
             ),
@@ -1828,21 +2023,32 @@ const ALL_KINDS: [CompositorKind; 7] = [
                 chosen_capability(
                     CompositorKind::Kde,
                     &["kwin"],
-                    FamilySignals { gnome_shell: Signal::Absent, kwin_bus_name: Signal::Present },
+                    FamilySignals {
+                        gnome_shell: Signal::Absent,
+                        kwin_bus_name: Signal::Present,
+                    },
                 ),
                 KWIN_IS_KELVIN_ONLY,
             ),
             // 🔴 07-04: X11's case, with the DE features compiled in so the only thing under test is
             // the X11 arm's own reason.
             (
-                chosen_capability(CompositorKind::X11, &["hyprland", "gnome", "kwin"], FamilySignals {
-                    gnome_shell: Signal::Present,
-                    kwin_bus_name: Signal::Present,
-                }),
+                chosen_capability(
+                    CompositorKind::X11,
+                    &["hyprland", "gnome", "kwin"],
+                    FamilySignals {
+                        gnome_shell: Signal::Present,
+                        kwin_bus_name: Signal::Present,
+                    },
+                ),
                 X11_GAMMA_DECLINED,
             ),
             (
-                chosen_capability(CompositorKind::Unknown, &["hyprland"], FamilySignals::default()),
+                chosen_capability(
+                    CompositorKind::Unknown,
+                    &["hyprland"],
+                    FamilySignals::default(),
+                ),
                 NO_SURFACE,
             ),
         ];
@@ -1851,7 +2057,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
             let d = detection(c.kind, None);
             let text = render(&view(&d, &c, &ctm, &NO_LOC));
             assert!(text.contains("write path: probe only"), "{text}");
-            assert!(text.contains(reason), "the reason must be printed verbatim; {text}");
+            assert!(
+                text.contains(reason),
+                "the reason must be printed verbatim; {text}"
+            );
         }
     }
 
@@ -1864,8 +2073,14 @@ const ALL_KINDS: [CompositorKind; 7] = [
             kwin_bus_name: Signal::Unreadable,
         });
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("gnome-shell/mutter ancestor process: present"), "{lines:?}");
-        assert!(lines[1].contains("org.kde.KWin on the session bus: unreadable"), "{lines:?}");
+        assert!(
+            lines[0].starts_with("gnome-shell/mutter ancestor process: present"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("org.kde.KWin on the session bus: unreadable"),
+            "{lines:?}"
+        );
         assert!(
             !lines.iter().any(|l| l.chars().any(|c| c.is_ascii_digit())),
             "a count in here would make two identical sessions render differently: {lines:?}"
@@ -1886,12 +2101,23 @@ const ALL_KINDS: [CompositorKind; 7] = [
     /// prose: swapping which surface gets which sentence is a bug, rewording one is not.
     #[test]
     fn surface_line_returns_each_surfaces_own_honest_line() {
-        assert_eq!(surface_line(CompositorKind::Hyprland), HYPRLAND_CTM_NOT_IN_REGISTRY);
+        assert_eq!(
+            surface_line(CompositorKind::Hyprland),
+            HYPRLAND_CTM_NOT_IN_REGISTRY
+        );
         assert_eq!(surface_line(CompositorKind::Gnome), MUTTER_CTM_IS_A_NO_OP);
         assert_eq!(surface_line(CompositorKind::Kde), KWIN_IS_KELVIN_ONLY);
         assert_eq!(surface_line(CompositorKind::X11), X11_GAMMA_DECLINED);
-        for kind in [CompositorKind::Sway, CompositorKind::Wlroots, CompositorKind::Unknown] {
-            assert_eq!(surface_line(kind), NO_SURFACE, "{kind:?} has no surface to drive");
+        for kind in [
+            CompositorKind::Sway,
+            CompositorKind::Wlroots,
+            CompositorKind::Unknown,
+        ] {
+            assert_eq!(
+                surface_line(kind),
+                NO_SURFACE,
+                "{kind:?} has no surface to drive"
+            );
         }
 
         assert!(
@@ -1900,14 +2126,23 @@ const ALL_KINDS: [CompositorKind; 7] = [
             surface_line(CompositorKind::Gnome)
         );
         let kde = surface_line(CompositorKind::Kde);
-        assert!(kde.contains("Temperature"), "KDE's line must name the capability: {kde:?}");
-        assert!(kde.contains("15 s"), "KDE's line must name the preview expiry: {kde:?}");
+        assert!(
+            kde.contains("Temperature"),
+            "KDE's line must name the capability: {kde:?}"
+        );
+        assert!(
+            kde.contains("15 s"),
+            "KDE's line must name the preview expiry: {kde:?}"
+        );
         assert!(
             kde.contains("not a 3x3"),
             "KDE's line must say it is NOT a matrix, which is BACKEND-2's clause: {kde:?}"
         );
         let x11 = surface_line(CompositorKind::X11);
-        assert!(x11.contains("declined"), "X11's line must say DECLINED, not merely absent: {x11:?}");
+        assert!(
+            x11.contains("declined"),
+            "X11's line must say DECLINED, not merely absent: {x11:?}"
+        );
         assert!(
             x11 != surface_line(CompositorKind::Unknown),
             "🔴 A DECLINED SURFACE AND AN UNKNOWN ONE MUST NOT SHARE A SENTENCE. If these are \
@@ -1934,7 +2169,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         let mut seen: Vec<&str> = Vec::new();
         for kind in named {
             let line = surface_line(kind);
-            assert!(!seen.contains(&line), "{kind:?} shares a line with another surface: {line:?}");
+            assert!(
+                !seen.contains(&line),
+                "{kind:?} shares a line with another surface: {line:?}"
+            );
             seen.push(line);
         }
         assert_eq!(seen.len(), 4, "four named surfaces, four sentences");
@@ -1948,7 +2186,10 @@ const ALL_KINDS: [CompositorKind; 7] = [
         // What IS load-bearing is the single line: a newline inside any of these would split one
         // user-visible sentence across two stderr lines and the prefix would be printed twice.
         for line in seen {
-            assert!(!line.is_empty(), "every absent detail reaches a user-visible sentence");
+            assert!(
+                !line.is_empty(),
+                "every absent detail reaches a user-visible sentence"
+            );
             assert!(!line.contains('\n'), "a detail must be one line: {line:?}");
             assert!(!line.trim().is_empty(), "and not whitespace: {line:?}");
         }
@@ -1965,10 +2206,14 @@ const ALL_KINDS: [CompositorKind; 7] = [
     #[test]
     fn a_probe_only_reason_and_the_probe_detail_are_the_same_constant() {
         for kind in ALL_KINDS {
-            let c = chosen_capability(kind, &["hyprland", "gnome", "kwin", "x11"], FamilySignals {
-                gnome_shell: Signal::Present,
-                kwin_bus_name: Signal::Present,
-            });
+            let c = chosen_capability(
+                kind,
+                &["hyprland", "gnome", "kwin", "x11"],
+                FamilySignals {
+                    gnome_shell: Signal::Present,
+                    kwin_bus_name: Signal::Present,
+                },
+            );
             match c.write_path {
                 WritePath::ProbeOnly(reason) => {
                     // Hyprland is the one kind with a write path, and its probe line is the

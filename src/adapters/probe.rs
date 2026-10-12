@@ -44,7 +44,7 @@
 use std::process::ExitCode;
 
 use crate::adapters::inspect::MonitorInspector;
-use crate::backend::{BackendEvent, CtmBackend, CtMarshal, ProbeResult, S24_8, TintCapability};
+use crate::backend::{BackendEvent, CtMarshal, CtmBackend, ProbeResult, S24_8, TintCapability};
 use crate::core::engine::Frame;
 use crate::core::mat3::{ColorDomain, Mat3};
 
@@ -177,11 +177,19 @@ pub fn extreme_matrix() -> Mat3 {
 
 /// The extreme matrix as a linear-light frame — P-11/CORE-1: this protocol operates on linear RGB.
 pub fn extreme_frame() -> Frame {
-    Frame { matrix: extreme_matrix(), domain: ColorDomain::LinearLight, progress: 1.0 }
+    Frame {
+        matrix: extreme_matrix(),
+        domain: ColorDomain::LinearLight,
+        progress: 1.0,
+    }
 }
 
 fn linear(matrix: Mat3) -> Frame {
-    Frame { matrix, domain: ColorDomain::LinearLight, progress: 1.0 }
+    Frame {
+        matrix,
+        domain: ColorDomain::LinearLight,
+        progress: 1.0,
+    }
 }
 
 /// What the compositor's own state should read back as: our matrix after the wire codec, i.e.
@@ -285,12 +293,18 @@ pub fn self_test(be: &mut dyn CtmBackend, inspector: &dyn MonitorInspector) -> V
     let _ = be.apply(&linear(Mat3::IDENTITY));
 
     if let Err(e) = write {
-        return VerifyOutcome::NotApplied { reason: format!("the test write was refused: {e}") };
+        return VerifyOutcome::NotApplied {
+            reason: format!("the test write was refused: {e}"),
+        };
     }
 
     let monitors = match observed {
         Ok(monitors) => monitors,
-        Err(e) => return VerifyOutcome::AppliedNotVerifiable { reason: e.to_string() },
+        Err(e) => {
+            return VerifyOutcome::AppliedNotVerifiable {
+                reason: e.to_string(),
+            };
+        }
     };
 
     // `active` is derived, so a `disabled` output's stored matrix is never compared: BACKEND-6's
@@ -323,7 +337,9 @@ diag ~{:.6}/{:.6}/{:.6})",
         }
     }
 
-    VerifyOutcome::Verified { monitors: live.len() }
+    VerifyOutcome::Verified {
+        monitors: live.len(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +439,11 @@ pub fn run_probe(input: ProbeInput<'_>) -> ProbeReport {
 }
 
 /// INFO-level notes. `ctm_animation` is reported here and **nowhere configured**.
-fn notes_for(result: &ProbeResult, settings: &RenderSettings, conflict: Option<&str>) -> Vec<String> {
+fn notes_for(
+    result: &ProbeResult,
+    settings: &RenderSettings,
+    conflict: Option<&str>,
+) -> Vec<String> {
     let mut notes = Vec::new();
     if let ProbeResult::Present = result
         && settings.ctm_animation == Some(2)
@@ -475,7 +495,9 @@ pub fn exit_code_for_conflict() -> ExitCode {
 /// A `note`, not a `ProbeResult` variant: a conflict is an adapter event, and folding it into the
 /// capability result would be the exact conflation this file avoids.
 pub fn is_conflict(r: &ProbeReport) -> bool {
-    r.notes.iter().any(|n| n.contains("another client already owns the CTM"))
+    r.notes
+        .iter()
+        .any(|n| n.contains("another client already owns the CTM"))
 }
 
 // ---------------------------------------------------------------------------
@@ -499,10 +521,15 @@ pub enum RegistryVerdict {
 
 impl RegistryVerdict {
     pub fn of(globals: &[(String, u32)]) -> Self {
-        if globals.iter().any(|(interface, _)| interface == CTM_MANAGER_INTERFACE) {
+        if globals
+            .iter()
+            .any(|(interface, _)| interface == CTM_MANAGER_INTERFACE)
+        {
             Self::Present
         } else {
-            Self::Absent { listed: globals.len() }
+            Self::Absent {
+                listed: globals.len(),
+            }
         }
     }
 
@@ -584,13 +611,18 @@ mod tests {
         }
 
         fn refusing() -> Self {
-            Self { refuse: true, ..Self::new() }
+            Self {
+                refuse: true,
+                ..Self::new()
+            }
         }
 
         fn with_conflict(holder: &str) -> Self {
             let be = Self::new();
             be.sender
-                .send(BackendEvent::Conflict { holder: holder.to_string() })
+                .send(BackendEvent::Conflict {
+                    holder: holder.to_string(),
+                })
                 .expect("send conflict");
             be
         }
@@ -678,11 +710,19 @@ mod tests {
 
     impl CountingInspector {
         fn returning(monitors: Vec<ObservedMonitor>) -> Self {
-            Self { monitors, failure: None, calls: AtomicUsize::new(0) }
+            Self {
+                monitors,
+                failure: None,
+                calls: AtomicUsize::new(0),
+            }
         }
 
         fn failing(detail: &'static str) -> Self {
-            Self { monitors: Vec::new(), failure: Some(detail), calls: AtomicUsize::new(0) }
+            Self {
+                monitors: Vec::new(),
+                failure: Some(detail),
+                calls: AtomicUsize::new(0),
+            }
         }
 
         fn calls(&self) -> usize {
@@ -696,7 +736,9 @@ mod tests {
             match self.failure {
                 // Mirrors the real `InspectError::NotFound`, so the reason a probe degrades is
                 // the same string it would degrade to in production.
-                Some(detail) => Err(InspectError::NotFound { program: detail.to_string() }),
+                Some(detail) => Err(InspectError::NotFound {
+                    program: detail.to_string(),
+                }),
                 None => Ok(self.monitors.clone()),
             }
         }
@@ -715,7 +757,10 @@ mod tests {
 
     impl RecordingSettings {
         fn new(settings: RenderSettings) -> Self {
-            Self { settings, argv: std::cell::RefCell::new(Vec::new()) }
+            Self {
+                settings,
+                argv: std::cell::RefCell::new(Vec::new()),
+            }
         }
 
         fn argv(&self) -> Vec<String> {
@@ -767,7 +812,11 @@ mod tests {
     }
 
     fn settings_with(non_shader_cm: Option<i64>, interop: Option<i64>) -> RenderSettings {
-        RenderSettings { non_shader_cm, non_shader_cm_interop: interop, ctm_animation: Some(2) }
+        RenderSettings {
+            non_shader_cm,
+            non_shader_cm_interop: interop,
+            ctm_animation: Some(2),
+        }
     }
 
     /// Run the whole probe with fakes, and hand back everything a test may want to inspect.
@@ -805,7 +854,11 @@ mod tests {
     }
 
     fn run_ok(settings: RenderSettings) -> Run {
-        run_with(settings, vec![reflecting("DP-1"), reflecting("HDMI-A-1")], FakeBackend::new())
+        run_with(
+            settings,
+            vec![reflecting("DP-1"), reflecting("HDMI-A-1")],
+            FakeBackend::new(),
+        )
     }
 
     // -- BACKEND-7: the decision table, row by row ------------------------------------
@@ -816,20 +869,37 @@ mod tests {
     fn probe_reports_disabled_and_exit_two_when_non_shader_cm_is_three() {
         let run = run_ok(settings_with(Some(3), Some(2)));
         match &run.report.result {
-            ProbeResult::PresentButDisabled { reason, remediation } => {
-                assert!(reason.contains("non_shader_cm is 3"), "the reason must name the value: {reason}");
+            ProbeResult::PresentButDisabled {
+                reason,
+                remediation,
+            } => {
+                assert!(
+                    reason.contains("non_shader_cm is 3"),
+                    "the reason must name the value: {reason}"
+                );
                 assert!(
                     reason.contains("set_ctm_for_output writes are ignored"),
                     "the reason must say the writes are ignored: {reason}"
                 );
-                assert_eq!(remediation, REMEDIATION_NON_SHADER_CM, "the literal keyword line");
+                assert_eq!(
+                    remediation, REMEDIATION_NON_SHADER_CM,
+                    "the literal keyword line"
+                );
                 assert_eq!(remediation, "hyprctl keyword render:non_shader_cm 1");
             }
             other => panic!("non_shader_cm == 3 must be PresentButDisabled, got {other:?}"),
         }
-        assert_eq!(exit_code_for(&run.report), ExitCode::from(2), "P-1's exit code");
+        assert_eq!(
+            exit_code_for(&run.report),
+            ExitCode::from(2),
+            "P-1's exit code"
+        );
         assert_eq!(run.report.capability, TintCapability::Matrix);
-        assert_eq!(run.report.rendered_settings.non_shader_cm, Some(3), "the value is reported");
+        assert_eq!(
+            run.report.rendered_settings.non_shader_cm,
+            Some(3),
+            "the value is reported"
+        );
     }
 
     #[test]
@@ -838,9 +908,14 @@ mod tests {
             let run = run_ok(settings_with(Some(0), interop));
             match &run.report.result {
                 ProbeResult::PresentButDisabled { remediation, .. } => {
-                    assert_eq!(remediation, REMEDIATION_NON_SHADER_CM, "interop {interop:?} must not change the remediation");
+                    assert_eq!(
+                        remediation, REMEDIATION_NON_SHADER_CM,
+                        "interop {interop:?} must not change the remediation"
+                    );
                 }
-                other => panic!("non_shader_cm == 0 must be PresentButDisabled whatever interop is, got {other:?}"),
+                other => panic!(
+                    "non_shader_cm == 0 must be PresentButDisabled whatever interop is, got {other:?}"
+                ),
             }
             assert_eq!(exit_code_for(&run.report), ExitCode::from(2));
         }
@@ -853,12 +928,20 @@ mod tests {
         for non_shader_cm in [Some(1), Some(2)] {
             let run = run_ok(settings_with(non_shader_cm, Some(0)));
             match &run.report.result {
-                ProbeResult::PresentButDisabled { reason, remediation } => {
+                ProbeResult::PresentButDisabled {
+                    reason,
+                    remediation,
+                } => {
                     assert!(reason.contains("non_shader_cm_interop is 0"), "{reason}");
                     assert_eq!(remediation, REMEDIATION_INTEROP);
-                    assert_eq!(remediation, "hyprctl keyword render:non_shader_cm_interop 2");
+                    assert_eq!(
+                        remediation,
+                        "hyprctl keyword render:non_shader_cm_interop 2"
+                    );
                 }
-                other => panic!("interop 0 must disable even non_shader_cm {non_shader_cm:?}, got {other:?}"),
+                other => panic!(
+                    "interop 0 must disable even non_shader_cm {non_shader_cm:?}, got {other:?}"
+                ),
             }
             assert_eq!(exit_code_for(&run.report), ExitCode::from(2));
         }
@@ -866,7 +949,12 @@ mod tests {
 
     #[test]
     fn probe_reports_present_when_non_shader_cm_is_one_and_interop_is_two() {
-        for (a, b) in [(Some(1), Some(2)), (Some(1), Some(1)), (Some(2), Some(1)), (Some(2), None)] {
+        for (a, b) in [
+            (Some(1), Some(2)),
+            (Some(1), Some(1)),
+            (Some(2), Some(1)),
+            (Some(2), None),
+        ] {
             let run = run_ok(settings_with(a, b));
             assert_eq!(
                 run.report.result,
@@ -884,7 +972,11 @@ mod tests {
         // `RenderSettings::default()` — all three options unknown, e.g. a pre-0.52 build or no
         // `hyprctl` at all.
         let run = run_ok(RenderSettings::default());
-        assert_eq!(run.report.result, ProbeResult::Present, "unknown must not read as disabled");
+        assert_eq!(
+            run.report.result,
+            ProbeResult::Present,
+            "unknown must not read as disabled"
+        );
         assert_eq!(exit_code_for(&run.report), ExitCode::SUCCESS);
 
         // And every out-of-range integer, in both directions, at both extremes of `i64`.
@@ -936,16 +1028,42 @@ and the self-test decides — never guessed as `disable`"
     #[test]
     fn probe_self_test_reports_verified_when_the_read_back_reflects_the_write() {
         let mut be = FakeBackend::new();
-        let inspector = CountingInspector::returning(vec![reflecting("DP-1"), reflecting("HDMI-A-1")]);
+        let inspector =
+            CountingInspector::returning(vec![reflecting("DP-1"), reflecting("HDMI-A-1")]);
         let outcome = self_test(&mut be, &inspector);
-        assert_eq!(outcome, VerifyOutcome::Verified { monitors: 2 }, "{outcome:?}");
-        assert!(outcome.summary().starts_with("verified: 2 monitor(s)"), "{}", outcome.summary());
-        assert_eq!(inspector.calls(), 1, "P-17: exactly one read-back per self-test");
+        assert_eq!(
+            outcome,
+            VerifyOutcome::Verified { monitors: 2 },
+            "{outcome:?}"
+        );
+        assert!(
+            outcome.summary().starts_with("verified: 2 monitor(s)"),
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(
+            inspector.calls(),
+            1,
+            "P-17: exactly one read-back per self-test"
+        );
 
         // Two writes: the test matrix, then the restore. And the restore is identity.
-        assert_eq!(be.applied.len(), 2, "the probe must put the screen back: {:?}", be.applied);
-        assert_eq!(be.applied[0], extreme_matrix().c, "the first write is the test matrix");
-        assert_eq!(be.applied[1], Mat3::IDENTITY.c, "the second write is identity");
+        assert_eq!(
+            be.applied.len(),
+            2,
+            "the probe must put the screen back: {:?}",
+            be.applied
+        );
+        assert_eq!(
+            be.applied[0],
+            extreme_matrix().c,
+            "the first write is the test matrix"
+        );
+        assert_eq!(
+            be.applied[1],
+            Mat3::IDENTITY.c,
+            "the second write is identity"
+        );
         // D-8: the restore target is derived from nothing the backend reports, so no read of the
         // output list can be what makes it correct — and no second `monitors()` is needed to know it.
         assert_eq!(
@@ -956,7 +1074,11 @@ and the self-test decides — never guessed as `disable`"
         // BACKEND-6's boundary: the probe issues TWO applies whatever the output count is, because
         // fanning one matrix out to every live output is the **adapter's** job. A probe that fanned
         // out itself would be doing adapter work, and would double-write on a real backend.
-        assert_eq!(be.output_count(), 2, "this fake advertises two live outputs");
+        assert_eq!(
+            be.output_count(),
+            2,
+            "this fake advertises two live outputs"
+        );
         assert_eq!(be.applied.len(), 2, "two applies, not two-per-output");
     }
 
@@ -984,7 +1106,10 @@ and the self-test decides — never guessed as `disable`"
         let outcome = self_test(&mut be, &inspector);
         match &outcome {
             VerifyOutcome::AppliedNotVerifiable { reason } => {
-                assert!(reason.contains("not installed"), "the reason must say why: {reason}");
+                assert!(
+                    reason.contains("not installed"),
+                    "the reason must say why: {reason}"
+                );
             }
             other => panic!("a missing hyprctl is AppliedNotVerifiable, not {other:?}"),
         }
@@ -993,12 +1118,19 @@ and the self-test decides — never guessed as `disable`"
             summary.starts_with("applied, not verifiable"),
             "BACKEND-9's exact wording must be the PREFIX: {summary}"
         );
-        assert_eq!(summary, "applied, not verifiable (`/usr/bin/hyprctl` is not installed or not on PATH, so there is no read-back)");
+        assert_eq!(
+            summary,
+            "applied, not verifiable (`/usr/bin/hyprctl` is not installed or not on PATH, so there is no read-back)"
+        );
         // It is NOT a success and NOT a failure-with-evidence: the settings path already said
         // `Present`, so this is exit 0 with an honest caveat.
         assert!(!matches!(outcome, VerifyOutcome::Verified { .. }));
         assert!(!matches!(outcome, VerifyOutcome::NotApplied { .. }));
-        assert_eq!(be.applied.len(), 2, "the screen is still restored even when the read-back fails");
+        assert_eq!(
+            be.applied.len(),
+            2,
+            "the screen is still restored even when the read-back fails"
+        );
     }
 
     #[test]
@@ -1011,9 +1143,16 @@ and the self-test decides — never guessed as `disable`"
             "/tests/fixtures/hyprctl/monitors_malformed_ctm.json"
         ))
         .expect("the malformed fixture must be readable");
-        let parsed = crate::adapters::inspect::parse_monitors_json("hyprctl", &raw).expect("document parses");
-        assert_eq!(parsed[0].ctm, None, "the eight-element ctm collapses to None in the parser");
-        assert!(parsed[0].active(), "and the monitor itself is still a live one");
+        let parsed = crate::adapters::inspect::parse_monitors_json("hyprctl", &raw)
+            .expect("document parses");
+        assert_eq!(
+            parsed[0].ctm, None,
+            "the eight-element ctm collapses to None in the parser"
+        );
+        assert!(
+            parsed[0].active(),
+            "and the monitor itself is still a live one"
+        );
 
         let mut be = FakeBackend::new();
         let inspector = CountingInspector::returning(parsed);
@@ -1023,20 +1162,33 @@ and the self-test decides — never guessed as `disable`"
             summary.starts_with("applied, not verifiable"),
             "a malformed ctm must degrade to BACKEND-9's wording, not be read as identity: {summary}"
         );
-        assert!(summary.contains("well-formed"), "and must say why: {summary}");
-        assert_eq!(summary, "applied, not verifiable (monitor 0 (DP-1) reported no well-formed `ctm`, so the write cannot be confirmed either way)");
+        assert!(
+            summary.contains("well-formed"),
+            "and must say why: {summary}"
+        );
+        assert_eq!(
+            summary,
+            "applied, not verifiable (monitor 0 (DP-1) reported no well-formed `ctm`, so the write cannot be confirmed either way)"
+        );
         // The field-absent case is the same answer, by construction of `Option`.
         let mut be = FakeBackend::new();
         let inspector = CountingInspector::returning(vec![monitor(0, "DP-1", None, false)]);
-        assert!(self_test(&mut be, &inspector).summary().starts_with("applied, not verifiable"));
+        assert!(
+            self_test(&mut be, &inspector)
+                .summary()
+                .starts_with("applied, not verifiable")
+        );
     }
 
     #[test]
     fn probe_self_test_reports_applied_not_verifiable_when_no_live_monitor_exists() {
         let mut be = FakeBackend::new();
-        let inspector = CountingInspector::returning(vec![
-            monitor(0, "DP-1", Some(expected_after_wire()), true),
-        ]);
+        let inspector = CountingInspector::returning(vec![monitor(
+            0,
+            "DP-1",
+            Some(expected_after_wire()),
+            true,
+        )]);
         let outcome = self_test(&mut be, &inspector);
         assert!(
             outcome.summary().starts_with("applied, not verifiable"),
@@ -1051,26 +1203,44 @@ and the self-test decides — never guessed as `disable`"
         let mut be = FakeBackend::new();
         // Identity: the write went out and the compositor says it has nothing — P-1 arriving
         // through the read-back path.
-        let inspector = CountingInspector::returning(vec![monitor(0, "DP-1", Some(identity_ctm()), false)]);
+        let inspector =
+            CountingInspector::returning(vec![monitor(0, "DP-1", Some(identity_ctm()), false)]);
         let outcome = self_test(&mut be, &inspector);
         match &outcome {
             VerifyOutcome::NotApplied { reason } => {
                 assert!(reason.contains("does not reflect"), "{reason}");
-                assert!(reason.contains("DP-1"), "the reason must name the monitor: {reason}");
+                assert!(
+                    reason.contains("DP-1"),
+                    "the reason must name the monitor: {reason}"
+                );
             }
             other => panic!("a disagreeing read-back is NotApplied, not {other:?}"),
         }
-        assert!(outcome.summary().starts_with("applied but NOT observed"), "{}", outcome.summary());
+        assert!(
+            outcome.summary().starts_with("applied but NOT observed"),
+            "{}",
+            outcome.summary()
+        );
 
         // And through the whole report, it must be exit 2.
         let reader = RecordingSettings::new(settings_with(Some(1), Some(2)));
         let mut be = FakeBackend::new();
-        let inspector = CountingInspector::returning(vec![monitor(0, "DP-1", Some(identity_ctm()), false)]);
+        let inspector =
+            CountingInspector::returning(vec![monitor(0, "DP-1", Some(identity_ctm()), false)]);
         let report = {
             let inspector = &inspector;
-            run_probe(ProbeInput { backend: Some(&mut be), absent_detail: "", settings: &reader, inspector })
+            run_probe(ProbeInput {
+                backend: Some(&mut be),
+                absent_detail: "",
+                settings: &reader,
+                inspector,
+            })
         };
-        assert_eq!(report.result, ProbeResult::Present, "the settings said Present");
+        assert_eq!(
+            report.result,
+            ProbeResult::Present,
+            "the settings said Present"
+        );
         assert_eq!(
             exit_code_for(&report),
             ExitCode::from(2),
@@ -1091,7 +1261,11 @@ and the self-test decides — never guessed as `disable`"
         }
         // A backend that refuses EVERYTHING refuses the restore too, so the record is empty —
         // which is the honest outcome: nothing this process asked for reached the compositor.
-        assert_eq!(be.applied.len(), 0, "neither the test write nor the restore was accepted");
+        assert_eq!(
+            be.applied.len(),
+            0,
+            "neither the test write nor the restore was accepted"
+        );
     }
 
     /// One quantum is accepted; two is not. The direction matters too — see the next test.
@@ -1110,14 +1284,20 @@ and the self-test decides — never guessed as `disable`"
             // Perturb the green coefficient ONLY, so a test cannot pass by luck on the other eight.
             perturbed[4] += delta;
             let mut be = FakeBackend::new();
-            let inspector = CountingInspector::returning(vec![monitor(0, "DP-1", Some(perturbed), false)]);
+            let inspector =
+                CountingInspector::returning(vec![monitor(0, "DP-1", Some(perturbed), false)]);
             let outcome = self_test(&mut be, &inspector);
             let verified = matches!(outcome, VerifyOutcome::Verified { .. });
             assert_eq!(
-                verified, should_verify,
+                verified,
+                should_verify,
                 "a {delta:+.6} (= {:.2} LSB) perturbation must {}",
                 delta.abs() / L,
-                if should_verify { "verify" } else { "NOT verify" }
+                if should_verify {
+                    "verify"
+                } else {
+                    "NOT verify"
+                }
             );
         }
     }
@@ -1131,8 +1311,14 @@ and the self-test decides — never guessed as `disable`"
         for value in [0.0, 0.125, 0.25, 0.3, 0.5, 0.7, 0.999, 1.0, 1.5, 100.0] {
             let wire = S24_8.encode(&Mat3::diagonal(value, value, value));
             let back = S24_8.decode(&wire);
-            assert!(back[0] <= value, "truncation is toward zero, so {back:?} <= {value}");
-            assert!((value - back[0]).abs() <= L, "{value} -> {back:?} is within one quantum");
+            assert!(
+                back[0] <= value,
+                "truncation is toward zero, so {back:?} <= {value}"
+            );
+            assert!(
+                (value - back[0]).abs() <= L,
+                "{value} -> {back:?} is within one quantum"
+            );
         }
     }
 
@@ -1146,9 +1332,13 @@ and the self-test decides — never guessed as `disable`"
         let mut off_diagonal = base;
         off_diagonal[1] += 0.25; // row 0, column 1 — never touched by a diagonal
         let mut be = FakeBackend::new();
-        let inspector = CountingInspector::returning(vec![monitor(0, "DP-1", Some(off_diagonal), false)]);
+        let inspector =
+            CountingInspector::returning(vec![monitor(0, "DP-1", Some(off_diagonal), false)]);
         assert!(
-            !matches!(self_test(&mut be, &inspector), VerifyOutcome::Verified { .. }),
+            !matches!(
+                self_test(&mut be, &inspector),
+                VerifyOutcome::Verified { .. }
+            ),
             "a matrix that differs ONLY off the diagonal must not verify"
         );
         // And the exact expected vector, written out, so the nine positions are pinned rather than
@@ -1187,7 +1377,10 @@ and the self-test decides — never guessed as `disable`"
 
         // 1. It is DATA, and it is in the report.
         let dumped = format!("{:?}", run.report.result);
-        assert!(dumped.contains("hyprctl keyword render:non_shader_cm 1"), "{dumped}");
+        assert!(
+            dumped.contains("hyprctl keyword render:non_shader_cm 1"),
+            "{dumped}"
+        );
         match &run.report.result {
             ProbeResult::PresentButDisabled { remediation, .. } => {
                 assert_eq!(remediation, REMEDIATION_NON_SHADER_CM);
@@ -1218,17 +1411,32 @@ and the self-test decides — never guessed as `disable`"
                 "hyprctl getoption render:ctm_animation -j",
             ]
         );
-        assert_eq!(live.inspector_calls, 1, "one monitors -j for the whole probe");
+        assert_eq!(
+            live.inspector_calls, 1,
+            "one monitors -j for the whole probe"
+        );
         assert!(
             all.iter().all(|a| !a.contains("keyword")),
             "NO invocation may spell `keyword`: {all:?}"
         );
         // ...and the disabled runs spawned nothing beyond their three getoption reads.
-        assert_eq!(run.inspector_calls, 0, "a decided probe never reads back: {all:?}");
+        assert_eq!(
+            run.inspector_calls, 0,
+            "a decided probe never reads back: {all:?}"
+        );
 
         // 3. The screen went test-then-identity, and nothing else was written.
-        assert_eq!(live.backend.applied.len(), 2, "test write + restore: {:?}", live.backend.applied);
-        assert_eq!(live.backend.applied[1], Mat3::IDENTITY.c, "and the restore is identity");
+        assert_eq!(
+            live.backend.applied.len(),
+            2,
+            "test write + restore: {:?}",
+            live.backend.applied
+        );
+        assert_eq!(
+            live.backend.applied[1],
+            Mat3::IDENTITY.c,
+            "and the restore is identity"
+        );
     }
 
     // -- BACKEND-10: the exit-code contract as a TABLE --------------------------------
@@ -1240,7 +1448,10 @@ and the self-test decides — never guessed as `disable`"
         // 0 — Present, verified.
         let ok = run_ok(settings_with(Some(1), Some(2)));
         assert_eq!(ok.report.result, ProbeResult::Present);
-        assert_eq!(ok.report.verify, Some(VerifyOutcome::Verified { monitors: 2 }));
+        assert_eq!(
+            ok.report.verify,
+            Some(VerifyOutcome::Verified { monitors: 2 })
+        );
         assert_eq!(exit_code_for(&ok.report), ExitCode::SUCCESS);
 
         // 2 — no capability. Three distinct reasons, one code.
@@ -1249,16 +1460,29 @@ and the self-test decides — never guessed as `disable`"
 
         let absent = ProbeReport::absent(&RenderSettings::default(), "not in wl_registry");
         assert_eq!(absent.result, ProbeResult::Absent);
-        assert_eq!(exit_code_for(&absent), ExitCode::from(2), "absent is 2, NOT 4");
+        assert_eq!(
+            exit_code_for(&absent),
+            ExitCode::from(2),
+            "absent is 2, NOT 4"
+        );
 
         let mut refusing = FakeBackend::refusing();
         let inspector = CountingInspector::returning(vec![reflecting("DP-1")]);
         let reader = RecordingSettings::new(settings_with(Some(1), Some(2)));
         let not_applied = {
             let inspector = &inspector;
-            run_probe(ProbeInput { backend: Some(&mut refusing), absent_detail: "", settings: &reader, inspector })
+            run_probe(ProbeInput {
+                backend: Some(&mut refusing),
+                absent_detail: "",
+                settings: &reader,
+                inspector,
+            })
         };
-        assert_eq!(exit_code_for(&not_applied), ExitCode::from(2), "NotApplied is 2");
+        assert_eq!(
+            exit_code_for(&not_applied),
+            ExitCode::from(2),
+            "NotApplied is 2"
+        );
 
         // 3 — a CTM conflict, from its OWN function, deliberately not from ProbeResult.
         assert_eq!(exit_code_for_conflict(), ExitCode::from(3));
@@ -1282,15 +1506,38 @@ and the self-test decides — never guessed as `disable`"
     #[test]
     fn probe_conflict_yields_three_and_is_not_modelled_as_no_capability() {
         let be = FakeBackend::with_conflict("hyprsunset");
-        let run = run_with(settings_with(Some(1), Some(2)), vec![reflecting("DP-1")], be);
-        assert_eq!(run.report.result, ProbeResult::Present, "the CTM protocol IS present");
-        assert!(is_conflict(&run.report), "the conflict note must be recognised: {:?}", run.report.notes);
-        assert!(run.report.notes.iter().any(|n| n.contains("hyprsunset")), "{:?}", run.report.notes);
+        let run = run_with(
+            settings_with(Some(1), Some(2)),
+            vec![reflecting("DP-1")],
+            be,
+        );
+        assert_eq!(
+            run.report.result,
+            ProbeResult::Present,
+            "the CTM protocol IS present"
+        );
+        assert!(
+            is_conflict(&run.report),
+            "the conflict note must be recognised: {:?}",
+            run.report.notes
+        );
+        assert!(
+            run.report.notes.iter().any(|n| n.contains("hyprsunset")),
+            "{:?}",
+            run.report.notes
+        );
         // exit_code_for itself does NOT know about 3 — that is the deliberate separation.
         assert_eq!(exit_code_for(&run.report), ExitCode::SUCCESS);
         assert_eq!(exit_code_for_conflict(), ExitCode::from(3));
         assert_ne!(exit_code_for(&run.report), exit_code_for_conflict());
-        assert_eq!(run.report.notes.iter().filter(|n| n.contains("hyprsunset")).count(), 1);
+        assert_eq!(
+            run.report
+                .notes
+                .iter()
+                .filter(|n| n.contains("hyprsunset"))
+                .count(),
+            1
+        );
     }
 
     /// No conflict ⇒ `is_conflict` is false, so a caller cannot accidentally exit 3.
@@ -1305,7 +1552,11 @@ and the self-test decides — never guessed as `disable`"
     #[test]
     fn probe_renders_the_ctm_animation_note_without_configuring_it() {
         let run = run_ok(settings_with(Some(1), Some(2)));
-        assert_eq!(run.report.rendered_settings.ctm_animation, Some(2), "the value is REPORTED");
+        assert_eq!(
+            run.report.rendered_settings.ctm_animation,
+            Some(2),
+            "the value is REPORTED"
+        );
         let note = run
             .report
             .notes
@@ -1314,25 +1565,48 @@ and the self-test decides — never guessed as `disable`"
             .expect("the ctm_animation note must be present");
         assert!(note.contains("auto"), "{note}");
         assert!(note.contains("double-animated"), "{note}");
-        assert!(note.contains("hyprctl keyword render:ctm_animation 0"), "the remediation line: {note}");
+        assert!(
+            note.contains("hyprctl keyword render:ctm_animation 0"),
+            "the remediation line: {note}"
+        );
         assert!(
             note.contains("meredian does not change this setting"),
             "and it must say so out loud: {note}"
         );
-        assert_eq!(note, CTM_ANIMATION_NOTE, "the note is the constant, verbatim");
+        assert_eq!(
+            note, CTM_ANIMATION_NOTE,
+            "the note is the constant, verbatim"
+        );
         // Not configured: the only writes were the test matrix and the restore.
-        assert_eq!(run.backend.applied, vec![extreme_matrix().c, Mat3::IDENTITY.c]);
+        assert_eq!(
+            run.backend.applied,
+            vec![extreme_matrix().c, Mat3::IDENTITY.c]
+        );
 
         // Not a note when the value is not 2, and not a note when the probe is not `Present`.
-        let other = run_ok(RenderSettings { ctm_animation: Some(0), ..settings_with(Some(1), Some(2)) });
+        let other = run_ok(RenderSettings {
+            ctm_animation: Some(0),
+            ..settings_with(Some(1), Some(2))
+        });
         assert!(
-            !other.report.notes.iter().any(|n| n.contains("render:ctm_animation")),
+            !other
+                .report
+                .notes
+                .iter()
+                .any(|n| n.contains("render:ctm_animation")),
             "ctm_animation 0 needs no note: {:?}",
             other.report.notes
         );
-        let disabled = run_ok(RenderSettings { ctm_animation: Some(2), ..settings_with(Some(3), Some(2)) });
+        let disabled = run_ok(RenderSettings {
+            ctm_animation: Some(2),
+            ..settings_with(Some(3), Some(2))
+        });
         assert!(
-            !disabled.report.notes.iter().any(|n| n.contains("double-animated")),
+            !disabled
+                .report
+                .notes
+                .iter()
+                .any(|n| n.contains("double-animated")),
             "the note is for a working compositor, not for a disabled one: {:?}",
             disabled.report.notes
         );
@@ -1349,7 +1623,12 @@ and the self-test decides — never guessed as `disable`"
         let inspector = CountingInspector::failing("hyprctl");
         let report = {
             let inspector = &inspector;
-            run_probe(ProbeInput { backend: Some(&mut be), absent_detail: "", settings: &reader, inspector })
+            run_probe(ProbeInput {
+                backend: Some(&mut be),
+                absent_detail: "",
+                settings: &reader,
+                inspector,
+            })
         };
         match &report.verify {
             Some(VerifyOutcome::AppliedNotVerifiable { .. }) => {}
@@ -1357,7 +1636,11 @@ and the self-test decides — never guessed as `disable`"
         }
         let summary = report.verify.as_ref().expect("verify is Some").summary();
         assert!(summary.starts_with("applied, not verifiable"), "{summary}");
-        assert_eq!(exit_code_for(&report), ExitCode::SUCCESS, "an unverifiable apply is not a failure");
+        assert_eq!(
+            exit_code_for(&report),
+            ExitCode::SUCCESS,
+            "an unverifiable apply is not a failure"
+        );
     }
 
     /// The self-test runs only when the settings did not already settle it. Running it on a
@@ -1366,10 +1649,20 @@ and the self-test decides — never guessed as `disable`"
     #[test]
     fn probe_skips_the_self_test_when_the_settings_already_decided() {
         let run = run_ok(settings_with(Some(3), Some(2)));
-        assert!(matches!(run.report.result, ProbeResult::PresentButDisabled { .. }));
-        assert_eq!(run.report.verify, None, "no self-test on a known-disabled compositor");
+        assert!(matches!(
+            run.report.result,
+            ProbeResult::PresentButDisabled { .. }
+        ));
+        assert_eq!(
+            run.report.verify, None,
+            "no self-test on a known-disabled compositor"
+        );
         assert_eq!(run.inspector_calls, 0, "and therefore no read-back");
-        assert!(run.backend.applied.is_empty(), "and no write at all: {:?}", run.backend.applied);
+        assert!(
+            run.backend.applied.is_empty(),
+            "and no write at all: {:?}",
+            run.backend.applied
+        );
     }
 
     /// The absent path spawns nothing and writes nothing.
@@ -1386,9 +1679,17 @@ and the self-test decides — never guessed as `disable`"
         assert_eq!(report.result, ProbeResult::Absent);
         assert_eq!(report.capability, TintCapability::None);
         assert_eq!(report.verify, None);
-        assert_eq!(exit_code_for(&report), ExitCode::from(2), "absent is 2, never 4");
+        assert_eq!(
+            exit_code_for(&report),
+            ExitCode::from(2),
+            "absent is 2, never 4"
+        );
         assert_eq!(inspector.calls(), 0, "nothing to read back from");
-        assert!(report.notes.iter().any(|n| n.contains("wl_registry")), "{:?}", report.notes);
+        assert!(
+            report.notes.iter().any(|n| n.contains("wl_registry")),
+            "{:?}",
+            report.notes
+        );
     }
 
     // -- the registry dump: the permanent five-second answer to Q-1 --------------------
@@ -1403,11 +1704,17 @@ and the self-test decides — never guessed as `disable`"
         let absent = RegistryVerdict::of(&niri);
         assert_eq!(absent, RegistryVerdict::Absent { listed: 3 });
         let line = absent.line();
-        assert!(line.contains(CTM_MANAGER_INTERFACE), "the verdict must name the target: {line}");
+        assert!(
+            line.contains(CTM_MANAGER_INTERFACE),
+            "the verdict must name the target: {line}"
+        );
         assert!(line.contains("ABSENT"), "{line}");
         assert_eq!(absent.exit_code(), ExitCode::from(2));
 
-        let present = RegistryVerdict::of(&[("wl_output".to_string(), 4), (CTM_MANAGER_INTERFACE.to_string(), 2)]);
+        let present = RegistryVerdict::of(&[
+            ("wl_output".to_string(), 4),
+            (CTM_MANAGER_INTERFACE.to_string(), 2),
+        ]);
         assert_eq!(present, RegistryVerdict::Present);
         assert!(present.line().contains("IS PRESENT"), "{}", present.line());
         assert_eq!(present.exit_code(), ExitCode::SUCCESS);
@@ -1415,7 +1722,10 @@ and the self-test decides — never guessed as `disable`"
         // Presence, not a substring of the protocol name: the wrong search term is a silent
         // "absent", which is the exact bug this constant exists to make impossible.
         assert!(present.line().contains("hyprland_ctm_control_manager_v1"));
-        assert_eq!(RegistryVerdict::of(&[("hyprland-ctm-control-v1".to_string(), 1)]), RegistryVerdict::Absent { listed: 1 });
+        assert_eq!(
+            RegistryVerdict::of(&[("hyprland-ctm-control-v1".to_string(), 1)]),
+            RegistryVerdict::Absent { listed: 1 }
+        );
     }
 
     #[test]
@@ -1429,9 +1739,15 @@ and the self-test decides — never guessed as `disable`"
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4, "three globals plus the verdict: {text:?}");
         for (interface, version) in &globals {
-            assert!(lines.contains(&format!("  {interface} v{version}").as_str()), "missing {interface}: {text:?}");
+            assert!(
+                lines.contains(&format!("  {interface} v{version}").as_str()),
+                "missing {interface}: {text:?}"
+            );
         }
-        assert!(lines[3].starts_with("verdict: "), "the verdict must come LAST: {text:?}");
+        assert!(
+            lines[3].starts_with("verdict: "),
+            "the verdict must come LAST: {text:?}"
+        );
     }
 
     /// The single capability this protocol can express is a general 3×3.
@@ -1439,6 +1755,10 @@ and the self-test decides — never guessed as `disable`"
     fn probe_a_connected_backend_reports_matrix_capability() {
         let run = run_ok(settings_with(Some(1), Some(2)));
         assert_eq!(run.report.capability, TintCapability::Matrix);
-        assert_ne!(run.report.capability, TintCapability::Temperature, "CORE-1: no policy moves into the adapter");
+        assert_ne!(
+            run.report.capability,
+            TintCapability::Temperature,
+            "CORE-1: no policy moves into the adapter"
+        );
     }
 }

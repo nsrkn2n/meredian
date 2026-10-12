@@ -30,8 +30,8 @@ mod bus;
 use bus::*;
 
 use std::process::{Command, Output};
-use std::sync::mpsc::channel;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::Duration as StdDuration;
 
 use meredian::location::{BackoffSchedule, FIRST_FIX_TIMEOUT};
@@ -55,8 +55,12 @@ fn an_advisory_record_round_trips() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("location.toml");
 
-    write_advisory_to(&path, "could not acquire a GeoClue2 client: denied", 1_791_673_143)
-        .expect("a private write of an advisory");
+    write_advisory_to(
+        &path,
+        "could not acquire a GeoClue2 client: denied",
+        1_791_673_143,
+    )
+    .expect("a private write of an advisory");
 
     let record = read_record_at(&path).expect("what was written is read back");
     assert_eq!(
@@ -96,8 +100,12 @@ fn advisory_overwritten_by_fix_record() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("location.toml");
 
-    write_advisory_to(&path, "no usable GeoClue bus (connection refused)", 1_791_673_000)
-        .expect("the advisory is written first");
+    write_advisory_to(
+        &path,
+        "no usable GeoClue bus (connection refused)",
+        1_791_673_000,
+    )
+    .expect("the advisory is written first");
     assert!(
         matches!(read_record_at(&path), Some(CacheRecord::Advisory { .. })),
         "🔴 PLANTED POSITIVE: before the fix arrives the record IS the advisory, so the assertion \
@@ -109,7 +117,11 @@ fn advisory_overwritten_by_fix_record() {
 
     match read_record_at(&path).expect("the newest record is readable") {
         CacheRecord::Fix(back) => {
-            assert_eq!(back.lat(), fix.lat(), "and it is the FIX, not the advisory's shadow");
+            assert_eq!(
+                back.lat(),
+                fix.lat(),
+                "and it is the FIX, not the advisory's shadow"
+            );
             assert_eq!(back.lon(), fix.lon());
         }
         other => panic!("🔴 a later fix must REPLACE the advisory, not coexist with it: {other:?}"),
@@ -368,7 +380,9 @@ fn out_text(out: &Output) -> String {
 }
 
 fn exit_code(out: &Output) -> i32 {
-    out.status.code().expect("the binary exited via a code, not a signal")
+    out.status
+        .code()
+        .expect("the binary exited via a code, not a signal")
 }
 
 /// One line from a report, by its exact prefix.
@@ -433,7 +447,10 @@ fn fresh_fix_record_labels_auto_geoclue_3km_2m_ago() {
         "🔴 the requirement's example, verbatim and to one decimal. Full report:\n{text}"
     );
     assert_eq!(line(&text, "location source:"), "location source: auto");
-    assert_eq!(line(&text, "location accuracy_m:"), "location accuracy_m: 3000");
+    assert_eq!(
+        line(&text, "location accuracy_m:"),
+        "location accuracy_m: 3000"
+    );
     // 🔴 PARSED, NOT SPELLED, because the CLI reads its OWN clock: the age is 120 s only to within
     // the second that elapses between this test's `now` and the child's. Asserting the literal 120
     // would be a flake waiting for a slow box, and asserting a RANGE that includes 0 would pass on a
@@ -452,7 +469,10 @@ fn fresh_fix_record_labels_auto_geoclue_3km_2m_ago() {
         !label.contains("cached"),
         "🔴 PLANTED POSITIVE: a fix 120 s old is LIVE, not cached. Got {label:?}"
     );
-    assert!(!label.contains("unavailable"), "and not unavailable: {label:?}");
+    assert!(
+        !label.contains("unavailable"),
+        "and not unavailable: {label:?}"
+    );
     assert!(!label.contains("manual"), "and not manual: {label:?}");
 }
 
@@ -515,10 +535,21 @@ fn stale_record_falls_to_auto_cached() {
 #[test]
 fn config_coords_label_manual() {
     let (state, cfg) = env_scratch();
-    std::fs::write(cfg.path().join("config.toml"), "[schedule]\nmode = \"auto\"\n[location]\nlat = 51.5074\nlon = -0.1278\n")
-        .expect("write the tier-1 config");
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        "[schedule]\nmode = \"auto\"\n[location]\nlat = 51.5074\nlon = -0.1278\n",
+    )
+    .expect("write the tier-1 config");
 
-    let out = run_status(&["status", "--config", cfg.path().join("config.toml").to_str().expect("utf8 path")], state.path(), cfg.path());
+    let out = run_status(
+        &[
+            "status",
+            "--config",
+            cfg.path().join("config.toml").to_str().expect("utf8 path"),
+        ],
+        state.path(),
+        cfg.path(),
+    );
     let text = out_text(&out);
 
     assert_eq!(
@@ -545,7 +576,10 @@ fn config_coords_label_manual() {
         !line(&text, "location:").contains("on/off times"),
         "🔴 PLANTED POSITIVE: config coordinates are a different label from a manual schedule"
     );
-    assert!(!line(&text, "location:").contains("auto"), "and not an auto label");
+    assert!(
+        !line(&text, "location:").contains("auto"),
+        "and not an auto label"
+    );
 }
 
 /// An advisory record reaches the label, words and all.
@@ -570,8 +604,16 @@ fn advisory_record_names_the_reason() {
         "location: unavailable ('meredian' disallowed, no agent for UID 1001)",
         "🔴 F4: the reason text round-trips into the label. Full report:\n{text}"
     );
-    assert_eq!(line(&text, "location source:"), "location source: unavailable");
-    for prefix in ["location lat:", "location lon:", "location accuracy_m:", "location age_s:"] {
+    assert_eq!(
+        line(&text, "location source:"),
+        "location source: unavailable"
+    );
+    for prefix in [
+        "location lat:",
+        "location lon:",
+        "location accuracy_m:",
+        "location age_s:",
+    ] {
         assert_eq!(
             line(&text, prefix),
             format!("{prefix} n/a"),
@@ -600,7 +642,10 @@ fn no_record_no_config_labels_unavailable_no_source() {
         "location: unavailable (no location source)",
         "Full report:\n{text}"
     );
-    assert_eq!(line(&text, "location source:"), "location source: unavailable");
+    assert_eq!(
+        line(&text, "location source:"),
+        "location source: unavailable"
+    );
     // The planted positive against the advisory case: no reason was recorded, so none is claimed.
     assert!(!line(&text, "location:").contains("disallowed"));
     assert!(!line(&text, "location:").contains("auto ("));
@@ -615,7 +660,11 @@ fn manual_schedule_labels_on_off_times_with_four_na() {
         .expect("write a manual config that ALSO carries coordinates");
 
     let out = run_status(
-        &["status", "--config", cfg.path().join("config.toml").to_str().expect("utf8 path")],
+        &[
+            "status",
+            "--config",
+            cfg.path().join("config.toml").to_str().expect("utf8 path"),
+        ],
         state.path(),
         cfg.path(),
     );
@@ -629,10 +678,18 @@ fn manual_schedule_labels_on_off_times_with_four_na() {
         "location: manual (on/off times)",
         "a manual schedule is a decision not to use location at all. Full report:\n{text}"
     );
-    for prefix in ["location lat:", "location lon:", "location accuracy_m:", "location age_s:"] {
+    for prefix in [
+        "location lat:",
+        "location lon:",
+        "location accuracy_m:",
+        "location age_s:",
+    ] {
         assert_eq!(line(&text, prefix), format!("{prefix} n/a"));
     }
-    assert!(!text.contains("51.5074"), "🔴 the coordinates must not leak into the report");
+    assert!(
+        !text.contains("51.5074"),
+        "🔴 the coordinates must not leak into the report"
+    );
 }
 
 /// `--help` still names `--json`, and 05-05 appends `--config` rather than rewriting the line.
@@ -646,7 +703,10 @@ fn status_help_still_names_json_and_now_names_config() {
     assert_eq!(exit_code(&out), 0, "the help arm exits 0");
     let text = out_text(&out);
     assert!(text.contains("usage: meredian status [--json]"), "{text}");
-    assert!(text.contains("--config"), "and it names the flag 05-05 added: {text}");
+    assert!(
+        text.contains("--config"),
+        "and it names the flag 05-05 added: {text}"
+    );
 }
 
 /// The no-Wayland gate is UNCHANGED: `status` still refuses where it refused, with the same exit 4.

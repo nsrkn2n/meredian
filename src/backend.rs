@@ -55,7 +55,7 @@
 //! rather than as a missing suite.
 
 use crate::core::engine::Frame;
-use crate::core::mat3::{clamp_non_negative, ColorDomain, Mat3};
+use crate::core::mat3::{ColorDomain, Mat3, clamp_non_negative};
 
 // ---------------------------------------------------------------------------
 // BACKEND-2 — the capability vocabulary, with REQUIREMENTS.md's exact variant names.
@@ -226,7 +226,10 @@ impl std::fmt::Display for AdapterError {
                  matrix in place, so the frame before this one is still what is on screen"
             ),
             Self::Unavailable { detail } => {
-                write!(f, "this compositor is not one this adapter can drive ({detail})")
+                write!(
+                    f,
+                    "this compositor is not one this adapter can drive ({detail})"
+                )
             }
         }
     }
@@ -432,7 +435,11 @@ mod tests {
     /// would make the quality report indistinguishable from stable, and nothing else would notice.
     #[test]
     fn selector_quality_has_exactly_three_variants_and_all_three_are_distinct() {
-        let all = [SelectorQuality::Stable, SelectorQuality::BestEffort, SelectorQuality::Index];
+        let all = [
+            SelectorQuality::Stable,
+            SelectorQuality::BestEffort,
+            SelectorQuality::Index,
+        ];
         assert_eq!(all.len(), 3, "Q-7's three tiers are the whole vocabulary");
         for (i, a) in all.iter().enumerate() {
             for (j, b) in all.iter().enumerate() {
@@ -457,7 +464,9 @@ mod tests {
     }
 
     fn unmarshal(wire: &[i32; 9]) -> Mat3 {
-        Mat3 { c: S24_8.decode(wire) }
+        Mat3 {
+            c: S24_8.decode(wire),
+        }
     }
 
     // -- the worked table, asserted as exact integers and exact floats ---------------
@@ -466,7 +475,10 @@ mod tests {
     fn s24_8_identity_encodes_to_the_exact_wire_payload_and_back() {
         assert_eq!(marshal(&Mat3::IDENTITY), [256, 0, 0, 0, 256, 0, 0, 0, 256]);
         // bit-identical, not approximately: 1.0 and 0.0 are both dyadic rationals.
-        assert_eq!(unmarshal(&[256, 0, 0, 0, 256, 0, 0, 0, 256]), Mat3::IDENTITY);
+        assert_eq!(
+            unmarshal(&[256, 0, 0, 0, 256, 0, 0, 0, 256]),
+            Mat3::IDENTITY
+        );
         assert!(unmarshal(&marshal(&Mat3::IDENTITY)).is_identity());
     }
 
@@ -484,7 +496,12 @@ mod tests {
 
         // The diagonal landed on 0/4/8 — that is the row-major proof, and it is only
         // consistent with row-major.
-        assert_eq!([back.c[1], back.c[2], back.c[3], back.c[5], back.c[6], back.c[7]], [0.0; 6]);
+        assert_eq!(
+            [
+                back.c[1], back.c[2], back.c[3], back.c[5], back.c[6], back.c[7]
+            ],
+            [0.0; 6]
+        );
     }
 
     #[test]
@@ -540,7 +557,10 @@ mod tests {
         // Both routes agree here, unlike INFINITY: `(NaN * 256.) as i32` is 0, and
         // `clamp_non_negative(NaN)` is 0.0 so the clamped path is 0 as well.
         assert_eq!(s24_8_encode(f64::NAN), 0);
-        assert_eq!(marshal(&Mat3::diagonal(f64::NAN, f64::NAN, f64::NAN)), [0; 9]);
+        assert_eq!(
+            marshal(&Mat3::diagonal(f64::NAN, f64::NAN, f64::NAN)),
+            [0; 9]
+        );
     }
 
     #[test]
@@ -548,14 +568,36 @@ mod tests {
         // Hyprland raises `invalid_matrix` for a negative coefficient and does NOT clamp, so
         // a negative on the wire is the one genuinely dangerous output of this codec.
         let hostile = Mat3 {
-            c: [-1.0, -0.5, -1e-30, -12345.678, -f64::MIN_POSITIVE, -0.0, -1.0 / 512.0, -7.0, -1e300],
+            c: [
+                -1.0,
+                -0.5,
+                -1e-30,
+                -12345.678,
+                -f64::MIN_POSITIVE,
+                -0.0,
+                -1.0 / 512.0,
+                -7.0,
+                -1e300,
+            ],
         };
         let wire = marshal(&hostile);
         assert!(wire.iter().all(|w| *w >= 0), "clamp failed: {wire:?}");
 
         // And the same holds for the non-finite inputs, which route to 0 rather than to a
         // saturated maximum. Documented divergence from `s24_8_encode`, asserted on purpose.
-        let non_finite = Mat3 { c: [f64::INFINITY, f64::NAN, f64::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let non_finite = Mat3 {
+            c: [
+                f64::INFINITY,
+                f64::NAN,
+                f64::NEG_INFINITY,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+        };
         assert_eq!(marshal(&non_finite), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
         // ...whereas the RAW wire formula saturates INFINITY. Both are legal on the wire; the
         // clamp is preferred because 0 is at least the colour the caller's arithmetic meant.
@@ -576,7 +618,12 @@ mod tests {
 
     #[test]
     fn s24_8_decode_is_the_exact_inverse_of_encode_on_the_wire() {
-        for wire in [[0i32; 9], [1, 2, 3, 4, 5, 6, 7, 8, 9], [i32::MAX; 9], [256, 0, 0, 0, 179, 0, 0, 0, 115]] {
+        for wire in [
+            [0i32; 9],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            [i32::MAX; 9],
+            [256, 0, 0, 0, 179, 0, 0, 0, 115],
+        ] {
             let m = unmarshal(&wire);
             assert_eq!(marshal(&m), wire, "round trip changed {wire:?}");
         }

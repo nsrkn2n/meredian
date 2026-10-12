@@ -39,10 +39,11 @@
 //! never a compositor observation. It exists so the seam is exercisable in this crate; it is not
 //! evidence that a real compositor holds the matrix.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::backend::{
-    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, SelectorQuality, S24_8,
+    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
+    SelectorQuality,
 };
 use crate::core::engine::Frame;
 use crate::core::mat3::{ColorDomain, Mat3};
@@ -116,7 +117,11 @@ impl FakeBackend {
         }
         for o in &outputs {
             if let Some(m) = o.mirror_of {
-                assert!(seen.contains(&m), "FakeOutput {} mirrors unknown id {m}", o.id);
+                assert!(
+                    seen.contains(&m),
+                    "FakeOutput {} mirrors unknown id {m}",
+                    o.id
+                );
             }
         }
         let names = outputs.iter().map(|o| format!("fake-{}", o.id)).collect();
@@ -143,7 +148,9 @@ impl FakeBackend {
             .map(|(i, (_, mirror))| FakeOutput {
                 id: i as u32 + FIRST_FAKE_REGISTRY_NAME,
                 mirror_of: mirror.map(|m| {
-                    id_of(m).unwrap_or_else(|| panic!("mirrored(): no output named {m:?} in this fixture"))
+                    id_of(m).unwrap_or_else(|| {
+                        panic!("mirrored(): no output named {m:?} in this fixture")
+                    })
                 }),
             })
             .collect();
@@ -193,15 +200,21 @@ impl FakeBackend {
     /// order would make an index-based assertion meaningless.
     pub fn add_output(&mut self, o: FakeOutput) -> &mut Self {
         assert!(
-            self.outputs.last().is_none_or(|last| last.registry_name < o.id),
+            self.outputs
+                .last()
+                .is_none_or(|last| last.registry_name < o.id),
             "add_output must keep ids ascending; {} does not follow {}",
             o.id,
             self.outputs.last().map(|l| l.registry_name).unwrap_or(0)
         );
-        let mirror_ok = o.mirror_of.is_none_or(|m| {
-            self.outputs.iter().any(|e| e.registry_name == m) || m == o.id
-        });
-        assert!(mirror_ok, "add_output: {} mirrors unknown id {:?}", o.id, o.mirror_of);
+        let mirror_ok = o
+            .mirror_of
+            .is_none_or(|m| self.outputs.iter().any(|e| e.registry_name == m) || m == o.id);
+        assert!(
+            mirror_ok,
+            "add_output: {} mirrors unknown id {:?}",
+            o.id, o.mirror_of
+        );
         let name = format!("fake-{}", o.id);
         self.outputs.push(OutputInfo {
             registry_name: o.id,
@@ -265,7 +278,10 @@ impl FakeBackend {
 
     /// The output mirroring `id`, if the fixture says one does.
     pub fn mirror_of(&self, id: u32) -> Option<u32> {
-        self.topology.iter().find(|o| o.id == id).and_then(|o| o.mirror_of)
+        self.topology
+            .iter()
+            .find(|o| o.id == id)
+            .and_then(|o| o.mirror_of)
     }
 
     /// Emit a [`BackendEvent`] into the stream [`CtmBackend::events`] hands out.
@@ -289,7 +305,9 @@ impl CtmBackend for FakeBackend {
     fn apply_selection(&mut self, frame: &Frame, selected: &[u32]) -> Result<(), AdapterError> {
         if self.fail_next_apply {
             self.fail_next_apply = false;
-            return Err(AdapterError::Unavailable { detail: "fake".into() });
+            return Err(AdapterError::Unavailable {
+                detail: "fake".into(),
+            });
         }
         // P-11 / CORE-1, honoured exactly as `HyprlandBackend::apply_selection` honours it: the
         // CTM protocol is linear-RGB, so a `GammaEncoded` frame is REFUSED, never reinterpreted.
@@ -307,7 +325,14 @@ impl CtmBackend for FakeBackend {
             self.outputs
                 .iter()
                 .map(|o| {
-                    (o.registry_name, if selected.contains(&o.registry_name) { payload } else { identity })
+                    (
+                        o.registry_name,
+                        if selected.contains(&o.registry_name) {
+                            payload
+                        } else {
+                            identity
+                        },
+                    )
                 })
                 .collect(),
         );
@@ -343,7 +368,9 @@ impl CtmBackend for FakeBackend {
         self.flush();
         let want = S24_8.encode(&probe.matrix);
         self.commits.last().is_some_and(|c| {
-            !c.writes.is_empty() && c.writes.len() == self.outputs.len() && c.writes.iter().all(|(_, w)| *w == want)
+            !c.writes.is_empty()
+                && c.writes.len() == self.outputs.len()
+                && c.writes.iter().all(|(_, w)| *w == want)
         })
     }
 }
@@ -351,7 +378,11 @@ impl CtmBackend for FakeBackend {
 /// A linear-light frame wrapping `matrix`. `progress` is the caller's; nothing in this module
 /// reads it.
 pub fn linear(matrix: Mat3) -> Frame {
-    Frame { matrix, domain: ColorDomain::LinearLight, progress: 1.0 }
+    Frame {
+        matrix,
+        domain: ColorDomain::LinearLight,
+        progress: 1.0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +441,11 @@ mod tests {
     const IDENTITY_WIRE: [i32; 9] = [256, 0, 0, 0, 256, 0, 0, 0, 256];
 
     fn transpose(m: Mat3) -> Mat3 {
-        Mat3 { c: [m.c[0], m.c[3], m.c[6], m.c[1], m.c[4], m.c[7], m.c[2], m.c[5], m.c[8]] }
+        Mat3 {
+            c: [
+                m.c[0], m.c[3], m.c[6], m.c[1], m.c[4], m.c[7], m.c[2], m.c[5], m.c[8],
+            ],
+        }
     }
 
     /// The BACKEND-6 fixture: three live outputs, `DP-2` mirroring `DP-1`, plus the identity
@@ -439,19 +474,37 @@ mod tests {
         // 2. THREE writes — the per-frame output count BACKEND-6 requires, mirrors INCLUDED.
         //    A collapsed mirrored pair would make this 2, which is the whole regression.
         let commit = &be.commits()[0];
-        assert_eq!(commit.writes.len(), 3, "BACKEND-6: every live output is written, not one per connector");
+        assert_eq!(
+            commit.writes.len(),
+            3,
+            "BACKEND-6: every live output is written, not one per connector"
+        );
 
         // 3. ascending registry-name order, so a test can index into the record
-        assert_eq!(commit.writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![10, 11, 12]);
-        let names: Vec<&str> = commit.writes.iter().map(|(id, _)| be.name(*id).unwrap()).collect();
+        assert_eq!(
+            commit.writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        let names: Vec<&str> = commit
+            .writes
+            .iter()
+            .map(|(id, _)| be.name(*id).unwrap())
+            .collect();
         assert_eq!(names, vec!["DP-1", "HDMI-A-1", "DP-2"]);
 
         // 4. the mirrored pair received BYTE-IDENTICAL payloads
         let (dp1_id, dp2_id) = (be.topology()[0].id, be.topology()[2].id);
-        assert_eq!(be.mirror_of(dp2_id), Some(dp1_id), "the fixture must actually express the mirror");
+        assert_eq!(
+            be.mirror_of(dp2_id),
+            Some(dp1_id),
+            "the fixture must actually express the mirror"
+        );
         let dp1 = commit.writes.iter().find(|(id, _)| *id == dp1_id).unwrap();
         let dp2 = commit.writes.iter().find(|(id, _)| *id == dp2_id).unwrap();
-        assert_eq!(dp1.1, dp2.1, "the mirrored pair must receive identical matrices");
+        assert_eq!(
+            dp1.1, dp2.1,
+            "the mirrored pair must receive identical matrices"
+        );
 
         // 5. all three are equal, because the adapter has ONE `Frame` and Phase 2 has no per-output
         //    matrix at all. That is STRUCTURAL, and the test's value is catching an implementation
@@ -474,11 +527,15 @@ mod tests {
     fn fake_backend_the_mirrored_pair_fixture_is_not_transposition_invariant() {
         // Positivity first: the codec CLAMPS negatives to 0, which would make the transpose
         // comparison meaningless if any coefficient were negative.
-        assert!(ASYMMETRIC.c.iter().all(|v| *v >= 0.0), "the encoder clamps, so the fixture must be non-negative");
+        assert!(
+            ASYMMETRIC.c.iter().all(|v| *v >= 0.0),
+            "the encoder clamps, so the fixture must be non-negative"
+        );
         for i in 0..3usize {
             for j in (i + 1)..3usize {
                 assert_ne!(
-                    ASYMMETRIC.c[i * 3 + j], ASYMMETRIC.c[j * 3 + i],
+                    ASYMMETRIC.c[i * 3 + j],
+                    ASYMMETRIC.c[j * 3 + i],
                     "coefficient ({i},{j}) must differ from ({j},{i}) or the fixture is transposition-invariant"
                 );
             }
@@ -492,7 +549,10 @@ mod tests {
         );
         // And the literals the main test asserts are the ones the production encoder produces.
         assert_eq!(S24_8.encode(&ASYMMETRIC), ASYMMETRIC_WIRE);
-        assert!(!QuantizedIdentity::of(&ASYMMETRIC).0, "the fixture must not be the identity CTM");
+        assert!(
+            !QuantizedIdentity::of(&ASYMMETRIC).0,
+            "the fixture must not be the identity CTM"
+        );
     }
 
     /// Small local alias so the fixture test above does not import the reconciler's newtype just to
@@ -519,15 +579,29 @@ mod tests {
 
         // A hotplug. The new output has never been written, so the compositor is still holding it
         // at identity — an adapter that skipped "unchanged" outputs would leave it wrong.
-        be.add_output(FakeOutput { id: 12, mirror_of: Some(10) });
+        be.add_output(FakeOutput {
+            id: 12,
+            mirror_of: Some(10),
+        });
         r.invalidate();
-        assert_eq!(r.reconcile(&mut be, &frame, &[10, 12]).unwrap(), 2, "the new output is counted");
+        assert_eq!(
+            r.reconcile(&mut be, &frame, &[10, 12]).unwrap(),
+            2,
+            "the new output is counted"
+        );
         be.flush();
 
         assert_eq!(be.commits().len(), 2);
         let commit = &be.commits()[1];
-        assert_eq!(commit.writes.len(), 2, "the new output IS written, not just counted");
-        assert_eq!(commit.writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![10, 12]);
+        assert_eq!(
+            commit.writes.len(),
+            2,
+            "the new output IS written, not just counted"
+        );
+        assert_eq!(
+            commit.writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 12]
+        );
         assert_eq!(commit.writes[1].1, ASYMMETRIC_WIRE);
         assert!(commit.writes.iter().all(|(_, w)| *w == ASYMMETRIC_WIRE));
     }
@@ -540,26 +614,41 @@ mod tests {
         let mut r = Reconciler::s24_8();
         let identity = linear(Mat3::IDENTITY);
 
-        assert_eq!(r.reconcile(&mut be, &identity, &[10, 11, 12]).unwrap(), 3, "identity is a WRITE, not a no-op");
+        assert_eq!(
+            r.reconcile(&mut be, &identity, &[10, 11, 12]).unwrap(),
+            3,
+            "identity is a WRITE, not a no-op"
+        );
         be.flush();
 
         assert_eq!(be.commits().len(), 1);
         let commit = &be.commits()[0];
-        assert_eq!(commit.writes.len(), 3, "three outputs means three writes even at identity");
+        assert_eq!(
+            commit.writes.len(),
+            3,
+            "three outputs means three writes even at identity"
+        );
         assert!(
-            commit.writes.iter().all(|(_, w)| *w == [256, 0, 0, 0, 256, 0, 0, 0, 256]),
+            commit
+                .writes
+                .iter()
+                .all(|(_, w)| *w == [256, 0, 0, 0, 256, 0, 0, 0, 256]),
             "and they carry the identity payload: {commit:?}"
         );
 
         // And the converse, so the pair cannot be satisfied by "always skip identity":
         assert_eq!(
-            r.reconcile(&mut be, &linear(ASYMMETRIC), &[10, 11, 12]).unwrap(),
+            r.reconcile(&mut be, &linear(ASYMMETRIC), &[10, 11, 12])
+                .unwrap(),
             3,
             "a non-identity frame after identity is a change"
         );
         be.flush();
         assert_eq!(be.commits().len(), 2);
-        assert_ne!(be.commits()[1].writes[0].1, [256, 0, 0, 0, 256, 0, 0, 0, 256]);
+        assert_ne!(
+            be.commits()[1].writes[0].1,
+            [256, 0, 0, 0, 256, 0, 0, 0, 256]
+        );
     }
 
     /// 🔴 **06-06 / OUTPUTS-1: the fake records the SELECTION's complement as IDENTITY.**
@@ -571,23 +660,37 @@ mod tests {
     fn fake_backend_records_the_identity_complement() {
         let mut be = mirrored_trio();
         let frame = linear(ASYMMETRIC);
-        be.apply_selection(&frame, &[10]).expect("the fake does not refuse unless told to");
+        be.apply_selection(&frame, &[10])
+            .expect("the fake does not refuse unless told to");
         be.flush();
 
-        assert_eq!(be.applies().len(), 1, "the frame WAS handed to apply_selection");
+        assert_eq!(
+            be.applies().len(),
+            1,
+            "the frame WAS handed to apply_selection"
+        );
         assert_eq!(
             be.commits()[0].writes,
-            vec![(10, ASYMMETRIC_WIRE), (11, IDENTITY_WIRE), (12, IDENTITY_WIRE)],
+            vec![
+                (10, ASYMMETRIC_WIRE),
+                (11, IDENTITY_WIRE),
+                (12, IDENTITY_WIRE)
+            ],
             "the selected output carries the target; every other live output carries identity"
         );
 
         // The converse, so the fixture cannot be satisfied by "always write identity": selecting
         // the mirrored partner instead flips which output carries the target.
-        be.apply_selection(&frame, &[12]).expect("apply_selection again");
+        be.apply_selection(&frame, &[12])
+            .expect("apply_selection again");
         be.flush();
         assert_eq!(
             be.commits()[1].writes,
-            vec![(10, IDENTITY_WIRE), (11, IDENTITY_WIRE), (12, ASYMMETRIC_WIRE)],
+            vec![
+                (10, IDENTITY_WIRE),
+                (11, IDENTITY_WIRE),
+                (12, ASYMMETRIC_WIRE)
+            ],
             "the payloads follow the selection, not the enumeration"
         );
     }
@@ -600,7 +703,8 @@ mod tests {
     fn fake_backend_records_the_applied_frame_even_when_no_commit_follows() {
         let mut be = mirrored_trio();
         let frame = linear(ASYMMETRIC);
-        be.apply(&frame).expect("the fake does not refuse unless told to");
+        be.apply(&frame)
+            .expect("the fake does not refuse unless told to");
 
         assert_eq!(be.applies().len(), 1, "the frame WAS handed to apply");
         assert_eq!(be.applies()[0].matrix, ASYMMETRIC);
@@ -614,9 +718,17 @@ mod tests {
         be.flush();
         assert_eq!(be.commits().len(), 1);
         be.flush();
-        assert_eq!(be.commits().len(), 1, "a second flush with nothing staged is a no-op");
+        assert_eq!(
+            be.commits().len(),
+            1,
+            "a second flush with nothing staged is a no-op"
+        );
         assert!(be.pending_writes().is_none());
-        assert_eq!(be.applies().len(), 1, "and flushing does not re-record the apply");
+        assert_eq!(
+            be.applies().len(),
+            1,
+            "and flushing does not re-record the apply"
+        );
     }
 
     #[test]
@@ -624,16 +736,28 @@ mod tests {
         // P-11, honoured exactly as the real adapter honours it. If the fake did NOT refuse, every
         // reconciler test built on it would be testing a backend that silently reinterprets colour.
         let mut be = mirrored_trio();
-        let gamma = Frame { matrix: ASYMMETRIC, domain: ColorDomain::GammaEncoded, progress: 1.0 };
-        let err = be.apply(&gamma).expect_err("a GammaEncoded frame must be refused");
+        let gamma = Frame {
+            matrix: ASYMMETRIC,
+            domain: ColorDomain::GammaEncoded,
+            progress: 1.0,
+        };
+        let err = be
+            .apply(&gamma)
+            .expect_err("a GammaEncoded frame must be refused");
 
         match err {
             AdapterError::UnsupportedDomain { got } => assert_eq!(got, ColorDomain::GammaEncoded),
             other => panic!("wrong variant: {other:?}"),
         }
-        assert!(be.applies().is_empty(), "a refused frame is NOT recorded as applied");
+        assert!(
+            be.applies().is_empty(),
+            "a refused frame is NOT recorded as applied"
+        );
         assert!(be.commits().is_empty());
-        assert!(be.pending_writes().is_none(), "and nothing is staged for a commit");
+        assert!(
+            be.pending_writes().is_none(),
+            "and nothing is staged for a commit"
+        );
 
         // The same frame in the right domain IS accepted, so the refusal is the domain and not a
         // blanket failure.
@@ -647,12 +771,17 @@ mod tests {
         be.fail_next_apply();
         let frame = linear(ASYMMETRIC);
 
-        let err = be.apply(&frame).expect_err("the faked failure must surface");
+        let err = be
+            .apply(&frame)
+            .expect_err("the faked failure must surface");
         match err {
             AdapterError::Unavailable { ref detail } => assert_eq!(detail, "fake"),
             other => panic!("wrong variant: {other:?}"),
         }
-        assert!(be.applies().is_empty(), "a failed apply is not an applied frame");
+        assert!(
+            be.applies().is_empty(),
+            "a failed apply is not an applied frame"
+        );
         assert!(be.commits().is_empty(), "and produces no commit");
         assert!(be.pending_writes().is_none(), "and stages nothing");
 
@@ -673,16 +802,28 @@ mod tests {
         let frame = linear(ASYMMETRIC);
 
         // Nothing recorded yet -> `false`. P-5's "applied, not verifiable" answer.
-        assert!(!be.verify(&frame), "nothing was written, so nothing can be verified");
+        assert!(
+            !be.verify(&frame),
+            "nothing was written, so nothing can be verified"
+        );
 
         be.apply(&frame).expect("apply");
-        assert!(be.verify(&frame), "every live output was told to write exactly this payload");
-        assert!(!be.verify(&linear(Mat3::diagonal(1.0, 0.7, 0.45))), "a different payload is not what was written");
+        assert!(
+            be.verify(&frame),
+            "every live output was told to write exactly this payload"
+        );
+        assert!(
+            !be.verify(&linear(Mat3::diagonal(1.0, 0.7, 0.45))),
+            "a different payload is not what was written"
+        );
         assert!(!be.verify(&linear(Mat3::IDENTITY)));
 
         // A backend with no live outputs has nothing to have written, so it can never verify.
         let mut empty = FakeBackend::new(vec![]);
-        assert!(!empty.verify(&frame), "no outputs means no writes means no verification");
+        assert!(
+            !empty.verify(&frame),
+            "no outputs means no writes means no verification"
+        );
     }
 
     #[test]
@@ -690,21 +831,39 @@ mod tests {
         use crate::backend::ProbeResult;
 
         let mut be = mirrored_trio();
-        assert_eq!(be.probe(), ProbeResult::Present, "the default is a usable backend");
+        assert_eq!(
+            be.probe(),
+            ProbeResult::Present,
+            "the default is a usable backend"
+        );
 
         let disabled = ProbeResult::PresentButDisabled {
             reason: "render:non_shader_cm == 3".into(),
             remediation: "hyprctl keyword render:non_shader_cm 1".into(),
         };
         be.set_capability(disabled.clone());
-        assert_eq!(be.probe(), disabled, "Absent and PresentButDisabled are different answers");
+        assert_eq!(
+            be.probe(),
+            disabled,
+            "Absent and PresentButDisabled are different answers"
+        );
 
         // Events: the stream is handed out ONCE, and a second caller gets a fresh channel rather
         // than a panic — the same rule `HyprlandBackend::events` follows.
-        be.push_event(BackendEvent::Conflict { holder: "hyprsunset".into() });
+        be.push_event(BackendEvent::Conflict {
+            holder: "hyprsunset".into(),
+        });
         let rx = be.events();
-        assert_eq!(rx.try_recv().ok(), Some(BackendEvent::Conflict { holder: "hyprsunset".into() }));
-        assert!(rx.try_recv().is_err(), "and only the events that were pushed");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(BackendEvent::Conflict {
+                holder: "hyprsunset".into()
+            })
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "and only the events that were pushed"
+        );
 
         // A second `events()` call rotates the channel. Anything pushed BEFORE the rotation went to
         // the first channel — which is the documented behaviour of `HyprlandBackend::events` too:
@@ -717,7 +876,10 @@ mod tests {
             "a second events() call yields a working channel"
         );
         // …and the first receiver saw nothing new, which is the whole of the rotation contract.
-        assert!(rx.try_recv().is_err(), "the rotated-from channel receives nothing further");
+        assert!(
+            rx.try_recv().is_err(),
+            "the rotated-from channel receives nothing further"
+        );
     }
 
     // -- fixture hygiene, because a fixture that lies makes every assertion above meaningless ---
@@ -727,8 +889,14 @@ mod tests {
         // A duplicate id would make a per-output assertion ambiguous.
         let dup = std::panic::catch_unwind(|| {
             FakeBackend::new(vec![
-                FakeOutput { id: 10, mirror_of: None },
-                FakeOutput { id: 10, mirror_of: None },
+                FakeOutput {
+                    id: 10,
+                    mirror_of: None,
+                },
+                FakeOutput {
+                    id: 10,
+                    mirror_of: None,
+                },
             ])
         });
         assert!(dup.is_err(), "two outputs cannot share one registry name");
@@ -737,23 +905,41 @@ mod tests {
         // make the mirrored-pair test silently vacuous.
         let dangling = std::panic::catch_unwind(|| {
             FakeBackend::new(vec![
-                FakeOutput { id: 10, mirror_of: None },
-                FakeOutput { id: 11, mirror_of: Some(99) },
+                FakeOutput {
+                    id: 10,
+                    mirror_of: None,
+                },
+                FakeOutput {
+                    id: 11,
+                    mirror_of: Some(99),
+                },
             ])
         });
-        assert!(dangling.is_err(), "a mirror must name an output that exists");
+        assert!(
+            dangling.is_err(),
+            "a mirror must name an output that exists"
+        );
 
         let unknown_name = std::panic::catch_unwind(|| {
             FakeBackend::mirrored(&[("DP-1", None), ("DP-2", Some("DP-9"))])
         });
-        assert!(unknown_name.is_err(), "mirrored() must reject a name it was not given");
+        assert!(
+            unknown_name.is_err(),
+            "mirrored() must reject a name it was not given"
+        );
 
         // add_output must keep ids ascending, or the recorded order stops being deterministic.
         let mut be = FakeBackend::mirrored(&[("DP-1", None), ("DP-2", None)]);
         let out_of_order = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            be.add_output(FakeOutput { id: 9, mirror_of: None });
+            be.add_output(FakeOutput {
+                id: 9,
+                mirror_of: None,
+            });
         }));
-        assert!(out_of_order.is_err(), "add_output must keep the ascending invariant");
+        assert!(
+            out_of_order.is_err(),
+            "add_output must keep the ascending invariant"
+        );
 
         // …and the invariants that DID hold are readable back.
         let t = mirrored_trio();
@@ -765,6 +951,10 @@ mod tests {
         assert_eq!(t.name(999), None);
         // Every reported output is `Stable`, never `Index` — a fake claiming a weaker identity
         // would make Phase 6's selector tests lie.
-        assert!(t.outputs().iter().all(|o| o.selector_quality == SelectorQuality::Stable));
+        assert!(
+            t.outputs()
+                .iter()
+                .all(|o| o.selector_quality == SelectorQuality::Stable)
+        );
     }
 }

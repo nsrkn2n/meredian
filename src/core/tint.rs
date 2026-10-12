@@ -88,7 +88,11 @@ pub fn helland_rgb_255(temp_kelvin: f64) -> (f64, f64, f64) {
         99.4708025861 * t.ln() - 161.1195681661
     };
 
-    (red.clamp(0.0, 255.0), green.clamp(0.0, 255.0), blue.clamp(0.0, 255.0))
+    (
+        red.clamp(0.0, 255.0),
+        green.clamp(0.0, 255.0),
+        blue.clamp(0.0, 255.0),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +179,13 @@ pub fn planckian_rgb_unit(temp_kelvin: f64) -> [f64; 3] {
     ];
 
     // --- linear -> sRGB transfer, then NORMALISE so max channel == 1.0.
-    let srgb = linear.map(|c| if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 });
+    let srgb = linear.map(|c| {
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    });
     let peak = srgb[0].max(srgb[1]).max(srgb[2]).max(f64::MIN_POSITIVE);
     srgb.map(|c| (c / peak).clamp(0.0, 1.0))
 }
@@ -331,7 +341,11 @@ impl TintSpec {
     /// negative multiplier can never produce a negative coefficient (CORE-3 + CORE-4);
     /// `None` stays `None`.
     pub fn with_multipliers(mut self, m: Option<Multipliers>) -> Self {
-        self.multipliers = m.map(|m| Multipliers { r: m.r.max(0.0), g: m.g.max(0.0), b: m.b.max(0.0) });
+        self.multipliers = m.map(|m| Multipliers {
+            r: m.r.max(0.0),
+            g: m.g.max(0.0),
+            b: m.b.max(0.0),
+        });
         self
     }
 
@@ -370,9 +384,17 @@ impl TintSpec {
                 (r / 255.0, g / 255.0, b / 255.0)
             }
         };
-        let base = if self.preserve_luminance { compensate_red_luminance(base) } else { base };
+        let base = if self.preserve_luminance {
+            compensate_red_luminance(base)
+        } else {
+            base
+        };
         // CORE-3: T = diag(r, g, b) * intensity.
-        (base.0 * self.intensity, base.1 * self.intensity, base.2 * self.intensity)
+        (
+            base.0 * self.intensity,
+            base.1 * self.intensity,
+            base.2 * self.intensity,
+        )
     }
 
     /// The single production path from this spec to a `Mat3`.
@@ -417,16 +439,24 @@ mod tests {
     /// tests would prove nothing.
     pub(super) fn representative_configs() -> Vec<TintSpec> {
         vec![
-            TintSpec::kelvin(1000.0),                                    // band low
-            TintSpec::kelvin(1900.0),                                    // Helland blue = 0 branch boundary
-            TintSpec::kelvin(4500.0),                                    // the default
-            TintSpec::kelvin(6600.0),                                    // the red/green branch boundary
-            TintSpec::kelvin(10_000.0),                                  // band high
-            TintSpec::kelvin(4500.0).with_intensity(0.0),                // CORE-3 edge
-            TintSpec::kelvin(4500.0).with_intensity(1.0),                // CORE-3 edge
-            TintSpec::kelvin(4500.0).with_preserve_luminance(true),      // CORE-5 boosted red
-            TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: 1.15, g: 1.0, b: 0.85 })),
-            TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: 0.0, g: 0.0, b: 0.0 })), // all-zero edge
+            TintSpec::kelvin(1000.0),                               // band low
+            TintSpec::kelvin(1900.0),   // Helland blue = 0 branch boundary
+            TintSpec::kelvin(4500.0),   // the default
+            TintSpec::kelvin(6600.0),   // the red/green branch boundary
+            TintSpec::kelvin(10_000.0), // band high
+            TintSpec::kelvin(4500.0).with_intensity(0.0), // CORE-3 edge
+            TintSpec::kelvin(4500.0).with_intensity(1.0), // CORE-3 edge
+            TintSpec::kelvin(4500.0).with_preserve_luminance(true), // CORE-5 boosted red
+            TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers {
+                r: 1.15,
+                g: 1.0,
+                b: 0.85,
+            })),
+            TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+            })), // all-zero edge
         ]
     }
 }
@@ -448,11 +478,17 @@ mod proptests {
         for cfg in representative_configs() {
             let target = cfg.matrix();
             for i in 0u32..=10_000 {
-                let t = f64::from(i) / 10_000.0;      // covers [0, 1] with no gaps
+                let t = f64::from(i) / 10_000.0; // covers [0, 1] with no gaps
                 let m = Mat3::lerp(&Mat3::IDENTITY, &target, t);
                 for (n, &co) in m.c.iter().enumerate() {
-                    assert!(co.is_finite(), "config matrix {target:?}: coefficient {n} not finite at t={t}");
-                    assert!(co >= 0.0, "config matrix {target:?}: coefficient {n} = {co} < 0 at t={t}");
+                    assert!(
+                        co.is_finite(),
+                        "config matrix {target:?}: coefficient {n} not finite at t={t}"
+                    );
+                    assert!(
+                        co >= 0.0,
+                        "config matrix {target:?}: coefficient {n} = {co} < 0 at t={t}"
+                    );
                 }
             }
         }
@@ -500,31 +536,62 @@ mod proptests {
     #[test]
     fn endpoints_and_band() {
         // Both band endpoints are INSIDE the band: the comparison is inclusive.
-        assert!(!TintSpec::kelvin(KELVIN_MIN).kelvin_clamped(), "{KELVIN_MIN} K is in band");
-        assert!(!TintSpec::kelvin(KELVIN_MAX).kelvin_clamped(), "{KELVIN_MAX} K is in band");
+        assert!(
+            !TintSpec::kelvin(KELVIN_MIN).kelvin_clamped(),
+            "{KELVIN_MIN} K is in band"
+        );
+        assert!(
+            !TintSpec::kelvin(KELVIN_MAX).kelvin_clamped(),
+            "{KELVIN_MAX} K is in band"
+        );
         // Every whole kelvin inside the band is accepted unchanged.
         for k in 1000..=10_000 {
             let spec = TintSpec::kelvin(f64::from(k));
-            assert!(!spec.kelvin_clamped(), "{k} K is inside the band but was flagged as clamped");
-            assert_eq!(spec.applied_kelvin(), f64::from(k), "{k} K must be used verbatim");
+            assert!(
+                !spec.kelvin_clamped(),
+                "{k} K is inside the band but was flagged as clamped"
+            );
+            assert_eq!(
+                spec.applied_kelvin(),
+                f64::from(k),
+                "{k} K must be used verbatim"
+            );
         }
         // Outside the band: clamped AND flagged, with the applied value reported.
         for k in [-1.0e9, -1.0, 0.0, 999.999_9] {
             let spec = TintSpec::kelvin(k);
-            assert!(spec.kelvin_clamped(), "{k} K is below the band but was not flagged");
-            assert_eq!(spec.applied_kelvin(), KELVIN_MIN, "{k} K must clamp to the band low edge");
+            assert!(
+                spec.kelvin_clamped(),
+                "{k} K is below the band but was not flagged"
+            );
+            assert_eq!(
+                spec.applied_kelvin(),
+                KELVIN_MIN,
+                "{k} K must clamp to the band low edge"
+            );
         }
         for k in [10_000.000_1, 10_001.0, 40_000.0, 1.0e9] {
             let spec = TintSpec::kelvin(k);
-            assert!(spec.kelvin_clamped(), "{k} K is above the band but was not flagged");
-            assert_eq!(spec.applied_kelvin(), KELVIN_MAX, "{k} K must clamp to the band high edge");
+            assert!(
+                spec.kelvin_clamped(),
+                "{k} K is above the band but was not flagged"
+            );
+            assert_eq!(
+                spec.applied_kelvin(),
+                KELVIN_MAX,
+                "{k} K must clamp to the band high edge"
+            );
         }
         // Non-finite is NOT "in band by accident" - it is announced, like any other
         // out-of-band request, and lands on the band low edge.
         for k in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let spec = TintSpec::kelvin(k);
             assert!(spec.kelvin_clamped(), "{k} must be flagged as clamped");
-            assert_eq!(spec.applied_kelvin(), KELVIN_MIN, "{k} must land on the band low edge");
+            assert_eq!(
+                spec.applied_kelvin(),
+                KELVIN_MIN,
+                "{k} must land on the band low edge"
+            );
         }
         // `clamp_kelvin` itself, and the raw tuple it returns.
         assert_eq!(clamp_kelvin(4500.0), (4500.0, false));
@@ -550,11 +617,18 @@ mod proptests {
                     red <= MAX_RED_BOOST,
                     "kelvin {k} K, intensity {intensity}: red = {red} exceeds MAX_RED_BOOST = {MAX_RED_BOOST}"
                 );
-                assert!(red >= 0.0, "kelvin {k} K, intensity {intensity}: red = {red} is negative");
+                assert!(
+                    red >= 0.0,
+                    "kelvin {k} K, intensity {intensity}: red = {red} is negative"
+                );
 
                 // The multipliers path must obey the same cap: a user-supplied red
                 // multiplier above 1.0 is `.min(1.0)`-ed before the boost is applied.
-                let with_mults = on.with_multipliers(Some(Multipliers { r: 4.0, g: 0.0, b: 0.0 }));
+                let with_mults = on.with_multipliers(Some(Multipliers {
+                    r: 4.0,
+                    g: 0.0,
+                    b: 0.0,
+                }));
                 let red = with_mults.matrix().c[0];
                 assert!(
                     red <= MAX_RED_BOOST,
@@ -564,9 +638,18 @@ mod proptests {
         }
         // The compensation actually does something, and stays inside the bound:
         // `lost <= LUMA_G + LUMA_B = 0.7874`, so `boost <= 1.1181`.
-        let plain = TintSpec::kelvin(4500.0).with_preserve_luminance(false).matrix().c[0];
-        let boosted = TintSpec::kelvin(4500.0).with_preserve_luminance(true).matrix().c[0];
-        assert!(boosted > plain, "preserve_luminance must raise red: plain {plain}, boosted {boosted}");
+        let plain = TintSpec::kelvin(4500.0)
+            .with_preserve_luminance(false)
+            .matrix()
+            .c[0];
+        let boosted = TintSpec::kelvin(4500.0)
+            .with_preserve_luminance(true)
+            .matrix()
+            .c[0];
+        assert!(
+            boosted > plain,
+            "preserve_luminance must raise red: plain {plain}, boosted {boosted}"
+        );
         assert!(
             boosted <= MAX_RED_BOOST,
             "the 4500 K boost landed at {boosted}, above the {MAX_RED_BOOST} cap"
@@ -580,7 +663,10 @@ mod proptests {
             default_spec.with_preserve_luminance(false).matrix(),
             "preserve_luminance must default to false on TintSpec"
         );
-        assert!(!TintConfig::default().preserve_luminance, "TintConfig default must be false");
+        assert!(
+            !TintConfig::default().preserve_luminance,
+            "TintConfig default must be false"
+        );
         assert_eq!(TintConfig::default().intensity, 1.0);
     }
 
@@ -590,46 +676,98 @@ mod proptests {
     #[test]
     fn multipliers_override_rather_than_scale() {
         let kelvin_only = TintSpec::kelvin(4500.0);
-        let overridden =
-            kelvin_only.with_multipliers(Some(Multipliers { r: 0.9, g: 0.6, b: 0.3 }));
-        assert_eq!(overridden.channels(), (0.9, 0.6, 0.3), "multipliers must be used verbatim");
-        assert_ne!(overridden.channels(), kelvin_only.channels(), "the two must differ at 4500 K");
+        let overridden = kelvin_only.with_multipliers(Some(Multipliers {
+            r: 0.9,
+            g: 0.6,
+            b: 0.3,
+        }));
+        assert_eq!(
+            overridden.channels(),
+            (0.9, 0.6, 0.3),
+            "multipliers must be used verbatim"
+        );
+        assert_ne!(
+            overridden.channels(),
+            kelvin_only.channels(),
+            "the two must differ at 4500 K"
+        );
 
         // The Kelvin result is untouched by the presence of multipliers elsewhere.
-        let a = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: 0.9, g: 0.6, b: 0.3 }));
-        let b = TintSpec::kelvin(1900.0).with_multipliers(Some(Multipliers { r: 0.9, g: 0.6, b: 0.3 }));
-        assert_eq!(a.channels(), b.channels(), "an override must not depend on kelvin");
+        let a = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers {
+            r: 0.9,
+            g: 0.6,
+            b: 0.3,
+        }));
+        let b = TintSpec::kelvin(1900.0).with_multipliers(Some(Multipliers {
+            r: 0.9,
+            g: 0.6,
+            b: 0.3,
+        }));
+        assert_eq!(
+            a.channels(),
+            b.channels(),
+            "an override must not depend on kelvin"
+        );
 
         // Intensity still scales the override: T = diag(r,g,b) * intensity.
         let dimmed = overridden.with_intensity(0.5);
         assert_eq!(dimmed.channels(), (0.45, 0.3, 0.15));
 
         // `None` restores the Kelvin path exactly.
-        assert_eq!(overridden.with_multipliers(None).channels(), kelvin_only.channels());
+        assert_eq!(
+            overridden.with_multipliers(None).channels(),
+            kelvin_only.channels()
+        );
 
         // A negative multiplier is floored at zero, never producing a negative
         // coefficient (CORE-3 + CORE-4).
-        let negative = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers { r: -2.0, g: -0.5, b: -1.0 }));
-        assert_eq!(negative.matrix().c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let negative = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers {
+            r: -2.0,
+            g: -0.5,
+            b: -1.0,
+        }));
+        assert_eq!(
+            negative.matrix().c,
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
     }
 
     /// Intensity is clamped to CORE-3's `[0, 1]` on the way in.
     #[test]
     fn intensity_is_clamped_to_the_unit_interval() {
         let unit = TintSpec::kelvin(4500.0).channels();
-        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(-1.0).channels(), (0.0, 0.0, 0.0));
-        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(0.0).channels(), (0.0, 0.0, 0.0));
+        assert_eq!(
+            TintSpec::kelvin(4500.0).with_intensity(-1.0).channels(),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            TintSpec::kelvin(4500.0).with_intensity(0.0).channels(),
+            (0.0, 0.0, 0.0)
+        );
         // 5.0 clamps to 1.0, so it is a pure pass-through of the Kelvin result.
-        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(5.0).channels(), unit);
-        assert_eq!(TintSpec::kelvin(4500.0).with_intensity(1.0).channels(), unit);
+        assert_eq!(
+            TintSpec::kelvin(4500.0).with_intensity(5.0).channels(),
+            unit
+        );
+        assert_eq!(
+            TintSpec::kelvin(4500.0).with_intensity(1.0).channels(),
+            unit
+        );
         // `NaN.clamp(0.0, 1.0)` is `NaN` in Rust (both comparisons are false), so a garbage
         // intensity propagates into `channels()`. It must NOT reach a coefficient:
         // `TintSpec::matrix` is the single production path and `clamp_non_negative`
         // maps every non-finite value to exactly `0.0`. This is CORE-4's backstop
         // firing, and it is why the backstop exists at all.
         let nan = TintSpec::kelvin(4500.0).with_intensity(f64::NAN);
-        assert!(nan.channels().0.is_nan(), "the clamp is a pass-through for NaN, as documented");
-        assert_eq!(nan.matrix().c, [0.0; 9], "NaN intensity must never reach a coefficient");
+        assert!(
+            nan.channels().0.is_nan(),
+            "the clamp is a pass-through for NaN, as documented"
+        );
+        assert_eq!(
+            nan.matrix().c,
+            [0.0; 9],
+            "NaN intensity must never reach a coefficient"
+        );
     }
 
     /// The `from_config` seam is the CORE-14 -> core entry point plan 01-03 calls.
@@ -639,7 +777,11 @@ mod proptests {
         let cfg = TintConfig {
             kelvin: 300.0,
             intensity: 0.5,
-            multipliers: Some(Multipliers { r: 0.8, g: 0.7, b: 0.6 }),
+            multipliers: Some(Multipliers {
+                r: 0.8,
+                g: 0.7,
+                b: 0.6,
+            }),
             preserve_luminance: true,
         };
         let spec = TintSpec::from_config(cfg);
@@ -648,14 +790,21 @@ mod proptests {
         // `from_config` is defined as the builder chain below, and must be exactly it.
         let expected = TintSpec::kelvin(300.0)
             .with_intensity(0.5)
-            .with_multipliers(Some(Multipliers { r: 0.8, g: 0.7, b: 0.6 }))
+            .with_multipliers(Some(Multipliers {
+                r: 0.8,
+                g: 0.7,
+                b: 0.6,
+            }))
             .with_preserve_luminance(true);
         assert_eq!(spec, expected);
         // ...and the concrete arithmetic: the override (not the Kelvin result) is
         // luminance-compensated, then scaled by the 0.5 intensity.
         let (er, eg, eb) = compensate_red_luminance((0.8, 0.7, 0.6));
         assert_eq!(spec.channels(), (er * 0.5, eg * 0.5, eb * 0.5));
-        assert!(spec.channels().0 > 0.4, "preserve_luminance must raise red above the raw 0.4");
+        assert!(
+            spec.channels().0 > 0.4,
+            "preserve_luminance must raise red above the raw 0.4"
+        );
 
         // The default config round-trips to a 4500 K, full-intensity, no-boost spec.
         let default = TintSpec::from_config(TintConfig::default());
@@ -679,8 +828,14 @@ mod proptests {
                                 .with_preserve_luminance(preserve);
                             let m = spec.matrix();
                             for (n, &co) in m.c.iter().enumerate() {
-                                assert!(co.is_finite(), "r={r} g={g} b={b} i={intensity} p={preserve}: coefficient {n} = {co} is not finite");
-                                assert!(co >= 0.0, "r={r} g={g} b={b} i={intensity} p={preserve}: coefficient {n} = {co} < 0");
+                                assert!(
+                                    co.is_finite(),
+                                    "r={r} g={g} b={b} i={intensity} p={preserve}: coefficient {n} = {co} is not finite"
+                                );
+                                assert!(
+                                    co >= 0.0,
+                                    "r={r} g={g} b={b} i={intensity} p={preserve}: coefficient {n} = {co} < 0"
+                                );
                             }
                             // The off-diagonals are literal zeros: the matrix is diagonal
                             // by construction, which is why CORE-7's per-coefficient
@@ -742,7 +897,11 @@ mod regression_tests {
     /// (`-13.90 / -109.92 / -187.43`) are the form quoted in the module docs.
     #[test]
     fn the_19000_variant_damages_blue_by_the_documented_amount() {
-        for (k, delta) in [(2000.0_f64, -13.90407_f64), (3000.0, -109.917245), (4500.0, -187.433954)] {
+        for (k, delta) in [
+            (2000.0_f64, -13.90407_f64),
+            (3000.0, -109.917245),
+            (4500.0, -187.433954),
+        ] {
             let canonical = helland_rgb_255(k).2;
             let defect = defective_helland_rgb_255(k).2;
             assert!(
@@ -750,7 +909,10 @@ mod regression_tests {
                 "19000-defect blue delta at {k} K: got {}, expected {delta} (canonical {canonical})",
                 defect - canonical
             );
-            assert_eq!(defect, 0.0, "the defective blue arm returns a literal 0.0 at {k} K");
+            assert_eq!(
+                defect, 0.0,
+                "the defective blue arm returns a literal 0.0 at {k} K"
+            );
         }
         // `1e-4` (not `1e-6`) is the right tolerance: the defects are `1e-3`-scale,
         // and a `1e-6` tolerance on a `1e-3` quantity is false precision that reads as
@@ -781,7 +943,11 @@ mod regression_tests {
             );
         }
         // The hard discontinuity the dead arm creates, at both ends.
-        assert_eq!(helland_rgb_255(1_900.0).2, 0.0, "1900 K is exactly the zero branch");
+        assert_eq!(
+            helland_rgb_255(1_900.0).2,
+            0.0,
+            "1900 K is exactly the zero branch"
+        );
         for k in 1_901..=1_904 {
             assert_eq!(
                 helland_rgb_255(f64::from(k)).2,
@@ -790,8 +956,15 @@ mod regression_tests {
             );
         }
         assert!(helland_rgb_255(1_905.0).2 > 0.0, "1905 K is above the root");
-        assert_eq!(helland_rgb_255(6_600.0).2, 255.0, "blue snaps to 255 at exactly 6600 K");
-        assert!(helland_rgb_255(6_599.0).2 < 255.0, "the defective 0/255 step is what this avoids");
+        assert_eq!(
+            helland_rgb_255(6_600.0).2,
+            255.0,
+            "blue snaps to 255 at exactly 6600 K"
+        );
+        assert!(
+            helland_rgb_255(6_599.0).2 < 255.0,
+            "the defective 0/255 step is what this avoids"
+        );
     }
 
     /// The green fault in the same defective transcription, asserted so the `+458.08`
@@ -808,7 +981,10 @@ mod regression_tests {
                 "green offset at {k} K: got {}, expected {EXPECTED_OFFSET}",
                 defect - canonical
             );
-            assert!(defect > 255.0, "the defective green is out of range at {k} K: {defect}");
+            assert!(
+                defect > 255.0,
+                "the defective green is out of range at {k} K: {defect}"
+            );
         }
     }
 
@@ -946,7 +1122,10 @@ mod crosscheck_tests {
         // All three stay inside their recorded bounds when swept at 1 K, not only at
         // the 500 K granularity the loop above uses.
         assert!(mr < MEASURED_RED_BOUND, "red max {mr} at 1 K resolution");
-        assert!(mg < MEASURED_GREEN_BOUND, "green max {mg} at 1 K resolution");
+        assert!(
+            mg < MEASURED_GREEN_BOUND,
+            "green max {mg} at 1 K resolution"
+        );
         assert!(mb < MEASURED_BLUE_BOUND, "blue max {mb} at 1 K resolution");
     }
 
@@ -965,8 +1144,10 @@ mod crosscheck_tests {
         let mut non_positive_found = false;
         for k in 1_000..=1_200u32 {
             let t = f64::from(k);
-            let x_c = -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390;
-            let y_c = 3.0817580 * x_c.powi(3) - 5.87338670 * x_c.powi(2) + 3.75112997 * x_c - 0.37001483;
+            let x_c =
+                -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390;
+            let y_c =
+                3.0817580 * x_c.powi(3) - 5.87338670 * x_c.powi(2) + 3.75112997 * x_c - 0.37001483;
             if y_c <= 0.0 {
                 non_positive_found = true;
             }
@@ -974,7 +1155,10 @@ mod crosscheck_tests {
             let p = planckian_rgb_unit(t);
             for (n, c) in p.iter().enumerate() {
                 assert!(c.is_finite(), "channel {n} is not finite at {k} K: {c}");
-                assert!((0.0..=1.0).contains(c), "channel {n} = {c} left [0,1] at {k} K");
+                assert!(
+                    (0.0..=1.0).contains(c),
+                    "channel {n} = {c} left [0,1] at {k} K"
+                );
             }
         }
         assert!(
@@ -994,7 +1178,10 @@ mod crosscheck_tests {
         );
         // The shipped path is unaffected: it never calls planckian_rgb_unit.
         let shipped = TintSpec::kelvin(1_000.0).matrix();
-        assert!(shipped.c.iter().all(|&c| c.is_finite() && c >= 0.0), "the shipped 1000 K tint is a clean band-diagonal");
+        assert!(
+            shipped.c.iter().all(|&c| c.is_finite() && c >= 0.0),
+            "the shipped 1000 K tint is a clean band-diagonal"
+        );
         assert_eq!(shipped.c[0], 1.0, "red is pinned at 1.0 at 1000 K");
         assert_eq!(shipped.c[8], 0.0, "blue is exactly 0 at 1000 K");
     }
@@ -1070,15 +1257,31 @@ mod snapshot_tests {
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .split(',')
-                .map(|s| s.trim().parse::<f64>().unwrap_or_else(|e| panic!("{kelvin} K golden is unparseable: {e}")))
+                .map(|s| {
+                    s.trim()
+                        .parse::<f64>()
+                        .unwrap_or_else(|e| panic!("{kelvin} K golden is unparseable: {e}"))
+                })
                 .collect();
-            assert_eq!(parsed.len(), 9, "{kelvin} K golden must have exactly nine coefficients");
+            assert_eq!(
+                parsed.len(),
+                9,
+                "{kelvin} K golden must have exactly nine coefficients"
+            );
             for (n, &co) in parsed.iter().enumerate() {
-                assert!(co.is_finite(), "{kelvin} K golden coefficient {n} = {co} is not finite");
-                assert!(co >= 0.0, "{kelvin} K golden coefficient {n} = {co} is negative");
+                assert!(
+                    co.is_finite(),
+                    "{kelvin} K golden coefficient {n} = {co} is not finite"
+                );
+                assert!(
+                    co >= 0.0,
+                    "{kelvin} K golden coefficient {n} = {co} is negative"
+                );
             }
             assert_eq!(
-                [parsed[1], parsed[2], parsed[3], parsed[5], parsed[6], parsed[7]],
+                [
+                    parsed[1], parsed[2], parsed[3], parsed[5], parsed[6], parsed[7]
+                ],
                 [0.0; 6],
                 "{kelvin} K golden is not a band-diagonal"
             );
@@ -1092,15 +1295,27 @@ mod snapshot_tests {
         // Blue is exactly 0 at both edges of Helland's `t <= 19` zero branch, and
         // exactly 1 from 6600 K up.
         for k in [1_000.0_f64, 1_900.0] {
-            assert_eq!(TintSpec::kelvin(k).matrix().c[8], 0.0, "blue must be exactly 0.0 at {k} K");
+            assert_eq!(
+                TintSpec::kelvin(k).matrix().c[8],
+                0.0,
+                "blue must be exactly 0.0 at {k} K"
+            );
         }
         for k in [6_600.0_f64, 10_000.0] {
-            assert_eq!(TintSpec::kelvin(k).matrix().c[8], 1.0, "blue must be exactly 1.0 at {k} K");
+            assert_eq!(
+                TintSpec::kelvin(k).matrix().c[8],
+                1.0,
+                "blue must be exactly 1.0 at {k} K"
+            );
         }
         // Red is pinned at exactly 1.0 at and below the 6600 K branch boundary, and
         // drops above it - the `t <= 66` low branch ends there.
         for k in [1_000.0_f64, 1_900.0, 4_500.0, 6_600.0] {
-            assert_eq!(TintSpec::kelvin(k).matrix().c[0], 1.0, "red must be exactly 1.0 at {k} K");
+            assert_eq!(
+                TintSpec::kelvin(k).matrix().c[0],
+                1.0,
+                "red must be exactly 1.0 at {k} K"
+            );
         }
         assert!(
             TintSpec::kelvin(10_000.0).matrix().c[0] < 1.0,

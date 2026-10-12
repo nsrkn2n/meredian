@@ -50,7 +50,8 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 
 use meredian::backend::{
-    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, SelectorQuality, S24_8,
+    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
+    SelectorQuality,
 };
 use meredian::config::SelectionSet;
 use meredian::core::engine::{Engine, Frame, Input, TimeSample};
@@ -94,7 +95,13 @@ struct WitnessBackend {
 impl WitnessBackend {
     fn new(outputs: Vec<OutputInfo>, record: Arc<Mutex<Record>>) -> Self {
         let (events_tx, events_rx) = channel();
-        Self { outputs, record, resets_to_report: 0, events_tx, events_rx: Some(events_rx) }
+        Self {
+            outputs,
+            record,
+            resets_to_report: 0,
+            events_tx,
+            events_rx: Some(events_rx),
+        }
     }
 
     /// Script the manager-reset the next `resync` reports — the manager-loss path, scripted.
@@ -123,7 +130,14 @@ impl CtmBackend for WitnessBackend {
             .outputs
             .iter()
             .map(|o| {
-                (o.registry_name, if selected.contains(&o.registry_name) { payload } else { identity })
+                (
+                    o.registry_name,
+                    if selected.contains(&o.registry_name) {
+                        payload
+                    } else {
+                        identity
+                    },
+                )
             })
             .collect();
         self.record
@@ -156,7 +170,10 @@ impl CtmBackend for WitnessBackend {
     /// quiet — which is exactly what a real adapter does, because it clears `manager_lost` on a
     /// successful rebind and has nothing to report on the next call.
     fn resync(&mut self) -> bool {
-        let mut guard = self.record.lock().expect("the record mutex is never poisoned");
+        let mut guard = self
+            .record
+            .lock()
+            .expect("the record mutex is never poisoned");
         guard.resync_calls += 1;
         if self.resets_to_report > 0 {
             self.resets_to_report -= 1;
@@ -183,17 +200,31 @@ fn offset() -> FixedOffset {
 /// `tests/output_commit_all.rs` and `tests/daemon_lifecycle.rs` use, so a failure here reads
 /// against the same clock they do.
 fn anchor_utc() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn sample(utc: DateTime<Utc>) -> TimeSample {
-    TimeSample { utc_now: utc, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 fn core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: FADE_SECS as u32, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: FADE_SECS as u32,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -227,21 +258,32 @@ fn two_outputs() -> Vec<OutputInfo> {
 /// Both outputs selected, by name — so the fixture's resolved set is exactly `two_outputs` and a
 /// clean diff is reachable.
 fn both_selected() -> SelectionSet {
-    SelectionSet { include: vec!["DP-1".to_string(), "HDMI-A-1".to_string()], exclude: Vec::new() }
+    SelectionSet {
+        include: vec!["DP-1".to_string(), "HDMI-A-1".to_string()],
+        exclude: Vec::new(),
+    }
 }
 
 /// An `AppState` over `WitnessBackend`, with the record kept outside so it survives.
 fn state_with(outputs: Vec<OutputInfo>, resets: usize) -> (AppState, Arc<Mutex<Record>>) {
     let record = Arc::new(Mutex::new(Record::default()));
     let backend = WitnessBackend::new(outputs, Arc::clone(&record)).report_resets(resets);
-    let state = AppState::new(Engine::new(core_config()), Box::new(backend), fade_duration())
-        .with_output_selection(both_selected());
+    let state = AppState::new(
+        Engine::new(core_config()),
+        Box::new(backend),
+        fade_duration(),
+    )
+    .with_output_selection(both_selected());
     (state, record)
 }
 
 /// The number of commits recorded so far, read under the same lock the backend writes with.
 fn commit_count(record: &Arc<Mutex<Record>>) -> usize {
-    record.lock().expect("the record mutex is never poisoned").commits.len()
+    record
+        .lock()
+        .expect("the record mutex is never poisoned")
+        .commits
+        .len()
 }
 
 /// Drive a state to RESTING AT NIGHT **with a warm applied map**, so a re-assert's clean diff
@@ -261,10 +303,16 @@ fn commit_count(record: &Arc<Mutex<Record>>) -> usize {
 fn drive_to_night_rest(state: &mut AppState, anchor: DateTime<Utc>, record: &Arc<Mutex<Record>>) {
     state.engine.handle(Input::Startup(sample(anchor)));
     let generation = state.engine.snapshot().schedule.generation;
-    state.engine.handle(Input::TransitionTimerFired { generation, observed: sample(anchor) });
+    state.engine.handle(Input::TransitionTimerFired {
+        generation,
+        observed: sample(anchor),
+    });
 
     let out = daemon::tick(state, sample(anchor));
-    assert!(out.committed.is_ok(), "the identity frame must commit: {out:?}");
+    assert!(
+        out.committed.is_ok(),
+        "the identity frame must commit: {out:?}"
+    );
     let out = daemon::tick(state, sample(anchor + Duration::seconds(FADE_SECS)));
     assert!(out.committed.is_ok(), "the warm frame must commit: {out:?}");
 
@@ -297,8 +345,14 @@ fn the_reassert_interval_is_the_raw_mapping_and_zero_disables_it() {
         None,
         "`0` is a first-class DISABLED value, not a missing one — it must map to no interval"
     );
-    assert_eq!(daemon::reassert_interval(1), Some(StdDuration::from_secs(1)));
-    assert_eq!(daemon::reassert_interval(10), Some(StdDuration::from_secs(10)));
+    assert_eq!(
+        daemon::reassert_interval(1),
+        Some(StdDuration::from_secs(1))
+    );
+    assert_eq!(
+        daemon::reassert_interval(10),
+        Some(StdDuration::from_secs(10))
+    );
     assert_eq!(
         daemon::reassert_interval(300),
         Some(StdDuration::from_secs(300)),
@@ -323,7 +377,11 @@ fn the_reassert_interval_is_the_raw_mapping_and_zero_disables_it() {
 fn a_clean_reassert_commits_nothing_at_all() {
     let (mut state, record) = state_with(two_outputs(), 0);
     drive_to_night_rest(&mut state, anchor_utc(), &record);
-    assert_eq!(commit_count(&record), 0, "the warm-up's commits were cleared, not observed");
+    assert_eq!(
+        commit_count(&record),
+        0,
+        "the warm-up's commits were cleared, not observed"
+    );
 
     // First pass: nothing changed, so it too must be a no-op — and that is the CONTROL for the
     // second pass, without which "the second did nothing" could mean "nothing ever happens here".
@@ -333,11 +391,19 @@ fn a_clean_reassert_commits_nothing_at_all() {
         Ok(0),
         "a clean pass commits nothing: the diff IS the skip"
     );
-    assert_eq!(commit_count(&record), 0, "and therefore writes nothing to the wire");
+    assert_eq!(
+        commit_count(&record),
+        0,
+        "and therefore writes nothing to the wire"
+    );
 
     // The decisive assertion: the SECOND pass, with nothing changed in between.
     let second = daemon::reassert(&mut state, sample(anchor_utc() + Duration::seconds(2)));
-    assert_eq!(second.committed, Ok(0), "a second clean pass is still a no-op");
+    assert_eq!(
+        second.committed,
+        Ok(0),
+        "a second clean pass is still a no-op"
+    );
     assert_eq!(
         commit_count(&record),
         0,
@@ -383,7 +449,12 @@ fn a_reported_manager_reset_rewrites_every_live_output_exactly_once() {
     let (mut state, record) = state_with(two_outputs(), 1);
     drive_to_night_rest(&mut state, anchor_utc(), &record);
 
-    let live: Vec<u32> = state.backend.outputs().iter().map(|o| o.registry_name).collect();
+    let live: Vec<u32> = state
+        .backend
+        .outputs()
+        .iter()
+        .map(|o| o.registry_name)
+        .collect();
     assert_eq!(live, vec![10, 11], "two live outputs, ascending");
 
     let before = state.reconciler.applied_len();
@@ -402,7 +473,11 @@ fn a_reported_manager_reset_rewrites_every_live_output_exactly_once() {
         Ok(live.len()),
         "a manager reset must write EVERY live output, in full"
     );
-    assert_eq!(commit_count(&record), 1, "exactly one commit, covering both outputs");
+    assert_eq!(
+        commit_count(&record),
+        1,
+        "exactly one commit, covering both outputs"
+    );
     let commit = record.lock().expect("unpoisoned").commits[0].clone();
     assert_eq!(
         commit.writes.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
@@ -454,12 +529,20 @@ fn a_reported_manager_reset_rewrites_every_live_output_exactly_once() {
 fn a_full_applied_map_does_not_survive_a_manager_reset() {
     let record = Arc::new(Mutex::new(Record::default()));
     let backend = WitnessBackend::new(two_outputs(), Arc::clone(&record));
-    let mut state = AppState::new(Engine::new(core_config()), Box::new(backend), fade_duration())
-        .with_output_selection(both_selected());
+    let mut state = AppState::new(
+        Engine::new(core_config()),
+        Box::new(backend),
+        fade_duration(),
+    )
+    .with_output_selection(both_selected());
     drive_to_night_rest(&mut state, anchor_utc(), &record);
 
     let live = state.backend.outputs().len();
-    assert_eq!(state.reconciler.applied_len(), live, "the map is genuinely FULL going in");
+    assert_eq!(
+        state.reconciler.applied_len(),
+        live,
+        "the map is genuinely FULL going in"
+    );
     assert_eq!(commit_count(&record), 0);
 
     // 🔴 THE COUNTERFACTUAL IS MEASURED, NOT ASSUMED. With the map full and NO reset pending, a
@@ -468,19 +551,27 @@ fn a_full_applied_map_does_not_survive_a_manager_reset() {
     // the one it is given.
     let twin_record = Arc::new(Mutex::new(Record::default()));
     let twin_backend = WitnessBackend::new(two_outputs(), Arc::clone(&twin_record));
-    let mut twin = AppState::new(Engine::new(core_config()), Box::new(twin_backend), fade_duration())
-        .with_output_selection(both_selected());
+    let mut twin = AppState::new(
+        Engine::new(core_config()),
+        Box::new(twin_backend),
+        fade_duration(),
+    )
+    .with_output_selection(both_selected());
     drive_to_night_rest(&mut twin, anchor_utc(), &twin_record);
     assert_eq!(
         daemon::reassert(&mut twin, sample(anchor_utc() + Duration::seconds(1))).committed,
         Ok(0),
         "the CONTROL: the identical state with no reset pending skips"
     );
-    assert_eq!(commit_count(&twin_record), 0, "…and writes nothing to the wire");
+    assert_eq!(
+        commit_count(&twin_record),
+        0,
+        "…and writes nothing to the wire"
+    );
 
     // Deliver the reset. `invalidate` runs BEFORE the commit, so the commit sees an empty map.
-    state.backend = Box::new(WitnessBackend::new(two_outputs(), Arc::clone(&record))
-        .report_resets(1));
+    state.backend =
+        Box::new(WitnessBackend::new(two_outputs(), Arc::clone(&record)).report_resets(1));
     let reset = daemon::reassert(&mut state, sample(anchor_utc() + Duration::seconds(1)));
     assert_eq!(
         reset.committed,
@@ -488,7 +579,11 @@ fn a_full_applied_map_does_not_survive_a_manager_reset() {
         "🔴 A FULL applied map must NOT survive a manager reset: every output's compositor-side \
          state died with the manager, so the daemon's copy is a lie and the diff must be empty"
     );
-    assert_eq!(commit_count(&record), 1, "the recovery commit reached the wire");
+    assert_eq!(
+        commit_count(&record),
+        1,
+        "the recovery commit reached the wire"
+    );
     let commit = record.lock().expect("unpoisoned").commits[0].clone();
     assert_eq!(
         commit.writes.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
@@ -548,7 +643,9 @@ fn the_reassert_backstop_costs_no_second_channel_and_no_lock() {
     );
     let synthetic_timer = format!("let _a = {timer_ctor};\nlet _b = {timer_ctor};");
     assert_eq!(
-        strip_comments(&synthetic_timer).matches(&timer_ctor).count(),
+        strip_comments(&synthetic_timer)
+            .matches(&timer_ctor)
+            .count(),
         2,
         "🔴 PLANTED POSITIVE: the timer counter must report 2 on a doubled string"
     );
@@ -648,9 +745,7 @@ fn the_reassert_timer_re_arms_itself_rather_than_firing_once() {
     // produced a false positive against this very test, which is the clearest possible
     // demonstration that the planted positives have to be built from the same rule the assertion
     // uses. The first draft of this fixture put them on one line and failed the baseline.
-    let planted = format!(
-        "let _x = {drop};\nlet _y = {drop};\n// {rearm}\n// {rearm}"
-    );
+    let planted = format!("let _x = {drop};\nlet _y = {drop};\n// {rearm}\n// {rearm}");
     assert_eq!(
         strip_comments(&planted).matches(&drop).count(),
         2,
@@ -690,8 +785,14 @@ fn the_reassert_interval_is_threaded_from_the_config_onto_the_state() {
     // `None` (absence is not `Some(0)`, and conflating the two is exactly what would make "0
     // disables" untestable); the RESOLVER is what turns absence into the default.
     let absent = meredian::config::ResilienceSection::default();
-    assert_eq!(absent.reassert_secs, None, "an absent key is None, never Some(0)");
-    assert_eq!(absent.reassert_secs(), meredian::config::DEFAULT_REASSERT_SECS);
+    assert_eq!(
+        absent.reassert_secs, None,
+        "an absent key is None, never Some(0)"
+    );
+    assert_eq!(
+        absent.reassert_secs(),
+        meredian::config::DEFAULT_REASSERT_SECS
+    );
     assert_eq!(meredian::config::DEFAULT_REASSERT_SECS, 300);
 
     // A state built without a file behaves exactly like a file with no `[resilience]` table.
@@ -718,11 +819,16 @@ fn the_reassert_interval_is_threaded_from_the_config_onto_the_state() {
 
     // A user value is a plain value, not a clamp: the FLOOR is config validation's job
     // (measured there), so this only has to prove the value is carried, unaltered.
-    let configured = meredian::config::ResilienceSection { reassert_secs: Some(45) };
+    let configured = meredian::config::ResilienceSection {
+        reassert_secs: Some(45),
+    };
     let (mut state, _) = state_with(two_outputs(), 0);
     state = state.with_reassert_secs(configured.reassert_secs());
     assert_eq!(state.reassert_secs, 45);
-    assert_eq!(daemon::reassert_interval(state.reassert_secs), Some(StdDuration::from_secs(45)));
+    assert_eq!(
+        daemon::reassert_interval(state.reassert_secs),
+        Some(StdDuration::from_secs(45))
+    );
 }
 
 /// 🔴 **A PASS DOES NOT CONSUME THE ENGINE'S FADE STATE, AND A PASS WITH NO FRAME IN FLIGHT IS
@@ -763,7 +869,11 @@ fn a_reassert_does_not_advance_the_engine() {
         !out.shadow_dropped,
         "a re-assert performs NO shadow hand-off, so it must not claim one"
     );
-    assert_eq!(commit_count(&record), 0, "and every pass here was a clean diff");
+    assert_eq!(
+        commit_count(&record),
+        0,
+        "and every pass here was a clean diff"
+    );
 }
 
 /// The re-assert pass and the fade tick must go through the SAME commit path, or the tint could be
@@ -774,19 +884,31 @@ fn a_reassert_does_not_advance_the_engine() {
 fn a_reassert_commit_covers_every_live_output_not_just_the_selected_ones() {
     let record = Arc::new(Mutex::new(Record::default()));
     let backend = WitnessBackend::new(two_outputs(), Arc::clone(&record)).report_resets(1);
-    let state = AppState::new(Engine::new(core_config()), Box::new(backend), fade_duration())
-        .with_output_selection(SelectionSet {
-            include: vec!["DP-1".to_string()],
-            exclude: Vec::new(),
-        });
+    let state = AppState::new(
+        Engine::new(core_config()),
+        Box::new(backend),
+        fade_duration(),
+    )
+    .with_output_selection(SelectionSet {
+        include: vec!["DP-1".to_string()],
+        exclude: Vec::new(),
+    });
     let mut state = state;
     drive_to_night_rest(&mut state, anchor_utc(), &record);
 
     let out = daemon::reassert(&mut state, sample(anchor_utc() + Duration::seconds(1)));
-    assert_eq!(out.committed, Ok(2), "both outputs are in ONE commit, selected or not");
+    assert_eq!(
+        out.committed,
+        Ok(2),
+        "both outputs are in ONE commit, selected or not"
+    );
 
     let commit = record.lock().expect("unpoisoned").commits[0].clone();
-    assert_eq!(commit.writes.len(), 2, "the commit is not narrowed to the selected set");
+    assert_eq!(
+        commit.writes.len(),
+        2,
+        "the commit is not narrowed to the selected set"
+    );
     assert_eq!(commit.writes[0].0, 10);
     assert_eq!(commit.writes[1].0, 11);
     // And they carry DIFFERENT payloads: DP-1 is selected (warm) and HDMI-A-1 is the complement

@@ -76,7 +76,6 @@ const EXIT_NO_DISPLAY: u8 = 1;
 const EXIT_NOTHING_TO_RESTORE: u8 = 2;
 const EXIT_REFUSED: u8 = 5;
 
-
 // ---------------------------------------------------------------------------
 // `meredian run` / `meredian reset` / `meredian check-session` — PHASE 3
 // ---------------------------------------------------------------------------
@@ -206,9 +205,11 @@ fn refuse_or_exit(
         Err(e) => {
             eprintln!("meredian: {e}");
             // The SAME function, so the two refusal sites cannot disagree about the code.
-            Some(hydration_exit_code(&meredian::hydration::HydrationError::RefusedNested {
-                ancestor: e.to_string(),
-            }))
+            Some(hydration_exit_code(
+                &meredian::hydration::HydrationError::RefusedNested {
+                    ancestor: e.to_string(),
+                },
+            ))
         }
     }
 }
@@ -231,7 +232,11 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
     Some(base.join("meredian").join("config.toml"))
 }
 
@@ -247,7 +252,10 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
 fn built_in_config() -> meredian::core::CoreConfig {
     meredian::core::CoreConfig {
         tint: meredian::core::TintConfig::default(),
-        fade: meredian::core::FadeConfig { duration_secs: 1800, curve: meredian::core::CurveKind::Smoothstep },
+        fade: meredian::core::FadeConfig {
+            duration_secs: 1800,
+            curve: meredian::core::CurveKind::Smoothstep,
+        },
         schedule: meredian::core::ScheduleConfig::default(),
     }
 }
@@ -410,7 +418,9 @@ fn load_and_run_from_defaults() -> ExitCode {
 fn check_session(args: &[std::ffi::OsString]) -> ExitCode {
     let _ = args;
     if wayland_env_present() {
-        println!("meredian: a Wayland session is present (WAYLAND_DISPLAY or XDG_RUNTIME_DIR is set)");
+        println!(
+            "meredian: a Wayland session is present (WAYLAND_DISPLAY or XDG_RUNTIME_DIR is set)"
+        );
         ExitCode::SUCCESS
     } else {
         eprintln!(
@@ -430,7 +440,11 @@ fn check_session(args: &[std::ffi::OsString]) -> ExitCode {
 /// (`src/backend.rs:216`) and `FakeCompositor` is `pub(crate)`, so an integration test cannot reach
 /// either arm through the trait.
 fn reset_exit_code(bound: bool) -> std::process::ExitCode {
-    if bound { ExitCode::SUCCESS } else { ExitCode::from(EXIT_NOTHING_TO_RESTORE) }
+    if bound {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_NOTHING_TO_RESTORE)
+    }
 }
 
 /// LIFECYCLE-4's standalone restore path. Works with NO daemon running: it owns its own connection.
@@ -774,21 +788,18 @@ fn run_loop(
     // the seam is the existing `pub` field. `AppState::new` builds a fresh reconciler with an EMPTY
     // applied map, and adopting the hydrated one is what stops the first tick re-issuing the identity
     // write that step 4 already committed.
-    let mut state = meredian::daemon::AppState::new(
-        hydrated.engine,
-        Box::new(backend),
-        fade_duration,
-    )
-    // 🔴 06-02 / OUTPUTS-1 — the selection enters HERE, as a plain value, and the state
-    // re-resolves it against the live output list immediately. `AppState::new` already resolved
-    // the DEFAULT (an empty include, every output), so this is the one place the user's
-    // `[outputs]` table reaches the daemon — and it is not a new channel, not shared state and
-    // not a lock. The ONE inward `calloop` channel is untouched.
-    .with_output_selection(selection)
-    // 🔴 RESILIENCE-2 — the re-assert interval enters the same way: one plain value, beside the
-    // selection, read once by the loop when it arms the timer. `AppState::new` seeded the config
-    // default, so a file with no `[resilience]` table needs no special case here.
-    .with_reassert_secs(reassert_secs);
+    let mut state =
+        meredian::daemon::AppState::new(hydrated.engine, Box::new(backend), fade_duration)
+            // 🔴 06-02 / OUTPUTS-1 — the selection enters HERE, as a plain value, and the state
+            // re-resolves it against the live output list immediately. `AppState::new` already resolved
+            // the DEFAULT (an empty include, every output), so this is the one place the user's
+            // `[outputs]` table reaches the daemon — and it is not a new channel, not shared state and
+            // not a lock. The ONE inward `calloop` channel is untouched.
+            .with_output_selection(selection)
+            // 🔴 RESILIENCE-2 — the re-assert interval enters the same way: one plain value, beside the
+            // selection, read once by the loop when it arms the timer. `AppState::new` seeded the config
+            // default, so a file with no `[resilience]` table needs no special case here.
+            .with_reassert_secs(reassert_secs);
     state.reconciler = hydrated.reconciler;
 
     // ---- ROADMAP CRITERION 5: reconstruct the in-fade state a RESTARTED daemon must resume from,
@@ -826,7 +837,6 @@ fn run_loop(
     let status = status_line(&state);
     meredian::daemon::start_after_hydration(state, &status, startup)
 }
-
 
 fn main() -> ExitCode {
     // ⚠️ INDEX 0 IS THE SUBCOMMAND, NOT INDEX 1. `.skip(1)` has already dropped
@@ -894,7 +904,9 @@ fn main() -> ExitCode {
         // The EXIT CODE is not chosen here. `client::run_verb` prints the message and
         // returns the code `client::exit_code` mapped, so the mapping exists once, next to
         // the `Probe` enum that decides it (the `exit_for` precedent below this match).
-        Some("toggle") => ExitCode::from(control::client::run_verb(&args[1..], control::Verb::Toggle)),
+        Some("toggle") => {
+            ExitCode::from(control::client::run_verb(&args[1..], control::Verb::Toggle))
+        }
         Some("on") => ExitCode::from(control::client::run_verb(&args[1..], control::Verb::On)),
         Some("off") => ExitCode::from(control::client::run_verb(&args[1..], control::Verb::Off)),
         Some("--help") | Some("-h") | Some("help") => {
@@ -963,7 +975,10 @@ fn wayland_env_present() -> bool {
 }
 
 fn run_probe(args: &[std::ffi::OsString]) -> ExitCode {
-    let flags: Vec<String> = args.iter().filter_map(|a| a.to_str().map(str::to_string)).collect();
+    let flags: Vec<String> = args
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_string))
+        .collect();
 
     // An unrecognised flag is a USAGE error (2), never a config error (4) — the distinction
     // Phase 1's dispatcher was built around.
@@ -1134,7 +1149,11 @@ fn chosen_capability(detection: &detect::Detection) -> ChosenCapability {
     // The runtime feature gate, handed from the ONE place that knows the cfg keys. `status` is NOT
     // where a `#[cfg]` would go — see `src/status.rs`'s module doc.
     let surface = conflict::surface_kind(detection.kind, detection.hint);
-    status::chosen_capability(surface, &meredian::backend_gate::compiled_backends(), signals)
+    status::chosen_capability(
+        surface,
+        &meredian::backend_gate::compiled_backends(),
+        signals,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,7 +1377,9 @@ fn run_outputs(args: &[std::ffi::OsString]) -> ExitCode {
                 match output_width_arg(v) {
                     Some(n) => width = Some(n),
                     None => {
-                        eprintln!("meredian outputs: `--width` expects a positive number, got `{v}`");
+                        eprintln!(
+                            "meredian outputs: `--width` expects a positive number, got `{v}`"
+                        );
                         eprint!("{OUTPUTS_USAGE}");
                         return ExitCode::from(2);
                     }
@@ -1372,7 +1393,9 @@ fn run_outputs(args: &[std::ffi::OsString]) -> ExitCode {
                             continue;
                         }
                         None => {
-                            eprintln!("meredian outputs: `--width` expects a positive number, got `{v}`");
+                            eprintln!(
+                                "meredian outputs: `--width` expects a positive number, got `{v}`"
+                            );
                             eprint!("{OUTPUTS_USAGE}");
                             return ExitCode::from(2);
                         }
@@ -1609,15 +1632,17 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
         // An unknown `kind` is classified and IGNORED by the reader's contract, so it reaches here
         // as a value this assembler has no label for. Treating it as "no location" is the safe
         // reading: a record this build does not understand is not evidence of anything.
-        Some(meredian::privacy::location_cache::CacheRecord::Unknown { .. }) | None => status::LocationStatus {
-            label: "unavailable (no location source)",
-            source: "unavailable",
-            lat: None,
-            lon: None,
-            accuracy_m: None,
-            age_s: None,
-            solar_note: None,
-        },
+        Some(meredian::privacy::location_cache::CacheRecord::Unknown { .. }) | None => {
+            status::LocationStatus {
+                label: "unavailable (no location source)",
+                source: "unavailable",
+                lat: None,
+                lon: None,
+                accuracy_m: None,
+                age_s: None,
+                solar_note: None,
+            }
+        }
     }
 }
 
@@ -1635,9 +1660,7 @@ fn assemble_location(args: &[std::ffi::OsString]) -> status::LocationStatus<'sta
 /// ⚠️ And `config::load_full`, not `load`: the `[location]` section is the frozen `CoreConfig`'s
 /// missing half, and reading the file twice to get it would be a second chance for two reads to
 /// disagree — the same reason `run_daemon` takes `Loaded`.
-fn load_config_for_status(
-    args: &[std::ffi::OsString],
-) -> meredian::config::Loaded {
+fn load_config_for_status(args: &[std::ffi::OsString]) -> meredian::config::Loaded {
     let load = |path: &std::path::Path| match config::load_full(path) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -1721,7 +1744,9 @@ fn status_local_date() -> chrono::NaiveDate {
 #[cfg(feature = "backend-hyprland")]
 fn hyprland_backend() -> Option<Box<dyn meredian::backend::CtmBackend>> {
     use meredian::adapters::hyprland::HyprlandBackend;
-    HyprlandBackend::connect().ok().map(|backend| Box::new(backend) as Box<dyn meredian::backend::CtmBackend>)
+    HyprlandBackend::connect()
+        .ok()
+        .map(|backend| Box::new(backend) as Box<dyn meredian::backend::CtmBackend>)
 }
 
 /// No CTM backend is compiled in, so there is nothing to connect to. The answer is still `Absent`
@@ -1757,9 +1782,15 @@ fn print_report(report: &probe::ProbeReport, chosen: &ChosenCapability) {
     }
     println!("settings:   {}", format_settings(&report.rendered_settings));
 
-    if let meredian::backend::ProbeResult::PresentButDisabled { reason, remediation } = &report.result {
+    if let meredian::backend::ProbeResult::PresentButDisabled {
+        reason,
+        remediation,
+    } = &report.result
+    {
         eprintln!("meredian: {reason}");
-        eprintln!("meredian: to enable it, run this yourself (meredian never changes your compositor):");
+        eprintln!(
+            "meredian: to enable it, run this yourself (meredian never changes your compositor):"
+        );
         eprintln!("meredian:   {remediation}");
     }
     for note in &report.notes {
@@ -1861,7 +1892,9 @@ fn registry_dump() -> ExitCode {
 fn registry_dump() -> ExitCode {
     let listed: Vec<(String, u32)> = Vec::new();
     println!("{}", probe::format_registry_dump(&listed).trim_end());
-    eprintln!("meredian: this build has no CTM backend compiled in (rebuild with --features backend-hyprland)");
+    eprintln!(
+        "meredian: this build has no CTM backend compiled in (rebuild with --features backend-hyprland)"
+    );
     probe::RegistryVerdict::of(&listed).exit_code()
 }
 
@@ -1915,7 +1948,9 @@ mod tests {
     /// the refusal error. So this calls the mapping with the real error variants.
     #[test]
     fn the_refusal_call_site_returns_five_not_just_the_constant_declares_it() {
-        let refusal = meredian::hydration::HydrationError::RefusedNested { ancestor: "Hyprland".into() };
+        let refusal = meredian::hydration::HydrationError::RefusedNested {
+            ancestor: "Hyprland".into(),
+        };
         assert_eq!(
             format!("{:?}", hydration_exit_code(&refusal)),
             format!("{:?}", ExitCode::from(5)),
@@ -1931,14 +1966,22 @@ mod tests {
         // And the other two variants map where the exit-code contract says they do, so the three can
         // never be confused with one another.
         assert_eq!(
-            format!("{:?}", hydration_exit_code(&meredian::hydration::HydrationError::NoCapability { detail: "x".into() })),
+            format!(
+                "{:?}",
+                hydration_exit_code(&meredian::hydration::HydrationError::NoCapability {
+                    detail: "x".into()
+                })
+            ),
             format!("{:?}", ExitCode::from(2)),
             "no capability is exit 2, the same verdict `meredian probe` gives"
         );
         assert_eq!(
-            format!("{:?}", hydration_exit_code(&meredian::hydration::HydrationError::Backend(
-                meredian::backend::AdapterError::Unavailable { detail: "x".into() },
-            ))),
+            format!(
+                "{:?}",
+                hydration_exit_code(&meredian::hydration::HydrationError::Backend(
+                    meredian::backend::AdapterError::Unavailable { detail: "x".into() },
+                ))
+            ),
             format!("{:?}", ExitCode::from(4)),
             "an adapter refusal is exit 4, the crate's 'this will not work here' code"
         );
@@ -2103,9 +2146,15 @@ mod tests {
         // `/etc/localtime` state on a NixOS-style host (03-CONTEXT.md records the 4-hop chain), which
         // is why constructing them in-process is honest coverage rather than a synthetic shape.
         let rows: Vec<ZoneError> = vec![
-            ZoneError::LocaltimeAbsent { path: "/etc/localtime".into() },
-            ZoneError::NotASymlink { path: "/etc/localtime".into() },
-            ZoneError::NoZoneInfoComponent { resolved: "/opt/bundle/UTC".into() },
+            ZoneError::LocaltimeAbsent {
+                path: "/etc/localtime".into(),
+            },
+            ZoneError::NotASymlink {
+                path: "/etc/localtime".into(),
+            },
+            ZoneError::NoZoneInfoComponent {
+                resolved: "/opt/bundle/UTC".into(),
+            },
             ZoneError::NoOffsetAt {
                 zone: "America/Detroit".into(),
                 at: "2026-03-08T02:30:00".into(),
@@ -2143,7 +2192,8 @@ mod tests {
         // the OWNER, not the mapping, so the two are pinned to each other rather than one tracking
         // the other by accident.
         assert_eq!(
-            meredian::timezone::ZONE_FAILURE_EXIT_CODE, 4,
+            meredian::timezone::ZONE_FAILURE_EXIT_CODE,
+            4,
             "the number the mapping delegates to is 4, and it is owned by `timezone`, not by this file"
         );
     }

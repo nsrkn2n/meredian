@@ -24,13 +24,13 @@
 //! that cannot exist, so it proves the degradation rather than the success path.
 
 use meredian::topology::{
-    Availability, Divergence, HyprctlTopology, NoTopology, OutputTopology, TopologyError,
-    MONITORS_ARGS, NO_TOPOLOGY_REASON,
+    Availability, Divergence, HyprctlTopology, MONITORS_ARGS, NO_TOPOLOGY_REASON, NoTopology,
+    OutputTopology, TopologyError,
 };
 
 #[path = "topology_fake/mod.rs"]
 mod topology_fake;
-use topology_fake::{names_of, FakeTopology};
+use topology_fake::{FakeTopology, names_of};
 
 // ---------------------------------------------------------------------------
 // The trait object is reachable, and the honest default answers nothing
@@ -51,7 +51,10 @@ fn no_topology_answers_none_for_every_name_and_admits_it_could_not_look() {
         );
     }
     let availability = topology.availability();
-    assert!(!availability.reported(), "…and it must say it could not look");
+    assert!(
+        !availability.reported(),
+        "…and it must say it could not look"
+    );
     assert!(matches!(availability, Availability::Absent { .. }));
     assert!(
         availability.to_string().contains("UNKNOWN"),
@@ -78,7 +81,11 @@ fn the_trait_is_usable_through_a_trait_object_parameter() {
     let fake = FakeTopology::mirrored("DP-1", &["DP-2"]);
     assert_eq!(ask(&hyprctl, "DP-2").as_deref(), Some("DP-1"));
     assert_eq!(ask(&fake, "DP-2").as_deref(), Some("DP-1"));
-    assert_eq!(ask(&NoTopology, "DP-2"), None, "the absent source agrees with nothing");
+    assert_eq!(
+        ask(&NoTopology, "DP-2"),
+        None,
+        "the absent source agrees with nothing"
+    );
     // The default impl is `Copy`, so a host that injects nothing can hand the same value around.
     let copied = NoTopology;
     assert_eq!(copied.availability(), NoTopology.availability());
@@ -97,8 +104,13 @@ fn the_trait_is_usable_through_a_trait_object_parameter() {
 /// same reason.
 #[test]
 fn the_shipped_fixture_parses_into_the_group_the_repo_already_ships() {
-    let topology = HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_identity.json"));
-    assert!(topology.availability().reported(), "{:?}", topology.availability());
+    let topology =
+        HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_identity.json"));
+    assert!(
+        topology.availability().reported(),
+        "{:?}",
+        topology.availability()
+    );
     assert_eq!(topology.clone_group("DP-1").as_deref(), Some("DP-1"));
     assert_eq!(topology.clone_group("HDMI-A-1").as_deref(), Some("DP-1"));
 
@@ -107,7 +119,10 @@ fn the_shipped_fixture_parses_into_the_group_the_repo_already_ships() {
     // and it still parses — the active-only choice is `monitors -j`'s, not the parser's.
     let warm = HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_warm.json"));
     assert!(warm.availability().reported(), "{:?}", warm.availability());
-    assert!(warm.groups().is_empty(), "warm's three monitors are all standalone");
+    assert!(
+        warm.groups().is_empty(),
+        "warm's three monitors are all standalone"
+    );
     for name in ["eDP-1", "DP-2", "DP-3"] {
         assert_eq!(warm.clone_group(name), None, "{name}");
     }
@@ -133,11 +148,11 @@ fn both_halves_of_a_mirror_carry_the_same_group_including_the_root() {
     assert_eq!(topology.groups().len(), 2, "both monitors, one group");
     // 🔴 AND WHAT THE RULE BUYS: the judgement now sees the pair.
     assert_eq!(
-        meredian::topology::validate_no_divergent_clones(
-            &names_of(&["DP-1", "DP-2"]),
-            &topology
-        ),
-        Divergence::Divergent { group: "DP-1".to_string(), members: names_of(&["DP-1", "DP-2"]) },
+        meredian::topology::validate_no_divergent_clones(&names_of(&["DP-1", "DP-2"]), &topology),
+        Divergence::Divergent {
+            group: "DP-1".to_string(),
+            members: names_of(&["DP-1", "DP-2"])
+        },
         "without the root in its own group this verdict would be Divergence::None"
     );
 }
@@ -155,8 +170,15 @@ fn every_spelling_of_not_a_mirror_is_no_group() {
             {"name": "D", "mirrorOf": "none"}
         ]"#,
     );
-    assert!(topology.availability().reported(), "{:?}", topology.availability());
-    assert!(topology.groups().is_empty(), "none of these four is a mirror");
+    assert!(
+        topology.availability().reported(),
+        "{:?}",
+        topology.availability()
+    );
+    assert!(
+        topology.groups().is_empty(),
+        "none of these four is a mirror"
+    );
     for name in ["A", "B", "C", "D"] {
         assert_eq!(topology.clone_group(name), None, "{name}");
     }
@@ -172,7 +194,11 @@ fn two_monitors_mirroring_one_source_are_all_in_one_group() {
             {"name": "DP-3", "mirrorOf": "DP-1"}]"#,
     );
     for name in ["DP-1", "DP-2", "DP-3"] {
-        assert_eq!(topology.clone_group(name).as_deref(), Some("DP-1"), "{name}");
+        assert_eq!(
+            topology.clone_group(name).as_deref(),
+            Some("DP-1"),
+            "{name}"
+        );
     }
 }
 
@@ -194,7 +220,11 @@ fn unknown_keys_in_the_payload_are_tolerated() {
     let topology = HyprctlTopology::from_captured(
         r#"[{"name": "DP-1", "mirrorOf": "none", "aFutureHyprlandKey": {"a": [1, 2]}}]"#,
     );
-    assert!(topology.availability().reported(), "{:?}", topology.availability());
+    assert!(
+        topology.availability().reported(),
+        "{:?}",
+        topology.availability()
+    );
     assert_eq!(topology.clone_group("DP-1"), None);
 }
 
@@ -235,8 +265,9 @@ fn unreadable_payloads_degrade_to_absent_with_a_reason_and_never_a_group() {
 /// than spinning at enumeration. Malformed input must not hang the daemon.
 #[test]
 fn a_cycle_of_mirrors_terminates_and_keeps_them_in_one_group() {
-    let topology =
-        HyprctlTopology::from_captured(r#"[{"name": "A", "mirrorOf": "B"}, {"name": "B", "mirrorOf": "A"}]"#);
+    let topology = HyprctlTopology::from_captured(
+        r#"[{"name": "A", "mirrorOf": "B"}, {"name": "B", "mirrorOf": "A"}]"#,
+    );
     assert_eq!(topology.clone_group("A").as_deref(), Some("A"));
     assert_eq!(topology.clone_group("B").as_deref(), Some("A"));
 }
@@ -251,14 +282,21 @@ fn a_cycle_of_mirrors_terminates_and_keeps_them_in_one_group() {
 #[test]
 fn absent_when_the_program_cannot_be_run() {
     let topology = HyprctlTopology::with_program("meredian-no-such-program-in-any-path-xyz-06-03");
-    assert!(!topology.availability().reported(), "{:?}", topology.availability());
+    assert!(
+        !topology.availability().reported(),
+        "{:?}",
+        topology.availability()
+    );
     assert!(topology.groups().is_empty());
     assert_eq!(topology.clone_group("DP-1"), None);
     assert_eq!(topology.clone_group("HDMI-A-1"), None);
     let Availability::Absent { reason } = topology.availability() else {
         panic!("must be Absent");
     };
-    assert!(reason.contains("not installed"), "the reason must name the cause: {reason}");
+    assert!(
+        reason.contains("not installed"),
+        "the reason must name the cause: {reason}"
+    );
 }
 
 /// The pure parse entry point, driven directly: `hyprctl monitors -j` bytes →

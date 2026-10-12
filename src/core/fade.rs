@@ -45,8 +45,8 @@
 
 use chrono::{DateTime, Duration, TimeDelta, Utc};
 
-use crate::core::mat3::Mat3;
 use crate::core::CurveKind;
+use crate::core::mat3::Mat3;
 
 /// Where the fade machine is. **Derived, never stored** — a stored state field is a
 /// second source of truth that can disagree with `(anchor, to, progress_at)` the
@@ -167,10 +167,14 @@ impl Fade {
     /// impossible**, and no amount of irregular, duplicated or reordered delivery can
     /// move the answer by one ulp. `core::engine`'s P-8 test proves this bit-for-bit.
     pub fn progress_at(&self, now: DateTime<Utc>) -> f64 {
-        let Some(anchor) = self.anchor else { return self.resting_t() };
+        let Some(anchor) = self.anchor else {
+            return self.resting_t();
+        };
         let elapsed = (now - anchor).num_milliseconds().max(0) as f64 / 1000.0;
         let d = self.duration.as_seconds_f64();
-        if d <= 0.0 { return 1.0; }
+        if d <= 0.0 {
+            return 1.0;
+        }
         (elapsed / d).clamp(0.0, 1.0)
     }
 
@@ -210,7 +214,11 @@ impl Fade {
     /// still nothing stored that could drift.
     pub fn state(&self, now: DateTime<Utc>) -> FadeState {
         if self.anchor.is_none() {
-            return if self.to.is_identity() { FadeState::Idle } else { FadeState::Night };
+            return if self.to.is_identity() {
+                FadeState::Idle
+            } else {
+                FadeState::Night
+            };
         }
         // An anchor IS present, so the machine is mid-ramp or has just arrived. Which
         // of the two depends on `progress_at`, which re-derives from that anchor.
@@ -304,7 +312,9 @@ impl Fade {
         // identical and it is the idiomatic spelling.)
         self.anchor.as_ref()?;
         let matrix = self.matrix_at(now);
-        if self.last_emitted == Some(matrix) { return None; } // redundant update: suppressed
+        if self.last_emitted == Some(matrix) {
+            return None;
+        } // redundant update: suppressed
         self.last_emitted = Some(matrix);
         Some(crate::core::engine::Frame {
             matrix,
@@ -327,16 +337,25 @@ mod tests {
         DateTime::from_timestamp(BASE, 0).expect("2025-01-01T00:00:00Z is representable")
     }
 
-    fn night() -> Mat3 { Mat3::diagonal(0.7, 0.44, 0.12) }
-    fn deeper() -> Mat3 { Mat3::diagonal(0.3, 0.2, 0.1) }
+    fn night() -> Mat3 {
+        Mat3::diagonal(0.7, 0.44, 0.12)
+    }
+    fn deeper() -> Mat3 {
+        Mat3::diagonal(0.3, 0.2, 0.1)
+    }
 
-    fn ten() -> Duration { Duration::seconds(10) }
+    fn ten() -> Duration {
+        Duration::seconds(10)
+    }
 
     /// The largest absolute per-coefficient change between two matrices. Used to
     /// assert CONTINUITY of a trajectory, which is the observable content of
     /// CORE-9's "never a jump".
     fn max_abs_delta(a: Mat3, b: Mat3) -> f64 {
-        a.c.iter().zip(b.c.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+        a.c.iter()
+            .zip(b.c.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max)
     }
 
     // ---------------------------------------------------------------- curves --
@@ -346,7 +365,11 @@ mod tests {
         // Linear is the identity on t.
         for i in 0..=10_000u32 {
             let t = f64::from(i) / 10_000.0;
-            assert_eq!(Curve::Linear.apply(t), t, "Linear must be the identity at t={t}");
+            assert_eq!(
+                Curve::Linear.apply(t),
+                t,
+                "Linear must be the identity at t={t}"
+            );
         }
 
         // Smoothstep's three pinned points.
@@ -405,7 +428,10 @@ mod tests {
 
         let probe = b + TimeDelta::seconds(3);
         let first = fade.progress_at(probe);
-        assert!((first - 0.3).abs() < 1e-12, "3 s into a 10 s fade is t=0.3, got {first}");
+        assert!(
+            (first - 0.3).abs() < 1e-12,
+            "3 s into a 10 s fade is t=0.3, got {first}"
+        );
 
         // Same instant again.
         assert_eq!(fade.progress_at(probe), first);
@@ -441,7 +467,11 @@ mod tests {
         instant.begin(night(), b, Duration::zero());
         assert_eq!(instant.progress_at(b), 1.0);
         assert_eq!(instant.progress_at(b + TimeDelta::milliseconds(1)), 1.0);
-        assert_eq!(instant.matrix_at(b), night(), "a zero-duration fade is at its target");
+        assert_eq!(
+            instant.matrix_at(b),
+            night(),
+            "a zero-duration fade is at its target"
+        );
     }
 
     // -------------------------------------------------------------- CORE-9 --
@@ -458,7 +488,11 @@ mod tests {
 
         let mid = b + TimeDelta::seconds(4); // t = 0.4
         let before = fade.matrix_at(mid);
-        assert_ne!(before, Mat3::IDENTITY, "sanity: the fade has actually moved");
+        assert_ne!(
+            before,
+            Mat3::IDENTITY,
+            "sanity: the fade has actually moved"
+        );
 
         fade.retarget(deeper(), mid, ten());
 
@@ -486,7 +520,11 @@ mod tests {
         let at_toggle = dense.matrix_at(mid);
         dense.retarget(night(), mid, ten()); // the "off" is replaced, not queued behind
 
-        assert_eq!(dense.matrix_at(mid), at_toggle, "the second toggle must not jump");
+        assert_eq!(
+            dense.matrix_at(mid),
+            at_toggle,
+            "the second toggle must not jump"
+        );
         assert_eq!(
             dense.state(mid),
             FadeState::FadingIn,
@@ -521,7 +559,10 @@ mod tests {
         sparse.begin(night(), b, ten());
         sparse.retarget(Mat3::IDENTITY, mid, ten());
         sparse.retarget(night(), mid, ten());
-        assert!(sparse.poll(mid + ten()).is_some(), "the terminal poll emits a frame");
+        assert!(
+            sparse.poll(mid + ten()).is_some(),
+            "the terminal poll emits a frame"
+        );
         assert_eq!(sparse.matrix_at(mid + ten()), dense.matrix_at(mid + ten()));
     }
 
@@ -556,10 +597,19 @@ mod tests {
         // `snap_to` abandons an in-flight fade rather than finishing it.
         let mut interrupted = Fade::idle();
         interrupted.begin(night(), b, ten());
-        assert_eq!(interrupted.state(b + TimeDelta::seconds(1)), FadeState::FadingIn);
+        assert_eq!(
+            interrupted.state(b + TimeDelta::seconds(1)),
+            FadeState::FadingIn
+        );
         interrupted.snap_to(false, night());
-        assert_eq!(interrupted.state(b + TimeDelta::seconds(1)), FadeState::Idle);
-        assert_eq!(interrupted.matrix_at(b + TimeDelta::seconds(1)), Mat3::IDENTITY);
+        assert_eq!(
+            interrupted.state(b + TimeDelta::seconds(1)),
+            FadeState::Idle
+        );
+        assert_eq!(
+            interrupted.matrix_at(b + TimeDelta::seconds(1)),
+            Mat3::IDENTITY
+        );
     }
 
     // ------------------------------------------- CORE-7's in-core half: dedup --
@@ -576,8 +626,14 @@ mod tests {
         fade.begin(target, base, Duration::seconds(10));
 
         let t = base + TimeDelta::milliseconds(500);
-        assert!(fade.poll(t).is_some(), "first poll at a fresh instant emits a frame");
-        assert!(fade.poll(t).is_none(), "the SAME instant must be suppressed as redundant");
+        assert!(
+            fade.poll(t).is_some(),
+            "first poll at a fresh instant emits a frame"
+        );
+        assert!(
+            fade.poll(t).is_none(),
+            "the SAME instant must be suppressed as redundant"
+        );
         assert!(
             fade.poll(t + TimeDelta::milliseconds(1)).is_some(),
             "one millisecond later the matrix differs, so a frame must be emitted again"
@@ -625,7 +681,9 @@ mod tests {
                 match fade.poll(now) {
                     Some(frame) => {
                         assert!(
-                            emitted.insert(now.timestamp_millis(), frame.matrix).is_none(),
+                            emitted
+                                .insert(now.timestamp_millis(), frame.matrix)
+                                .is_none(),
                             "two frames for one instant at {now}"
                         );
                     }
@@ -633,8 +691,15 @@ mod tests {
                 }
             }
         }
-        assert_eq!(emitted.len(), 201, "one frame per distinct 50 ms instant over 10 s");
-        assert_eq!(suppressed, 201, "the duplicate delivery of every instant is suppressed");
+        assert_eq!(
+            emitted.len(),
+            201,
+            "one frame per distinct 50 ms instant over 10 s"
+        );
+        assert_eq!(
+            suppressed, 201,
+            "the duplicate delivery of every instant is suppressed"
+        );
         // And the emitted matrices are exactly the pure-function answers.
         // `from_timestamp_millis`, NOT `from_timestamp(*millis, 0)` — the key is in
         // milliseconds and `from_timestamp` takes SECONDS, which silently yields an
@@ -642,7 +707,11 @@ mod tests {
         for (millis, matrix) in &emitted {
             let now = DateTime::from_timestamp_millis(*millis)
                 .expect("key round-trips back to an instant");
-            assert_eq!(*matrix, fade.matrix_at(now), "poll disagreed with matrix_at at utc+{millis}ms");
+            assert_eq!(
+                *matrix,
+                fade.matrix_at(now),
+                "poll disagreed with matrix_at at utc+{millis}ms"
+            );
         }
     }
 }

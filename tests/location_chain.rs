@@ -23,9 +23,7 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 use meredian::adapters::fake::FakeBackend;
 use meredian::core::engine::{Engine, Input, TimeSample};
-use meredian::core::{
-    CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig,
-};
+use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{self, AppState, CoreMsg};
 use meredian::location::{
     CacheSeed, Fix, FixSource, LocationQuality, StartupPlan, accept_and_cache, plan_startup,
@@ -45,7 +43,10 @@ fn auto_config() -> CoreConfig {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         // Auto, because a location is only meaningful to a schedule that resolves sun times.
         schedule: ScheduleConfig {
             mode: ScheduleMode::Auto,
@@ -63,7 +64,10 @@ fn manual_config() -> CoreConfig {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -82,11 +86,17 @@ fn state_with(config: CoreConfig) -> AppState {
 
 /// Mid-summer, so BOTH fixture cities below have an ordinary crossing window rather than a polar one.
 fn midday() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 6, 21, 10, 0, 0).single().expect("a valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 6, 21, 10, 0, 0)
+        .single()
+        .expect("a valid UTC instant")
 }
 
 fn sample(at: DateTime<Utc>) -> TimeSample {
-    TimeSample { utc_now: at, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: at,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 const LONDON: (f64, f64) = (51.5074, -0.1278);
@@ -117,7 +127,12 @@ fn a_geoclue_fix() -> Fix {
 /// switch as the thing that stopped working.
 #[test]
 fn a_manual_schedule_wants_no_location_machinery_at_all() {
-    let plan = plan_startup(&ScheduleMode::Manual, Some(LONDON), Some(&a_cache_fix()), 1_700_000_900);
+    let plan = plan_startup(
+        &ScheduleMode::Manual,
+        Some(LONDON),
+        Some(&a_cache_fix()),
+        1_700_000_900,
+    );
     assert_eq!(
         plan,
         StartupPlan::ManualSchedule,
@@ -139,11 +154,19 @@ fn a_manual_schedule_wants_no_location_machinery_at_all() {
 #[test]
 fn config_coordinates_win_outright_over_the_cache() {
     let cache = a_cache_fix();
-    let plan = plan_startup(&ScheduleMode::Auto, Some(LONDON), Some(&cache), 1_700_000_900);
+    let plan = plan_startup(
+        &ScheduleMode::Auto,
+        Some(LONDON),
+        Some(&cache),
+        1_700_000_900,
+    );
 
     assert_eq!(
         plan,
-        StartupPlan::UseConfig { lat: LONDON.0, lon: LONDON.1 },
+        StartupPlan::UseConfig {
+            lat: LONDON.0,
+            lon: LONDON.1
+        },
         "the file's own coordinates are the answer, and the cached fix is not consulted at all"
     );
     assert!(
@@ -177,7 +200,10 @@ fn a_cached_fix_seeds_when_nothing_else_answers() {
         },
         "the seed carries the measurement (only the Geoclue accept path ever wrote one) and its age"
     );
-    assert!(should_acquire(&ScheduleMode::Auto, None), "and acquisition still starts");
+    assert!(
+        should_acquire(&ScheduleMode::Auto, None),
+        "and acquisition still starts"
+    );
 }
 
 /// A cache stamped in the future must not wrap: the age saturates at zero.
@@ -188,7 +214,10 @@ fn a_cache_from_the_future_has_a_saturated_age_rather_than_a_wrapped_one() {
     let StartupPlan::Acquire { seed: Some(seed) } = plan else {
         panic!("an auto schedule with no coordinates acquires");
     };
-    assert_eq!(seed.age_s, 0, "`u64` subtraction would wrap to an absurd age");
+    assert_eq!(
+        seed.age_s, 0,
+        "`u64` subtraction would wrap to an absurd age"
+    );
 }
 
 /// No coordinates, no cache: acquisition starts and nothing is seeded.
@@ -216,10 +245,17 @@ fn config_coords_seed_config_source_and_skip_acquisition() {
         1,
         "exactly one posted LocationAccepted — a seed is adopted, not streamed"
     );
-    let CoreMsg::LocationAccepted { location, quality, .. } = &seeds[0] else {
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = &seeds[0]
+    else {
         panic!("the seed must be a LocationAccepted");
     };
-    assert_eq!((location.lat, location.lon), LONDON, "the file's own coordinates");
+    assert_eq!(
+        (location.lat, location.lon),
+        LONDON,
+        "the file's own coordinates"
+    );
     assert_eq!(quality.source, FixSource::Config, "and it says so, per D6");
     assert_eq!(
         quality.accuracy_m, None,
@@ -241,11 +277,19 @@ fn config_coords_seed_config_source_and_skip_acquisition() {
 /// the seed honest rather than a guess dressed as a fix.
 #[test]
 fn a_cache_seed_posts_the_records_own_measurement_and_clock() {
-    let plan = plan_startup(&ScheduleMode::Auto, None, Some(&a_cache_fix()), 1_700_000_900);
+    let plan = plan_startup(
+        &ScheduleMode::Auto,
+        None,
+        Some(&a_cache_fix()),
+        1_700_000_900,
+    );
     let seeds = startup_seeds(&plan, offset());
 
     assert_eq!(seeds.len(), 1);
-    let CoreMsg::LocationAccepted { location, quality, .. } = &seeds[0] else {
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = &seeds[0]
+    else {
         panic!("the seed must be a LocationAccepted");
     };
     assert_eq!(quality.source, FixSource::Cache);
@@ -272,7 +316,12 @@ fn a_cache_seed_precedes_and_a_geoclue_fix_supersedes_it() {
     state.engine.handle(Input::Startup(sample(midday())));
 
     // 1. The seed the wiring posts for `Acquire { seed: Some(..) }`.
-    let plan = plan_startup(&ScheduleMode::Auto, None, Some(&a_cache_fix()), 1_700_000_900);
+    let plan = plan_startup(
+        &ScheduleMode::Auto,
+        None,
+        Some(&a_cache_fix()),
+        1_700_000_900,
+    );
     let mut seeds = startup_seeds(&plan, offset());
     assert_eq!(seeds.len(), 1, "the seed is one message");
     daemon::handle_core_msg(&mut state, seeds.remove(0));
@@ -280,7 +329,10 @@ fn a_cache_seed_precedes_and_a_geoclue_fix_supersedes_it() {
     let adopted = state.engine.snapshot();
     assert_eq!(
         adopted.location,
-        Some(meredian::core::solar::Location { lat: LONDON.0, lon: LONDON.1 }),
+        Some(meredian::core::solar::Location {
+            lat: LONDON.0,
+            lon: LONDON.1
+        }),
         "the engine runs on the cached location while the provider is busy"
     );
     assert!(
@@ -295,7 +347,10 @@ fn a_cache_seed_precedes_and_a_geoclue_fix_supersedes_it() {
     daemon::handle_core_msg(
         &mut state,
         CoreMsg::LocationAccepted {
-            location: meredian::core::solar::Location { lat: fix.lat, lon: fix.lon },
+            location: meredian::core::solar::Location {
+                lat: fix.lat,
+                lon: fix.lon,
+            },
             observed: sample(midday()),
             quality: LocationQuality {
                 source: FixSource::Geoclue,
@@ -308,7 +363,10 @@ fn a_cache_seed_precedes_and_a_geoclue_fix_supersedes_it() {
     let superseded = state.engine.snapshot();
     assert_eq!(
         superseded.location,
-        Some(meredian::core::solar::Location { lat: MADRID.0, lon: MADRID.1 }),
+        Some(meredian::core::solar::Location {
+            lat: MADRID.0,
+            lon: MADRID.1
+        }),
         "the live fix supersedes the seed by being adopted over it"
     );
     assert_ne!(
@@ -335,13 +393,21 @@ fn a_cache_write_failure_never_drops_a_fix() {
     // A path whose PARENT does not exist: `write_private` reports a missing parent rather than
     // creating one (that is its own recorded behaviour), which is the cheapest real failure.
     let unwritable = dir.path().join("absent-dir").join("location.toml");
-    let fix = Fix { lat: LONDON.0, lon: LONDON.1, accuracy_m: 30.0, timestamp: (99, 7) };
+    let fix = Fix {
+        lat: LONDON.0,
+        lon: LONDON.1,
+        accuracy_m: 30.0,
+        timestamp: (99, 7),
+    };
 
     let mut warned = false;
     let first = accept_and_cache(&tx, fix, offset(), &unwritable, &mut warned);
     let second = accept_and_cache(&tx, fix, offset(), &unwritable, &mut warned);
 
-    assert!(first, "the first failure is REPORTED, because a cache that never saves is worth one line");
+    assert!(
+        first,
+        "the first failure is REPORTED, because a cache that never saves is worth one line"
+    );
     assert!(
         !second,
         "…and the second is not: warn-once per run, the same rule as 05-02's backoff advisories"
@@ -350,13 +416,20 @@ fn a_cache_write_failure_never_drops_a_fix() {
     let posted = rx
         .try_recv()
         .expect("the fix was posted despite the cache failure — the whole point");
-    let CoreMsg::LocationAccepted { location, quality, .. } = posted else {
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = posted
+    else {
         panic!("what the accept arm posts is a LocationAccepted");
     };
     assert_eq!((location.lat, location.lon), LONDON, "the location itself");
     assert_eq!(quality.source, FixSource::Geoclue);
     assert_eq!(quality.accuracy_m, Some(30.0));
-    assert_eq!(quality.timestamp, (99, 7), "the fix's OWN clock, untouched by the cache failure");
+    assert_eq!(
+        quality.timestamp,
+        (99, 7),
+        "the fix's OWN clock, untouched by the cache failure"
+    );
     // A second message from the second call: the loop is not starved by a failing cache either.
     assert!(rx.try_recv().is_ok(), "and the second fix was posted too");
 }
@@ -369,12 +442,20 @@ fn a_successful_cache_write_prints_nothing_and_persists_the_fix() {
     let (tx, rx) = calloop::channel::channel::<CoreMsg>();
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("location.toml");
-    let fix = Fix { lat: LONDON.0, lon: LONDON.1, accuracy_m: 30.0, timestamp: (99, 7) };
+    let fix = Fix {
+        lat: LONDON.0,
+        lon: LONDON.1,
+        accuracy_m: 30.0,
+        timestamp: (99, 7),
+    };
 
     let mut warned = false;
     let printed = accept_and_cache(&tx, fix, offset(), &path, &mut warned);
 
-    assert!(!printed, "a successful write is silent — advisory means something");
+    assert!(
+        !printed,
+        "a successful write is silent — advisory means something"
+    );
     let back = meredian::privacy::location_cache::read_fix_at(&path)
         .expect("the accepted fix is on disk, which is what makes tier 4 exist at all");
     assert_eq!((back.lat(), back.lon()), LONDON);
@@ -386,7 +467,10 @@ fn a_successful_cache_write_prints_nothing_and_persists_the_fix() {
     assert_eq!(back.source, "geoclue", "written by the Geoclue accept path");
 
     // And the posted message is the very same fix.
-    let CoreMsg::LocationAccepted { location, quality, .. } = rx.try_recv().expect("the fix") else {
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = rx.try_recv().expect("the fix")
+    else {
         panic!("the accept arm posts a LocationAccepted");
     };
     assert_eq!((location.lat, location.lon), LONDON);
@@ -420,8 +504,14 @@ fn no_config_no_cache_no_geoclue_changes_nothing() {
         before.target, after.target,
         "and the manual schedule's floor is untouched — the tint target did not move"
     );
-    assert_eq!(before.phase, after.phase, "the phase is still the manual one's");
-    assert!(outcome.committed.is_ok(), "the tick still writes what it always wrote");
+    assert_eq!(
+        before.phase, after.phase,
+        "the phase is still the manual one's"
+    );
+    assert!(
+        outcome.committed.is_ok(),
+        "the tick still writes what it always wrote"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -443,10 +533,10 @@ fn no_config_no_cache_no_geoclue_changes_nothing() {
 fn the_tier_one_skip_is_structural_in_the_wiring() {
     let daemon_src = include_str!("../src/daemon.rs");
 
-    let guard = daemon_src
-        .find("if location::should_acquire(")
-        .expect("the spawn must be guarded by `location::should_acquire` — an unguarded spawn starts \
-                 a GeoClue2 client even when tier 1 already answered the question");
+    let guard = daemon_src.find("if location::should_acquire(").expect(
+        "the spawn must be guarded by `location::should_acquire` — an unguarded spawn starts \
+                 a GeoClue2 client even when tier 1 already answered the question",
+    );
     let spawn = daemon_src
         .find("spawn_location_thread(")
         .expect("the location thread must still be spawned on the acquire path");
@@ -605,11 +695,7 @@ fn only_the_cache_module_resolves_the_state_path() {
         0,
         "the daemon never spells the state variable itself; `privacy::location_cache` owns it"
     );
-    assert_eq!(
-        daemon_src.matches("HOME").count(),
-        0,
-        "…and neither $HOME"
-    );
+    assert_eq!(daemon_src.matches("HOME").count(), 0, "…and neither $HOME");
     assert!(
         Path::new("/home/u/.local/state/meredian/location.toml")
             .to_string_lossy()

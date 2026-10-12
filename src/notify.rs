@@ -189,7 +189,11 @@ mod tests {
     fn an_absent_or_unparseable_watchdog_interval_is_none_not_a_default() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         with_var("WATCHDOG_USEC", None, || {
-            assert_eq!(watchdog_interval(), None, "no interval configured means no timer");
+            assert_eq!(
+                watchdog_interval(),
+                None,
+                "no interval configured means no timer"
+            );
         });
         with_var("WATCHDOG_USEC", Some("not-a-number"), || {
             assert_eq!(
@@ -200,7 +204,11 @@ mod tests {
             );
         });
         with_var("WATCHDOG_USEC", Some(""), || {
-            assert_eq!(watchdog_interval(), None, "an empty value is not an interval");
+            assert_eq!(
+                watchdog_interval(),
+                None,
+                "an empty value is not an interval"
+            );
         });
     }
 

@@ -55,7 +55,8 @@ use chrono::{DateTime, Duration, FixedOffset, NaiveTime, TimeZone, Utc};
 
 use meredian::adapters::fake::FakeBackend;
 use meredian::backend::{
-    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, SelectorQuality, S24_8,
+    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
+    SelectorQuality,
 };
 use meredian::core::engine::{Engine, Frame};
 use meredian::core::mat3::{ColorDomain, Mat3};
@@ -85,11 +86,17 @@ fn offset() -> FixedOffset {
 /// the manual schedule SEEDS the phase and does not evaluate it until a transition is delivered.
 /// `desired_follows_the_schedule_phase_and_not_the_configuration` records what does work.
 fn night_utc() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 23, 0, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, 23, 0, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn sample(utc: DateTime<Utc>) -> meredian::core::engine::TimeSample {
-    meredian::core::engine::TimeSample { utc_now: utc, offset: offset(), monotonic_elapsed: None }
+    meredian::core::engine::TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 /// 🔴 **HOW LONG THE SCREEN IS SETTLED BEFORE THE TEST ACTS, AND WHY IT CANNOT BE SHORTER.**
@@ -117,8 +124,16 @@ fn settled_night_utc() -> DateTime<Utc> {
 /// status.
 fn core_config_at(kelvin: f64) -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: FADE_SECS as u32, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: FADE_SECS as u32,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -143,7 +158,11 @@ fn warm_matrix() -> Mat3 {
 }
 
 fn warm_frame() -> Frame {
-    Frame { matrix: warm_matrix(), domain: ColorDomain::LinearLight, progress: 1.0 }
+    Frame {
+        matrix: warm_matrix(),
+        domain: ColorDomain::LinearLight,
+        progress: 1.0,
+    }
 }
 
 /// One live output, so `commit_all` has something to write.
@@ -205,7 +224,12 @@ fn apply_verb(state: &mut AppState, verb: meredian::control::Verb, at: DateTime<
     let (tx, _rx) = std::sync::mpsc::channel();
     daemon::handle_core_msg(
         state,
-        CoreMsg::SetOverride { verb, arg: None, observed: sample(at), reply: tx },
+        CoreMsg::SetOverride {
+            verb,
+            arg: None,
+            observed: sample(at),
+            reply: tx,
+        },
     );
 }
 
@@ -282,24 +306,42 @@ fn desired_and_applied_disagree_mid_fade_out() {
     // The premise is ASSERTED, not assumed: this test's claim is about the DISAGREEMENT, and a core
     // change that stopped snapping to the night target would make it a same-value comparison that
     // still passes.
-    assert_eq!(state.engine.snapshot().phase, meredian::core::phase::Phase::Night);
-    assert_eq!(state.status_extras().desired, "warm", "🔴 at settled night the engine aims warm");
-    assert_eq!(state.status_extras().applied, "warm", "🔴 and the screen holds the warm matrix");
+    assert_eq!(
+        state.engine.snapshot().phase,
+        meredian::core::phase::Phase::Night
+    );
+    assert_eq!(
+        state.status_extras().desired,
+        "warm",
+        "🔴 at settled night the engine aims warm"
+    );
+    assert_eq!(
+        state.status_extras().applied,
+        "warm",
+        "🔴 and the screen holds the warm matrix"
+    );
 
     // The user's `off` keybind, then a tick ten minutes into the fade down.
     let off_at = settled_night_utc() + Duration::seconds(60);
     apply_off(&mut state, off_at);
     let mid_fade = off_at + Duration::seconds(600);
     let committed = daemon::tick(&mut state, sample(mid_fade));
-    assert!(committed.committed.is_ok(), "🔴 the fade-down's frame must still write: {committed:?}");
+    assert!(
+        committed.committed.is_ok(),
+        "🔴 the fade-down's frame must still write: {committed:?}"
+    );
 
     let mid = state.status_extras();
     assert_eq!(
-        daemon::describe_matrix(&state.engine.snapshot().current), "warm",
+        daemon::describe_matrix(&state.engine.snapshot().current),
+        "warm",
         "🔴 the premise: 600 s into an 1800 s fade the screen really is still warm. If this were \
          neutral the rows below would be passing for the wrong reason."
     );
-    assert_eq!(mid.desired, "neutral", "🔴 the engine was just told to aim at neutral");
+    assert_eq!(
+        mid.desired, "neutral",
+        "🔴 the engine was just told to aim at neutral"
+    );
     assert_eq!(
         mid.applied, "warm",
         "🔴 the screen is still warm: the fade down is only a third done. THIS IS THE CLAIM."
@@ -318,7 +360,10 @@ fn desired_and_applied_disagree_mid_fade_out() {
     // 🔴 AND THE DISAGREEMENT IS BOUNDED — it CLOSES when the fade finishes. Without this the
     // field pair would be a permanent contradiction rather than a description of a window, and a
     // daemon that never converged would satisfy the rows above forever.
-    daemon::tick(&mut state, sample(off_at + Duration::seconds(FADE_SECS + 120)));
+    daemon::tick(
+        &mut state,
+        sample(off_at + Duration::seconds(FADE_SECS + 120)),
+    );
     let settled = state.status_extras();
     assert_eq!(settled.desired, "neutral");
     assert_eq!(
@@ -351,7 +396,10 @@ fn desired_follows_the_schedule_phase_and_not_the_configuration() {
     );
 
     let generation = state.engine.snapshot().schedule.generation;
-    state.engine.handle(Input::TransitionTimerFired { generation, observed: sample(night_utc()) });
+    state.engine.handle(Input::TransitionTimerFired {
+        generation,
+        observed: sample(night_utc()),
+    });
     daemon::tick(&mut state, sample(night_utc()));
 
     assert_eq!(
@@ -366,7 +414,8 @@ fn desired_follows_the_schedule_phase_and_not_the_configuration() {
          that never moves, and the reason `desired` is not read from it"
     );
     assert_eq!(
-        state.status_extras().desired, "neutral",
+        state.status_extras().desired,
+        "neutral",
         "🔴 in DAY the engine aims neutral even though the configured kelvin is still 3500 K. This \
          is the half a configuration-only reading cannot produce."
     );
@@ -385,7 +434,8 @@ fn a_never_committed_daemon_says_nothing_yet_and_nothing_applied_yet() {
     // would make this row false for a reason that has nothing to do with the field.
     let settled = settled_night_state();
     assert_eq!(
-        settled.status_extras().applied, "warm",
+        settled.status_extras().applied,
+        "warm",
         "🔴 the control: a settled night HAS committed, so this row is about a different state"
     );
 
@@ -434,7 +484,10 @@ struct RefusingBackend {
     // ⚠️ HELD SO THE SENDER SURVIVES THE RECEIVER: `events()` takes the receiver, and a backend
     // whose sender had already dropped would report a disconnected stream rather than the healthy
     // "no events" state this fixture is standing in for.
-    #[allow(dead_code, reason = "held so the event stream's sender outlives its receiver")]
+    #[allow(
+        dead_code,
+        reason = "held so the event stream's sender outlives its receiver"
+    )]
     events_tx: std::sync::mpsc::Sender<BackendEvent>,
     events_rx: Option<std::sync::mpsc::Receiver<BackendEvent>>,
 }
@@ -463,7 +516,9 @@ impl CtmBackend for RefusingBackend {
     }
 
     fn events(&mut self) -> std::sync::mpsc::Receiver<BackendEvent> {
-        self.events_rx.take().expect("the event stream is taken at most once")
+        self.events_rx
+            .take()
+            .expect("the event stream is taken at most once")
     }
 
     fn resync(&mut self) -> bool {
@@ -481,8 +536,17 @@ impl CtmBackend for RefusingBackend {
 fn refusing_state() -> (AppState, Arc<AtomicBool>) {
     let refuse = Arc::new(AtomicBool::new(true));
     let (events_tx, events_rx) = std::sync::mpsc::channel();
-    let backend = RefusingBackend { outputs: one_output(), refuse: Arc::clone(&refuse), events_tx, events_rx: Some(events_rx) };
-    let state = AppState::new(Engine::new(core_config_at(3500.0)), Box::new(backend), fade_duration());
+    let backend = RefusingBackend {
+        outputs: one_output(),
+        refuse: Arc::clone(&refuse),
+        events_tx,
+        events_rx: Some(events_rx),
+    };
+    let state = AppState::new(
+        Engine::new(core_config_at(3500.0)),
+        Box::new(backend),
+        fade_duration(),
+    );
     (state, refuse)
 }
 
@@ -499,7 +563,10 @@ fn an_unwritable_frame_is_never_recorded_as_applied() {
     let (mut state, refuse) = refusing_state();
 
     let refused = daemon::commit_all(&mut state, &warm_frame());
-    assert!(refused.is_err(), "🔴 the scripted backend must refuse the warm frame");
+    assert!(
+        refused.is_err(),
+        "🔴 the scripted backend must refuse the warm frame"
+    );
 
     let extras = state.status_extras();
     assert_eq!(
@@ -518,7 +585,11 @@ fn an_unwritable_frame_is_never_recorded_as_applied() {
     refuse.store(false, Ordering::SeqCst);
     let written = daemon::commit_all(&mut state, &warm_frame()).expect("the backend now accepts");
     assert_eq!(written, 1);
-    assert_eq!(state.status_extras().applied, "warm", "🔴 the same frame, accepted, IS applied");
+    assert_eq!(
+        state.status_extras().applied,
+        "warm",
+        "🔴 the same frame, accepted, IS applied"
+    );
 }
 
 /// 🔴 A CLEAN DIFF STILL COUNTS AS APPLIED — THE `Ok(0)` HALF, WHICH IS THE SUBTLE ONE.
@@ -535,11 +606,17 @@ fn an_unwritable_frame_is_never_recorded_as_applied() {
 #[test]
 fn a_clean_diff_still_records_the_frame_as_applied() {
     let mut state = state_targeting(3500.0);
-    assert_eq!(daemon::commit_all(&mut state, &warm_frame()).expect("first write"), 1);
+    assert_eq!(
+        daemon::commit_all(&mut state, &warm_frame()).expect("first write"),
+        1
+    );
     assert_eq!(state.status_extras().applied, "warm");
 
     let second = daemon::commit_all(&mut state, &warm_frame()).expect("the second pass reconciles");
-    assert_eq!(second, 0, "🔴 the second identical frame writes nothing — this is the Ok(0) case");
+    assert_eq!(
+        second, 0,
+        "🔴 the second identical frame writes nothing — this is the Ok(0) case"
+    );
 
     assert_eq!(
         state.status_extras().applied,
@@ -581,8 +658,12 @@ fn a_commit_with_no_live_outputs_still_records_the_frame_it_reconciled() {
          first reconcile can be a clean one"
     );
 
-    let first = daemon::commit_all(&mut state, &warm_frame()).expect("an empty write set is not an error");
-    assert_eq!(first, 0, "🔴 MEASURED: with no live output the reconciler writes nothing");
+    let first =
+        daemon::commit_all(&mut state, &warm_frame()).expect("an empty write set is not an error");
+    assert_eq!(
+        first, 0,
+        "🔴 MEASURED: with no live output the reconciler writes nothing"
+    );
 
     let extras = state.status_extras();
     assert_eq!(
@@ -618,8 +699,16 @@ fn a_commit_with_no_live_outputs_still_records_the_frame_it_reconciled() {
 fn verified_is_never_a_bare_success_in_any_reachable_state() {
     /// Words that would tell a user someone confirmed the tint. `verified` is the field's own
     /// name, which is exactly why it must never be its value.
-    const SUCCESS_WORDS: [&str; 8] =
-        ["ok", "okay", "success", "verified", "true", "yes", "applied", "confirmed"];
+    const SUCCESS_WORDS: [&str; 8] = [
+        "ok",
+        "okay",
+        "success",
+        "verified",
+        "true",
+        "yes",
+        "applied",
+        "confirmed",
+    ];
     /// The prefixes a value must NOT start with. `"applied, not verifiable"` is the ONLY permitted
     /// applied-state shape, and "applied" alone is the bare-success case this file exists to rule
     /// out.
@@ -633,7 +722,11 @@ fn verified_is_never_a_bare_success_in_any_reachable_state() {
 
     // State 2: committed warm, at a settled night.
     let warm = settled_night_state();
-    assert_eq!(warm.status_extras().applied, "warm", "🔴 the settled night committed a warm frame");
+    assert_eq!(
+        warm.status_extras().applied,
+        "warm",
+        "🔴 the settled night committed a warm frame"
+    );
     states.push(("committed warm".to_string(), warm.status_extras()));
 
     // State 3: the mid-fade-out window — the user pressed `off` and the fade is running down.
@@ -654,7 +747,10 @@ fn verified_is_never_a_bare_success_in_any_reachable_state() {
     let mut closed = settled_night_state();
     let off_at = settled_night_utc() + Duration::seconds(60);
     apply_off(&mut closed, off_at);
-    daemon::tick(&mut closed, sample(off_at + Duration::seconds(FADE_SECS + 120)));
+    daemon::tick(
+        &mut closed,
+        sample(off_at + Duration::seconds(FADE_SECS + 120)),
+    );
     states.push(("committed neutral".to_string(), closed.status_extras()));
 
     assert_eq!(
@@ -685,7 +781,8 @@ fn verified_is_never_a_bare_success_in_any_reachable_state() {
                 continue;
             }
             assert!(
-                !extras.verified.starts_with(prefix) || extras.verified.starts_with("applied, not verifiable"),
+                !extras.verified.starts_with(prefix)
+                    || extras.verified.starts_with("applied, not verifiable"),
                 "🔴 state `{name}`: `verified` starts with {prefix:?} but is not the BACKEND-9 \
                  literal. Got {:?}",
                 extras.verified
@@ -697,7 +794,10 @@ fn verified_is_never_a_bare_success_in_any_reachable_state() {
     // would satisfy every non-empty assertion above only because the non-empty check would fire —
     // so the two must be shown to be independent: the real literals really do appear.
     let applied_state = &states[1].1;
-    assert_eq!(applied_state.applied, "warm", "🔴 the planted state must really be warm");
+    assert_eq!(
+        applied_state.applied, "warm",
+        "🔴 the planted state must really be warm"
+    );
     assert!(
         applied_state.verified.contains(NOT_VERIFIABLE_REASON),
         "🔴 the applied state's `verified` must carry the daemon's OWN reason constant, not a \
@@ -768,8 +868,14 @@ fn the_loop_answers_status_extras_and_a_dead_loop_says_unknown() {
     let plane = daemon::ControlPlane::new(tx.clone(), offset());
 
     let live = plane.status_extras();
-    assert_eq!(live.0, "warm", "🔴 the round trip returns the engine's real target");
-    assert_eq!(live.1, "warm", "🔴 the round trip returns the real last-committed frame");
+    assert_eq!(
+        live.0, "warm",
+        "🔴 the round trip returns the engine's real target"
+    );
+    assert_eq!(
+        live.1, "warm",
+        "🔴 the round trip returns the real last-committed frame"
+    );
     assert!(
         live.2.starts_with("applied, not verifiable"),
         "🔴 the round trip returns the BACKEND-9 literal, not a boolean. Got {:?}",
@@ -784,8 +890,13 @@ fn the_loop_answers_status_extras_and_a_dead_loop_says_unknown() {
     // reader will otherwise "simplify" the block back into a hang.
     drop(plane);
     drop(tx);
-    let after = loop_thread.join().expect("the loop thread parked and was released");
-    assert_eq!(after.applied, "warm", "🔴 the loop really had committed before it went away");
+    let after = loop_thread
+        .join()
+        .expect("the loop thread parked and was released");
+    assert_eq!(
+        after.applied, "warm",
+        "🔴 the loop really had committed before it went away"
+    );
 
     // ⚠️ AND THE DEAD-LOOP ARM NEEDS A PLANE WITH NO LOOP BEHIND IT: `send` on a channel whose
     // receiver is gone returns `Err`, which is the FIRST of the two unknown paths. The SECOND —
@@ -795,7 +906,11 @@ fn the_loop_answers_status_extras_and_a_dead_loop_says_unknown() {
     let dead = orphan.status_extras();
     assert_eq!(
         dead,
-        (String::from("unknown"), String::from("unknown"), String::from("unknown")),
+        (
+            String::from("unknown"),
+            String::from("unknown"),
+            String::from("unknown")
+        ),
         "🔴 a dead loop must yield the honest unknown triple — never a stale triple, and never a \
          success word. A fabricated answer here is exactly what P-5 forbids."
     );
@@ -844,7 +959,9 @@ fn the_status_extras_message_is_a_read_with_no_time_sample() {
     // the handler, so a checker that scanned for "any mention" rather than "the declaration" would
     // be distinguishable.
     assert!(
-        code.matches("let _ = reply.send(state.status_extras());").count() == 1,
+        code.matches("let _ = reply.send(state.status_extras());")
+            .count()
+            == 1,
         "🔴 the handler must answer with EXACTLY ONE `state.status_extras()` send; counted so a \
          second send site cannot drift in unnoticed"
     );
@@ -961,7 +1078,10 @@ impl PrivateBus {
             .spawn()?;
         let mut line = String::new();
         BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
-        Ok(Self { child, address: line.trim().to_string() })
+        Ok(Self {
+            child,
+            address: line.trim().to_string(),
+        })
     }
 }
 
@@ -980,7 +1100,9 @@ fn private_bus(test: &str) -> Option<PrivateBus> {
         .ok()
         .is_some_and(|out| out.status.success());
     if !has_dbus_daemon {
-        eprintln!("SKIP {test}: no `dbus-daemon` on PATH — missing tool, not a failure of the code.");
+        eprintln!(
+            "SKIP {test}: no `dbus-daemon` on PATH — missing tool, not a failure of the code."
+        );
         return None;
     }
     match PrivateBus::start() {
@@ -998,7 +1120,10 @@ fn private_bus(test: &str) -> Option<PrivateBus> {
 /// long as the caller needs it, and holding it in a struct makes release an ordinary `Drop` — the
 /// same reasoning `tests/control_cli.rs` records for its own copy.
 struct Served {
-    #[allow(dead_code, reason = "held for its Drop: releases org.meredian.Meredian")]
+    #[allow(
+        dead_code,
+        reason = "held for its Drop: releases org.meredian.Meredian"
+    )]
     connection: zbus::blocking::Connection,
     // Dropped BEFORE the connection, so the loop stops before the name is released.
     _loop_thread: std::thread::JoinHandle<()>,
@@ -1013,10 +1138,14 @@ fn serve_warm(address: &str) -> Served {
             daemon::handle_core_msg(&mut state, msg);
         }
     });
-    let connection = daemon::serve_control_plane_at(tx, offset(), address)
-        .expect("🔴 a freshly spawned private bus must be connectable. `None` here means the seam is \
-                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.");
-    Served { connection, _loop_thread: loop_thread }
+    let connection = daemon::serve_control_plane_at(tx, offset(), address).expect(
+        "🔴 a freshly spawned private bus must be connectable. `None` here means the seam is \
+                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.",
+    );
+    Served {
+        connection,
+        _loop_thread: loop_thread,
+    }
 }
 
 /// Run the REAL binary against `address`, with the bus address on ITS OWN spawn.
@@ -1025,8 +1154,10 @@ fn cli(address: &str, args: &[&str]) -> std::process::Output {
         .args(args)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
         .output()
-        .expect("🔴 the binary must be runnable by absolute path — every claim in this test is about \
-                 that binary, so not running it proves nothing")
+        .expect(
+            "🔴 the binary must be runnable by absolute path — every claim in this test is about \
+                 that binary, so not running it proves nothing",
+        )
 }
 
 /// 🔴 THE ROADMAP EXIT GATE, RUN FOR REAL: `meredian status --json | jq '{desired, applied,
@@ -1076,7 +1207,13 @@ fn status_json_on_a_real_bus_reports_three_non_empty_honest_strings() {
 
     // 🔴 AND `jq` ITSELF, which is the gate's actual reader. Guarded rather than assumed, and the
     // guard is explicit rather than a silent skip.
-    if Command::new("sh").args(["-c", "command -v jq"]).output().ok().map(|o| o.status.success()) == Some(true) {
+    if Command::new("sh")
+        .args(["-c", "command -v jq"])
+        .output()
+        .ok()
+        .map(|o| o.status.success())
+        == Some(true)
+    {
         let jq = Command::new("jq")
             .arg("{desired, applied, verified}")
             .stdin(std::process::Stdio::piped())
@@ -1085,7 +1222,11 @@ fn status_json_on_a_real_bus_reports_three_non_empty_honest_strings() {
             .spawn()
             .and_then(|mut child| {
                 use std::io::Write as _;
-                child.stdin.take().expect("stdin was piped").write_all(line.as_bytes())?;
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin was piped")
+                    .write_all(line.as_bytes())?;
                 child.wait_with_output()
             })
             .expect("🔴 `jq` must be runnable — the guard proved it is on PATH");
@@ -1155,7 +1296,10 @@ fn a_five_key_daemon_is_rejected_rather_than_rendered_with_unknowns() {
     #[zbus::interface(name = "org.meredian.Meredian1", spawn = false)]
     impl OldDaemon {
         /// The 04-CONTEXT five keys, verbatim. No `desired`, no `applied`, no `verified`.
-        async fn status(&mut self) -> zbus::fdo::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>> {
+        async fn status(
+            &mut self,
+        ) -> zbus::fdo::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>
+        {
             use zbus::zvariant::{OwnedValue, Str};
             let mut map = std::collections::HashMap::new();
             map.insert("enabled".to_string(), OwnedValue::from(true));

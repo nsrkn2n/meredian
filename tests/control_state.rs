@@ -23,9 +23,9 @@ use std::sync::mpsc::channel;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 
 use meredian::adapters::fake::FakeBackend;
+use meredian::control::{Override, Verb};
 use meredian::core::engine::{Engine, Input, TimeSample};
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
-use meredian::control::{Override, Verb};
 use meredian::daemon::{self, AppState, CoreMsg};
 
 fn offset() -> FixedOffset {
@@ -40,7 +40,10 @@ fn core_config() -> CoreConfig {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -54,11 +57,17 @@ fn fade_duration() -> Duration {
 }
 
 fn sample(utc: DateTime<Utc>) -> TimeSample {
-    TimeSample { utc_now: utc, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 fn at(h: u32, m: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, h, m, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, h, m, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn fresh_state() -> AppState {
@@ -70,11 +79,21 @@ fn fresh_state() -> AppState {
 }
 
 /// Push one `SetOverride` through the real handler and read the reply back.
-fn set_override(state: &mut AppState, verb: Verb, arg: Option<bool>, observed: TimeSample) -> Override {
+fn set_override(
+    state: &mut AppState,
+    verb: Verb,
+    arg: Option<bool>,
+    observed: TimeSample,
+) -> Override {
     let (tx, rx) = channel();
     daemon::handle_core_msg(
         state,
-        CoreMsg::SetOverride { verb, arg, observed, reply: tx },
+        CoreMsg::SetOverride {
+            verb,
+            arg,
+            observed,
+            reply: tx,
+        },
     );
     rx.recv().expect("the loop answers every SetOverride")
 }
@@ -105,7 +124,7 @@ fn none_leaves_the_fade_and_arms_the_transition_timer() {
     });
     assert!(
         out.transition_timer.is_some(),
-            "CONTROL-5: `None` hands control back to the schedule, so the timer must still be armed"
+        "CONTROL-5: `None` hands control back to the schedule, so the timer must still be armed"
     );
 }
 
@@ -160,8 +179,7 @@ fn both_ephemeral_and_standing_overrides_fade_to_the_same_neutral() {
         .frame;
     match (fa, fb) {
         (Some(x), Some(y)) => assert_eq!(
-            x.matrix.c,
-            y.matrix.c,
+            x.matrix.c, y.matrix.c,
             "CONTROL-5: the two override states are supposed to differ ONLY in whether the timer \
              is armed — the fade target must be identical"
         ),
@@ -188,9 +206,22 @@ fn an_override_does_not_survive_a_restart() {
     let mut first = fresh_state();
     // Drive it to a STANDING override and prove it stuck, so the second half of this test is
     // not vacuous — an assertion that never ran would pass just as well.
-    let got = set_override(&mut first, Verb::SetEnabled, Some(false), sample(at(22, 15)));
-    assert_eq!(got, Override::Disabled, "SetEnabled(false) must land on `disabled`");
-    assert_eq!(first.override_state, Override::Disabled, "and it must be STORED on the state");
+    let got = set_override(
+        &mut first,
+        Verb::SetEnabled,
+        Some(false),
+        sample(at(22, 15)),
+    );
+    assert_eq!(
+        got,
+        Override::Disabled,
+        "SetEnabled(false) must land on `disabled`"
+    );
+    assert_eq!(
+        first.override_state,
+        Override::Disabled,
+        "and it must be STORED on the state"
+    );
 
     // ... and now the "restart": a brand new state, built exactly as the daemon builds it at
     // startup, sharing nothing with `first`.
@@ -207,8 +238,15 @@ fn an_override_does_not_survive_a_restart() {
 fn toggle_through_the_handler_returns_the_new_state_and_stores_it() {
     let mut state = fresh_state();
     let got = set_override(&mut state, Verb::Toggle, None, sample(at(22, 15)));
-    assert_eq!(got, Override::Disabled, "toggle from `none` lands on `disabled`");
-    assert_eq!(state.override_state, got, "the reply and the stored state must agree");
+    assert_eq!(
+        got,
+        Override::Disabled,
+        "toggle from `none` lands on `disabled`"
+    );
+    assert_eq!(
+        state.override_state, got,
+        "the reply and the stored state must agree"
+    );
 }
 
 #[test]
@@ -218,7 +256,12 @@ fn the_forbidden_direction_is_silently_refused_by_the_handler() {
     let mut state = fresh_state();
     set_override(&mut state, Verb::Off, None, sample(at(22, 15)));
     assert_eq!(state.override_state, Override::OffForNow, "precondition");
-    let got = set_override(&mut state, Verb::SetEnabled, Some(false), sample(at(22, 15)));
+    let got = set_override(
+        &mut state,
+        Verb::SetEnabled,
+        Some(false),
+        sample(at(22, 15)),
+    );
     assert_ne!(
         got,
         Override::None,
@@ -318,11 +361,8 @@ fn planted_positive_must_be_caught() {
 
 #[test]
 fn the_override_is_never_written_to_disk() {
-    let src = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/daemon.rs"
-    ))
-    .expect("daemon.rs is readable from the test");
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"))
+        .expect("daemon.rs is readable from the test");
 
     // The needles are ASSEMBLED AT RUNTIME, deliberately. A literal spelled anywhere in a file
     // — INCLUDING IN ITS OWN COMMENT — matches itself; `src/main.rs:1113-1119` records that trap

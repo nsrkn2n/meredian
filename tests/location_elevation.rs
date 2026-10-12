@@ -50,7 +50,10 @@ const TROMSO: (f64, f64) = (69.65, 18.96);
 const TROMSO_DEC: NaiveDate = NaiveDate::from_ymd_opt(2025, 12, 21).expect("2025-12-21 is valid");
 
 fn loc() -> Location {
-    Location { lat: LONDON.0, lon: LONDON.1 }
+    Location {
+        lat: LONDON.0,
+        lon: LONDON.1,
+    }
 }
 
 /// The evening instant at `set`, and the morning one at `rise`, for the solstice.
@@ -81,7 +84,10 @@ fn defaults_reproduce_the_golden_window() {
         "`solar` is a one-line delegation to `solar_at(.., Upper, Upper)`, so the two must agree \
          exactly — this is what keeps every pre-05-06 caller and every golden untouched"
     );
-    assert!(rise < set, "sunrise must precede sunset on a mid-latitude day");
+    assert!(
+        rise < set,
+        "sunrise must precede sunset on a mid-latitude day"
+    );
 }
 
 /// The default mapper is EXACTLY the figure the config bound-check shares, and the two cannot
@@ -210,13 +216,15 @@ fn bounds_are_inclusive() {
     }
     for deg in [18.001, -1.001, 180.0, -90.0] {
         assert_eq!(
-            solar_angle_from_degrees(deg), None,
+            solar_angle_from_degrees(deg),
+            None,
             "{deg} is outside the bound and must be refused"
         );
     }
     for deg in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(
-            solar_angle_from_degrees(deg), None,
+            solar_angle_from_degrees(deg),
+            None,
             "{deg} is not finite and must be refused — a range test alone would accept it"
         );
     }
@@ -252,8 +260,14 @@ fn bounds_are_inclusive() {
 ///    never gets 18° below the horizon either.
 #[test]
 fn polar_probe_is_civil_and_only_decides_when_the_events_do_not_reach() {
-    let tromso = Location { lat: TROMSO.0, lon: TROMSO.1 };
-    let reine = Location { lat: 67.93, lon: 13.09 };
+    let tromso = Location {
+        lat: TROMSO.0,
+        lon: TROMSO.1,
+    };
+    let reine = Location {
+        lat: 67.93,
+        lon: 13.09,
+    };
     let reine_jun = NaiveDate::from_ymd_opt(2025, 6, 21).expect("2025-06-21 is valid");
 
     // (1) An above-horizon angle at a polar-night site: the events do not reach, so the CIVIL probe
@@ -311,7 +325,10 @@ fn polar_probe_is_civil_and_only_decides_when_the_events_do_not_reach() {
 /// indistinguishable from "no location yet", the exact failure CORE-10 exists to prevent.
 #[test]
 fn a_deepened_angle_can_lift_the_polar_verdict_into_a_real_crossing() {
-    let tromso = Location { lat: TROMSO.0, lon: TROMSO.1 };
+    let tromso = Location {
+        lat: TROMSO.0,
+        lon: TROMSO.1,
+    };
     let deepened = solar_at(
         Some(tromso),
         TROMSO_DEC,
@@ -331,12 +348,16 @@ fn a_deepened_angle_can_lift_the_polar_verdict_into_a_real_crossing() {
     // …and it is strictly WIDER than the civil one, because a deeper depression is above the
     // horizon for longer. That ordering is what makes the measurement a measurement rather than a
     // coincidence.
-    let Ok(Some(SunTimes::Crossing { rise: c_rise, set: c_set })) = solar_at(
+    let Ok(Some(SunTimes::Crossing {
+        rise: c_rise,
+        set: c_set,
+    })) = solar_at(
         Some(tromso),
         TROMSO_DEC,
         SolarAngle::Degrees(6.0),
         SolarAngle::Degrees(6.0),
-    ) else {
+    )
+    else {
         panic!("6° at Tromsø in December must give a civil-twilight crossing");
     };
     assert!(
@@ -356,7 +377,10 @@ fn a_deepened_angle_can_lift_the_polar_verdict_into_a_real_crossing() {
 /// restated for the deepened path. `Ok(None)` is reserved for "no location yet" and nothing else.
 #[test]
 fn a_polar_site_at_a_deepened_angle_is_never_ok_none() {
-    let tromso = Location { lat: TROMSO.0, lon: TROMSO.1 };
+    let tromso = Location {
+        lat: TROMSO.0,
+        lon: TROMSO.1,
+    };
     for deg in [-1.0, 6.0, 18.0] {
         let deepened = solar_at(
             Some(tromso),
@@ -449,7 +473,15 @@ fn the_rejection_names_the_range_the_default_and_the_sign() {
         "the variant must carry the key it rejected: {err:?}"
     );
     let text = err.to_string();
-    for expected in ["elevation_high_deg", "18.001", "-1", "18", "0.8333", "BELOW", "ABOVE"] {
+    for expected in [
+        "elevation_high_deg",
+        "18.001",
+        "-1",
+        "18",
+        "0.8333",
+        "BELOW",
+        "ABOVE",
+    ] {
         assert!(
             text.contains(expected),
             "the rejection must name {expected:?}; got: {text}"
@@ -470,10 +502,19 @@ fn the_rejection_names_the_range_the_default_and_the_sign() {
 #[test]
 fn both_keys_are_bounded_and_name_themselves() {
     for (text, key) in [
-        ("[location]\nelevation_high_deg = 25.0\n", "elevation_high_deg"),
-        ("[location]\nelevation_low_deg = -3.0\n", "elevation_low_deg"),
+        (
+            "[location]\nelevation_high_deg = 25.0\n",
+            "elevation_high_deg",
+        ),
+        (
+            "[location]\nelevation_low_deg = -3.0\n",
+            "elevation_low_deg",
+        ),
         ("[location]\nelevation_low_deg = nan\n", "elevation_low_deg"),
-        ("[location]\nelevation_high_deg = inf\n", "elevation_high_deg"),
+        (
+            "[location]\nelevation_high_deg = inf\n",
+            "elevation_high_deg",
+        ),
     ] {
         let err = parse_str_full(text, std::path::Path::new("<test>"))
             .expect_err(&format!("{key} must be rejected for {text:?}"));

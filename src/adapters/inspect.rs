@@ -169,7 +169,11 @@ pub enum InspectError {
     /// The process could not be started for some other reason.
     Spawn { program: String, detail: String },
     /// It ran and exited non-zero. `stderr` is trimmed.
-    NonZeroExit { program: String, code: Option<i32>, stderr: String },
+    NonZeroExit {
+        program: String,
+        code: Option<i32>,
+        stderr: String,
+    },
     /// It ran and succeeded but its stdout was not UTF-8.
     NonUtf8 { program: String, detail: String },
     /// It ran, succeeded, and produced UTF-8 that is not the JSON this crate expects.
@@ -180,25 +184,43 @@ impl fmt::Display for InspectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound { program } => {
-                write!(f, "`{program}` is not installed or not on PATH, so there is no read-back")
+                write!(
+                    f,
+                    "`{program}` is not installed or not on PATH, so there is no read-back"
+                )
             }
-            Self::Spawn { program, detail } => write!(f, "`{program}` could not be started: {detail}"),
-            Self::NonZeroExit { program, code, stderr } => {
+            Self::Spawn { program, detail } => {
+                write!(f, "`{program}` could not be started: {detail}")
+            }
+            Self::NonZeroExit {
+                program,
+                code,
+                stderr,
+            } => {
                 let status = match code {
                     Some(c) => format!("exit status {c}"),
                     None => "termination by signal".to_string(),
                 };
                 if stderr.is_empty() {
-                    write!(f, "`{program}` failed ({status}) with no diagnostics on stderr")
+                    write!(
+                        f,
+                        "`{program}` failed ({status}) with no diagnostics on stderr"
+                    )
                 } else {
                     write!(f, "`{program}` failed ({status}): {stderr}")
                 }
             }
             Self::NonUtf8 { program, detail } => {
-                write!(f, "`{program}` produced output that is not valid UTF-8: {detail}")
+                write!(
+                    f,
+                    "`{program}` produced output that is not valid UTF-8: {detail}"
+                )
             }
             Self::InvalidJson { program, detail } => {
-                write!(f, "`{program}` printed something this version of meredian cannot read: {detail}")
+                write!(
+                    f,
+                    "`{program}` printed something this version of meredian cannot read: {detail}"
+                )
             }
         }
     }
@@ -238,9 +260,8 @@ struct RawMonitor {
 /// `Option::is_some_and` is stable and is the right shape: it folds "not an array" and "wrong
 /// length" and "non-numeric element" into one answer without a nested `match`.
 fn ctm_is_wellformed(v: &serde_json::Value) -> bool {
-    v.as_array().is_some_and(|a| {
-        a.len() == 9 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite))
-    })
+    v.as_array()
+        .is_some_and(|a| a.len() == 9 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)))
 }
 
 /// `Some([f64; 9])` only when [`ctm_is_wellformed`] holds; `None` for absent, non-array,
@@ -267,7 +288,10 @@ fn ctm_from_value(raw: &Option<serde_json::Value>) -> Option<[f64; 9]> {
 /// **Public** so [`crate::adapters::probe`]'s tests can run the *real* chain — fixture bytes
 /// through this parser into [`MonitorInspector::monitors`] — instead of hand-building an
 /// `ObservedMonitor` and asserting on a value the parser could never have produced.
-pub fn parse_monitors_json(program: &str, stdout: &str) -> Result<Vec<ObservedMonitor>, InspectError> {
+pub fn parse_monitors_json(
+    program: &str,
+    stdout: &str,
+) -> Result<Vec<ObservedMonitor>, InspectError> {
     let raw: Vec<RawMonitor> =
         serde_json::from_str(stdout).map_err(|e| InspectError::InvalidJson {
             program: program.to_string(),
@@ -301,7 +325,9 @@ struct GetOptionInt {
 
 /// Pure: bytes → the option's integer, or `None` for "unknown". Never `0` by default.
 fn parse_getoption_int(_program: &str, _option: &str, stdout: &str) -> Option<i64> {
-    serde_json::from_str::<GetOptionInt>(stdout).ok().map(|v| v.int)
+    serde_json::from_str::<GetOptionInt>(stdout)
+        .ok()
+        .map(|v| v.int)
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +371,12 @@ fn run_capture(program: &OsStr, args: &[&str]) -> Result<String, InspectError> {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Err(InspectError::NotFound { program: shown });
             }
-            Err(e) => return Err(InspectError::Spawn { program: shown, detail: e.to_string() }),
+            Err(e) => {
+                return Err(InspectError::Spawn {
+                    program: shown,
+                    detail: e.to_string(),
+                });
+            }
         }
     }
 }
@@ -379,13 +410,17 @@ pub struct HyprctlMonitors {
 impl HyprctlMonitors {
     /// The production inspector: `hyprctl monitors -j`.
     pub fn new() -> Self {
-        Self { program: OsString::from(HYPRCTL) }
+        Self {
+            program: OsString::from(HYPRCTL),
+        }
     }
 
     /// Point at a different executable. Exists so a test can use a local fixture script; nothing
     /// in the shipped path calls it with anything but the default.
     pub fn with_program(program: impl Into<OsString>) -> Self {
-        Self { program: program.into() }
+        Self {
+            program: program.into(),
+        }
     }
 
     /// The program this instance runs. Informational; nothing branches on it.
@@ -444,12 +479,16 @@ pub struct HyprctlGetOption {
 
 impl HyprctlGetOption {
     pub fn new() -> Self {
-        Self { program: OsString::from(HYPRCTL) }
+        Self {
+            program: OsString::from(HYPRCTL),
+        }
     }
 
     /// See [`HyprctlMonitors::with_program`] for why this exists.
     pub fn with_program(program: impl Into<OsString>) -> Self {
-        Self { program: program.into() }
+        Self {
+            program: program.into(),
+        }
     }
 
     /// Read one option by name. `None` for *unknown*, from any cause.
@@ -527,13 +566,21 @@ mod tests {
     fn inspect_identity_fixture_parses_two_monitors_with_identity_ctm() {
         let parsed = parse_monitors_json("hyprctl", &fixture("monitors_identity.json"))
             .expect("the identity fixture must parse");
-        assert_eq!(parsed.len(), 2, "the mirrored pair must both be present: {parsed:?}");
+        assert_eq!(
+            parsed.len(),
+            2,
+            "the mirrored pair must both be present: {parsed:?}"
+        );
 
         assert_eq!(parsed[0].id, 0);
         assert_eq!(parsed[0].name, "DP-1");
         assert_eq!(parsed[0].make, "Dell Inc.");
         assert_eq!(parsed[0].model, "Dell AW3423DW");
-        assert!(parsed[0].description.contains("AW3423DW"), "{}", parsed[0].description);
+        assert!(
+            parsed[0].description.contains("AW3423DW"),
+            "{}",
+            parsed[0].description
+        );
         assert_eq!(parsed[1].name, "HDMI-A-1");
         assert!(!parsed[1].description.is_empty());
 
@@ -545,7 +592,11 @@ mod tests {
                 "{} must report an identity CTM, exactly",
                 monitor.name
             );
-            assert!(monitor.active(), "{} must derive active from `disabled: false`", monitor.name);
+            assert!(
+                monitor.active(),
+                "{} must derive active from `disabled: false`",
+                monitor.name
+            );
         }
     }
 
@@ -560,12 +611,23 @@ mod tests {
     fn inspect_warm_fixture_parses_the_non_identity_ctm_exactly() {
         let parsed = parse_monitors_json("hyprctl", &fixture("monitors_warm.json"))
             .expect("the warm fixture must parse");
-        assert_eq!(parsed.len(), 3, "the warm fixture has three monitors: {parsed:?}");
+        assert_eq!(
+            parsed.len(),
+            3,
+            "the warm fixture has three monitors: {parsed:?}"
+        );
 
         for monitor in parsed.iter().take(2) {
-            let ctm = monitor.ctm.expect("an active monitor's warm ctm must parse");
+            let ctm = monitor
+                .ctm
+                .expect("an active monitor's warm ctm must parse");
             // Exact literals. 0.7 -> wire 179 -> 179/256; 0.45 -> 115 -> 115/256.
-            assert_eq!(ctm, [1.0, 0.0, 0.0, 0.0, 0.69921875, 0.0, 0.0, 0.0, 0.44921875], "{}", monitor.name);
+            assert_eq!(
+                ctm,
+                [1.0, 0.0, 0.0, 0.0, 0.69921875, 0.0, 0.0, 0.0, 0.44921875],
+                "{}",
+                monitor.name
+            );
             assert_eq!(ctm[0], 1.0, "the diagonal must land on index 0");
             assert_eq!(ctm[4], 0.69921875, "the diagonal must land on index 4");
             assert_eq!(ctm[8], 0.44921875, "the diagonal must land on index 8");
@@ -604,7 +666,10 @@ mod tests {
         ] {
             let payload = format!(r#"[{{"id":0,"name":"DP-1","disabled":false,"ctm":{bad}}}]"#);
             let parsed = parse_monitors_json("hyprctl", &payload).expect("document parses");
-            assert_eq!(parsed[0].ctm, None, "a non-numeric element must yield None: {bad}");
+            assert_eq!(
+                parsed[0].ctm, None,
+                "a non-numeric element must yield None: {bad}"
+            );
         }
     }
 
@@ -614,7 +679,10 @@ mod tests {
         for bad in [r#"null"#, r#"{"0":1.0}"#, r#""1.0""#, r#"3"#, r#"true"#] {
             let payload = format!(r#"[{{"id":0,"name":"DP-1","disabled":false,"ctm":{bad}}}]"#);
             let parsed = parse_monitors_json("hyprctl", &payload).expect("document parses");
-            assert_eq!(parsed[0].ctm, None, "a non-array ctm must yield None: {bad}");
+            assert_eq!(
+                parsed[0].ctm, None,
+                "a non-array ctm must yield None: {bad}"
+            );
         }
     }
 
@@ -642,7 +710,9 @@ mod tests {
             !ctm_is_wellformed(&serde_json::Value::Array(nine)),
             "a ctm containing a non-finite-derived element is not well formed"
         );
-        assert!(ctm_is_wellformed(&serde_json::json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])));
+        assert!(ctm_is_wellformed(&serde_json::json!([
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0
+        ])));
     }
 
     // -- tolerance: the deliberate opposite of src/config.rs --------------------------
@@ -665,27 +735,40 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, 0);
         assert_eq!(parsed[0].name, "");
-        assert_eq!(parsed[0].ctm, Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(
+            parsed[0].ctm,
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        );
     }
 
     // -- `active` is DERIVED, never read ----------------------------------------------
 
     #[test]
     fn inspect_disabled_true_is_derived_as_not_active() {
-        let parsed = parse_monitors_json("hyprctl", &fixture("monitors_warm.json")).expect("parses");
+        let parsed =
+            parse_monitors_json("hyprctl", &fixture("monitors_warm.json")).expect("parses");
         let stale = &parsed[2];
         assert_eq!(stale.name, "DP-3");
         assert!(stale.disabled, "the fixture's third monitor is disabled");
-        assert!(!stale.active(), "`active` must be !disabled, not the field itself");
+        assert!(
+            !stale.active(),
+            "`active` must be !disabled, not the field itself"
+        );
         // Its stale CTM is still parsed — the value is readable, it is just not a LIVE output.
-        assert_eq!(stale.ctm, Some([1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.125]));
+        assert_eq!(
+            stale.ctm,
+            Some([1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.125])
+        );
     }
 
     #[test]
     fn inspect_absent_disabled_defaults_to_active() {
         let parsed = parse_monitors_json("hyprctl", r#"[{"id":7,"name":"DP-7"}]"#).expect("parses");
         assert!(!parsed[0].disabled, "the field defaults to false");
-        assert!(parsed[0].active(), "an absent `disabled` means 'assume live' — see the field note");
+        assert!(
+            parsed[0].active(),
+            "an absent `disabled` means 'assume live' — see the field note"
+        );
         assert_eq!(parsed[0].ctm, None, "an absent ctm is None, not identity");
     }
 
@@ -694,10 +777,16 @@ mod tests {
     #[test]
     fn hyprctl_getoption_parses_the_int_payload() {
         let raw = fixture("getoption_non_shader_cm.json");
-        assert_eq!(parse_getoption_int("hyprctl", OPTION_NON_SHADER_CM, &raw), Some(3));
+        assert_eq!(
+            parse_getoption_int("hyprctl", OPTION_NON_SHADER_CM, &raw),
+            Some(3)
+        );
         // A negative integer is representable and must survive: an unrecognised future enum
         // value is UNKNOWN, not clamped.
-        assert_eq!(parse_getoption_int("hyprctl", "x", r#"{"int": -7}"#), Some(-7));
+        assert_eq!(
+            parse_getoption_int("hyprctl", "x", r#"{"int": -7}"#),
+            Some(-7)
+        );
     }
 
     /// ⚠️ The load-bearing negative for this fixture: a payload with no `int` must be a **parse
@@ -707,7 +796,14 @@ mod tests {
     /// lie.
     #[test]
     fn hyprctl_getoption_rejects_a_payload_without_int() {
-        for bad in [r#"{}"#, r#"{"int": "3"}"#, r#"{"value": 3}"#, r#"{"type": "int", "value": 3}"#, r#""3""#, r#"null"#] {
+        for bad in [
+            r#"{}"#,
+            r#"{"int": "3"}"#,
+            r#"{"value": 3}"#,
+            r#"{"type": "int", "value": 3}"#,
+            r#""3""#,
+            r#"null"#,
+        ] {
             assert_eq!(
                 parse_getoption_int("hyprctl", OPTION_NON_SHADER_CM, bad),
                 None,
@@ -733,7 +829,11 @@ mod tests {
         let reader = HyprctlGetOption::with_program(script);
         assert_eq!(
             reader.render_settings(),
-            RenderSettings { non_shader_cm: Some(3), non_shader_cm_interop: Some(2), ctm_animation: Some(2) }
+            RenderSettings {
+                non_shader_cm: Some(3),
+                non_shader_cm_interop: Some(2),
+                ctm_animation: Some(2)
+            }
         );
 
         // A fourth, unknown option yields None — and the stub proves the pre-0.52 `misc:` case
@@ -762,11 +862,20 @@ mod tests {
     #[test]
     fn inspect_a_non_zero_exit_is_a_distinct_variant_carrying_the_status_and_stderr() {
         let dir = temp_dir();
-        let script = stub_program(dir.path(), "boom-hyprctl", "#!/bin/sh\necho 'not hyprland' >&2\nexit 3\n");
+        let script = stub_program(
+            dir.path(),
+            "boom-hyprctl",
+            "#!/bin/sh\necho 'not hyprland' >&2\nexit 3\n",
+        );
         match HyprctlMonitors::with_program(script).monitors() {
-            Err(InspectError::NonZeroExit { code, ref stderr, .. }) => {
+            Err(InspectError::NonZeroExit {
+                code, ref stderr, ..
+            }) => {
                 assert_eq!(code, Some(3));
-                assert_eq!(stderr, "not hyprland", "stderr must be captured and trimmed");
+                assert_eq!(
+                    stderr, "not hyprland",
+                    "stderr must be captured and trimmed"
+                );
             }
             other => panic!("a non-zero exit must be NonZeroExit, not {other:?}"),
         }
@@ -775,10 +884,17 @@ mod tests {
     #[test]
     fn inspect_unparseable_output_is_a_distinct_variant_from_a_non_zero_exit() {
         let dir = temp_dir();
-        let script = stub_program(dir.path(), "garbage-hyprctl", "#!/bin/sh\necho 'not json at all'\n");
+        let script = stub_program(
+            dir.path(),
+            "garbage-hyprctl",
+            "#!/bin/sh\necho 'not json at all'\n",
+        );
         match HyprctlMonitors::with_program(script).monitors() {
             Err(InspectError::InvalidJson { ref program, .. }) => {
-                assert!(program.ends_with("garbage-hyprctl"), "must name the program: {program}");
+                assert!(
+                    program.ends_with("garbage-hyprctl"),
+                    "must name the program: {program}"
+                );
             }
             other => panic!("garbage on stdout must be InvalidJson, not {other:?}"),
         }
@@ -820,7 +936,10 @@ mod tests {
         std::fs::create_dir(&not_executable).expect("mkdir");
 
         let cases: Vec<(&str, InspectError)> = vec![
-            ("missing binary", missing.monitors().expect_err("missing binary")),
+            (
+                "missing binary",
+                missing.monitors().expect_err("missing binary"),
+            ),
             (
                 "not executable",
                 HyprctlMonitors::with_program(not_executable.into_os_string())
@@ -835,25 +954,41 @@ mod tests {
             ),
             (
                 "unparseable output",
-                HyprctlMonitors::with_program(stub_program(dir.path(), "b", "#!/bin/sh\necho nope\n"))
-                    .monitors()
-                    .expect_err("unparseable output"),
+                HyprctlMonitors::with_program(stub_program(
+                    dir.path(),
+                    "b",
+                    "#!/bin/sh\necho nope\n",
+                ))
+                .monitors()
+                .expect_err("unparseable output"),
             ),
             (
                 "non-UTF-8 output",
-                HyprctlMonitors::with_program(stub_program(dir.path(), "c", "#!/bin/sh\nprintf '\\377'\n"))
-                    .monitors()
-                    .expect_err("non-UTF-8 output"),
+                HyprctlMonitors::with_program(stub_program(
+                    dir.path(),
+                    "c",
+                    "#!/bin/sh\nprintf '\\377'\n",
+                ))
+                .monitors()
+                .expect_err("non-UTF-8 output"),
             ),
         ];
 
         let tags: Vec<&str> = cases.iter().map(|(_, e)| tag(e)).collect();
         for (i, a) in tags.iter().enumerate() {
             for (j, b) in tags.iter().enumerate().skip(i + 1) {
-                assert_ne!(a, b, "probe {i} ({}) and probe {j} ({}) collapsed to {a}", cases[i].0, cases[j].0);
+                assert_ne!(
+                    a, b,
+                    "probe {i} ({}) and probe {j} ({}) collapsed to {a}",
+                    cases[i].0, cases[j].0
+                );
             }
         }
-        assert_eq!(tags.len(), 5, "all five variants must be reachable and observed: {tags:?}");
+        assert_eq!(
+            tags.len(),
+            5,
+            "all five variants must be reachable and observed: {tags:?}"
+        );
 
         // And each renders a distinct message, because the report shows the message and a report
         // that says "hyprctl is not installed" for an `EACCES` sends the user to install
@@ -861,7 +996,11 @@ mod tests {
         let messages: Vec<String> = cases.iter().map(|(_, e)| e.to_string()).collect();
         for (i, a) in messages.iter().enumerate() {
             for (j, b) in messages.iter().enumerate().skip(i + 1) {
-                assert_ne!(a, b, "probe {i} ({}) and probe {j} ({}) share a message: {a}", cases[i].0, cases[j].0);
+                assert_ne!(
+                    a, b,
+                    "probe {i} ({}) and probe {j} ({}) share a message: {a}",
+                    cases[i].0, cases[j].0
+                );
             }
         }
     }
@@ -872,7 +1011,10 @@ mod tests {
     fn inspect_monitors_spawns_exactly_one_process_per_call() {
         let dir = temp_dir();
         let marker = dir.path().join("count");
-        let fixture_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/hyprctl/monitors_identity.json");
+        let fixture_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/hyprctl/monitors_identity.json"
+        );
         let script = stub_program(
             dir.path(),
             "counting-hyprctl",
@@ -884,7 +1026,9 @@ mod tests {
         );
         let inspector = HyprctlMonitors::with_program(script);
         for call in 1..=3u32 {
-            let parsed = inspector.monitors().expect("the stub prints a valid fixture");
+            let parsed = inspector
+                .monitors()
+                .expect("the stub prints a valid fixture");
             assert_eq!(parsed.len(), 2, "call {call} parsed the real fixture");
             // LINE count, not byte count: the stub appends "x\n", which is two bytes, so a
             // `.len()` here would report 2/4/6 and silently compare the wrong quantity.

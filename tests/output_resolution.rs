@@ -20,7 +20,7 @@ use meredian::adapters::fake::{FakeBackend, FakeOutput};
 use meredian::backend::{BackendEvent, CtmBackend, OutputInfo, SelectorQuality};
 use meredian::config::SelectionSet;
 use meredian::outputs::{
-    resolve_selector, resolve_set, ChainFallback, OutputWarning, Resolution, WarningTarget,
+    ChainFallback, OutputWarning, Resolution, WarningTarget, resolve_selector, resolve_set,
 };
 
 // ---------------------------------------------------------------------------
@@ -71,7 +71,11 @@ fn a_v4_name_resolves_and_reports_that_it_was_the_name() {
         let resolved = resolve_selector(selector, &three_live_outputs())
             .unwrap_or_else(|| panic!("{selector} must resolve"));
         assert_eq!(resolved.registry_name, expected);
-        assert_eq!(resolved.resolution, Resolution::ByName, "{selector} is a name");
+        assert_eq!(
+            resolved.resolution,
+            Resolution::ByName,
+            "{selector} is a name"
+        );
         assert_eq!(resolved.quality, SelectorQuality::Stable);
     }
 }
@@ -102,7 +106,8 @@ fn a_description_resolves_when_no_name_matched() {
         output(2, "eDP-1", "", SelectorQuality::BestEffort),
         output(3, "", "Dell U2723QE 27\"", SelectorQuality::BestEffort),
     ];
-    let resolved = resolve_selector("Dell U2723QE 27\"", &outputs).expect("the description resolves");
+    let resolved =
+        resolve_selector("Dell U2723QE 27\"", &outputs).expect("the description resolves");
     assert_eq!(resolved.resolution, Resolution::ByDescription);
     assert_eq!(resolved.registry_name, 3);
 }
@@ -137,7 +142,10 @@ fn the_index_step_matches_the_registry_name_not_the_vector_position() {
     for (selector, expected_name) in [("2", 2u32), ("3", 3), ("4", 4)] {
         let resolved = resolve_selector(selector, &outputs)
             .unwrap_or_else(|| panic!("registry name {selector} must resolve"));
-        assert_eq!(resolved.registry_name, expected_name, "selector '{selector}'");
+        assert_eq!(
+            resolved.registry_name, expected_name,
+            "selector '{selector}'"
+        );
         assert_eq!(resolved.resolution, Resolution::ByIndex);
     }
     assert_eq!(
@@ -151,7 +159,10 @@ fn the_index_step_matches_the_registry_name_not_the_vector_position() {
 fn a_selector_that_is_only_a_number_prefers_a_name_over_the_index_step() {
     // A perverse but possible fixture: an output whose NAME is itself the string "2". Step 1 must
     // win, because the chain's order is the requirement, not its convenience.
-    let outputs = vec![output(7, "2", "weird", SelectorQuality::Stable), output(9, "", "", SelectorQuality::Index)];
+    let outputs = vec![
+        output(7, "2", "weird", SelectorQuality::Stable),
+        output(9, "", "", SelectorQuality::Index),
+    ];
     let resolved = resolve_selector("2", &outputs).expect("something resolves");
     assert_eq!(resolved.registry_name, 7, "the NAME must answer first");
     assert_eq!(resolved.resolution, Resolution::ByName);
@@ -187,7 +198,12 @@ fn an_index_quality_output_is_never_matched_by_its_name_or_description() {
 
     // And when the ONLY claimant is Index, there is no answer at all — not a fallback to the
     // fabricated name, and not a fallback to the index step for a non-numeric selector.
-    let index_only = vec![output(3, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Index)];
+    let index_only = vec![output(
+        3,
+        "eDP-1",
+        "Chimei Innolux 0x14C3",
+        SelectorQuality::Index,
+    )];
     assert_eq!(resolve_selector("eDP-1", &index_only), None);
     assert_eq!(resolve_selector("Chimei Innolux 0x14C3", &index_only), None);
     // Its registry name, by contrast, is honest and works.
@@ -231,9 +247,15 @@ fn the_first_match_is_stable_in_ascending_registry_order() {
         output(7, "DP-1", "older", SelectorQuality::Stable),
         output(3, "DP-1", "newer", SelectorQuality::Stable),
     ];
-    assert_eq!(resolve_selector("DP-1", &outputs).map(|r| r.registry_name), Some(7));
+    assert_eq!(
+        resolve_selector("DP-1", &outputs).map(|r| r.registry_name),
+        Some(7)
+    );
     outputs.reverse();
-    assert_eq!(resolve_selector("DP-1", &outputs).map(|r| r.registry_name), Some(3));
+    assert_eq!(
+        resolve_selector("DP-1", &outputs).map(|r| r.registry_name),
+        Some(3)
+    );
 }
 
 #[test]
@@ -369,7 +391,10 @@ fn a_lower_rung_match_is_announced_and_latches() {
         output: "HDMI-A-1".to_string(),
     };
     assert!(
-        warning.note_chain(WarningTarget::ResolvedSetChanged, std::slice::from_ref(&index)),
+        warning.note_chain(
+            WarningTarget::ResolvedSetChanged,
+            std::slice::from_ref(&index)
+        ),
         "a changed state is a new event"
     );
     assert_eq!(warning.chain_state(), std::slice::from_ref(&index));
@@ -385,12 +410,23 @@ fn a_below_v4_and_best_effort_identity_are_announced_by_their_labels() {
         output(8, "HDMI-A-1", "", SelectorQuality::BestEffort),
     ];
     let mut warning = OutputWarning::new();
-    resolve_set(&selection(&["eDP-1"]), &outputs, &mut warning, WarningTarget::Startup);
+    resolve_set(
+        &selection(&["eDP-1"]),
+        &outputs,
+        &mut warning,
+        WarningTarget::Startup,
+    );
     assert_eq!(
         warning.chain_state().to_vec(),
         vec![
-            ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 },
-            ChainFallback::BestEffort { label: "HDMI-A-1".to_string(), registry_name: 8 },
+            ChainFallback::Index {
+                label: "registry-7".to_string(),
+                registry_name: 7
+            },
+            ChainFallback::BestEffort {
+                label: "HDMI-A-1".to_string(),
+                registry_name: 8
+            },
         ],
         "one notice per sub-Stable output, ascending by registry name"
     );
@@ -398,7 +434,12 @@ fn a_below_v4_and_best_effort_identity_are_announced_by_their_labels() {
     // The positive control: the same selection over a fully Stable set records nothing, so the
     // notices are the data and not the shape of the fixture.
     let mut warning = OutputWarning::new();
-    resolve_set(&selection(&["eDP-1"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+    resolve_set(
+        &selection(&["eDP-1"]),
+        &three_live_outputs(),
+        &mut warning,
+        WarningTarget::Startup,
+    );
     assert!(warning.chain_state().is_empty());
 }
 
@@ -501,7 +542,10 @@ fn every_selector_quality_survives_the_outputs_changed_event() {
         },
     ];
 
-    let mut backend = FakeBackend::new(vec![FakeOutput { id: 7, mirror_of: None }]);
+    let mut backend = FakeBackend::new(vec![FakeOutput {
+        id: 7,
+        mirror_of: None,
+    }]);
     backend.push_event(BackendEvent::OutputsChanged(published.clone()));
     let events = backend.events();
     let received = match events.try_recv() {
@@ -516,7 +560,11 @@ fn every_selector_quality_survives_the_outputs_changed_event() {
     let qualities: Vec<SelectorQuality> = received.iter().map(|o| o.selector_quality).collect();
     assert_eq!(
         qualities,
-        vec![SelectorQuality::Index, SelectorQuality::BestEffort, SelectorQuality::Stable],
+        vec![
+            SelectorQuality::Index,
+            SelectorQuality::BestEffort,
+            SelectorQuality::Stable
+        ],
         "a consumer can read the quality of EVERY live output"
     );
 

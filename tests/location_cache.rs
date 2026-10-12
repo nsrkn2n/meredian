@@ -44,13 +44,7 @@ fn on_disk_mode(path: &Path) -> u32 {
 /// exactly this trap twice (02-03's transposition-invariant diagonal, 02-05's bound-invisible
 /// `bind`), so the fixture is chosen so the assertion can fail.
 fn a_fix() -> CacheFix {
-    CacheFix::from_fix(
-        -8.405_138,
-        50.100_001,
-        18.5,
-        1_791_666_193,
-        1_791_666_400,
-    )
+    CacheFix::from_fix(-8.405_138, 50.100_001, 18.5, 1_791_666_193, 1_791_666_400)
 }
 
 // ---------------------------------------------------------------------------
@@ -68,12 +62,29 @@ fn a_written_fix_reads_back_field_for_field() {
     write_fix_to(&path, &fix, 1_791_666_400).expect("a private write of a fix");
 
     let back = read_fix_at(&path).expect("what was written is read back");
-    assert_eq!(back.source, SOURCE_GEOCLUE, "the provenance survives the round trip");
-    assert_eq!(back.lat(), fix.lat(), "the latitude, to the last digit written");
-    assert_eq!(back.lon(), fix.lon(), "and the longitude — the asymmetric fixture is what makes a swapped pair fail here");
+    assert_eq!(
+        back.source, SOURCE_GEOCLUE,
+        "the provenance survives the round trip"
+    );
+    assert_eq!(
+        back.lat(),
+        fix.lat(),
+        "the latitude, to the last digit written"
+    );
+    assert_eq!(
+        back.lon(),
+        fix.lon(),
+        "and the longitude — the asymmetric fixture is what makes a swapped pair fail here"
+    );
     assert_eq!(back.accuracy_m(), fix.accuracy_m());
-    assert_eq!(back.timestamp_s, fix.timestamp_s, "the MEASUREMENT's clock, not the write's");
-    assert_eq!(back.updated_s, 1_791_666_400, "the WRITE's clock, which is the cache's age");
+    assert_eq!(
+        back.timestamp_s, fix.timestamp_s,
+        "the MEASUREMENT's clock, not the write's"
+    );
+    assert_eq!(
+        back.updated_s, 1_791_666_400,
+        "the WRITE's clock, which is the cache's age"
+    );
 }
 
 /// The file is a TOML document, not an opaque blob: a human can read it, and the `kind` field is
@@ -148,8 +159,15 @@ fn the_cache_file_is_0600_on_disk() {
     write_fix_to(&path, &a_fix(), 1_791_666_400).expect("a private write");
 
     let mode = on_disk_mode(&path);
-    assert_eq!(mode, 0o600, "the file this daemon creates carries no group or other bits at all");
-    assert_eq!(mode & 0o077, 0, "…stated separately so a 0640 would fail here too");
+    assert_eq!(
+        mode, 0o600,
+        "the file this daemon creates carries no group or other bits at all"
+    );
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "…stated separately so a 0640 would fail here too"
+    );
 }
 
 /// 🔴 **THE ONE RECORDED LIMITATION OF `write_private`, AND WHAT THE CACHE DOES ABOUT IT.** A
@@ -172,7 +190,11 @@ fn a_cache_file_left_loose_by_an_older_build_is_tightened_on_the_next_write() {
             .expect("seed a loose file");
         f.write_all(b"kind = \"fix\"\n").expect("seed its contents");
     }
-    assert_eq!(on_disk_mode(&path), 0o644, "the precondition is genuinely loose");
+    assert_eq!(
+        on_disk_mode(&path),
+        0o644,
+        "the precondition is genuinely loose"
+    );
 
     write_fix_to(&path, &a_fix(), 1_791_666_400).expect("a private write over it");
     assert_eq!(
@@ -237,7 +259,9 @@ fn an_unknown_kind_is_classified_rather_than_crashing() {
     let record = read_record_at(&path).expect("a known-shaped record parses");
     assert_eq!(
         record,
-        CacheRecord::Unknown { kind: "future-kind-not-yet-invented".to_owned() },
+        CacheRecord::Unknown {
+            kind: "future-kind-not-yet-invented".to_owned()
+        },
         "the reader NAMES the kind it does not implement, so a future version's record is visible \
          rather than silently mistaken for garbage"
     );
@@ -258,11 +282,26 @@ fn a_hand_edited_unusable_coordinate_is_treated_as_garbage() {
     let dir = temp();
     let path = dir.path().join("location.toml");
     for (doc, what) in [
-        ("kind = \"fix\"\nsource = \"geoclue\"\nlat = 91\nlon = 0\naccuracy_m = 10\ntimestamp_s = 1\nupdated_s = 1\n", "a latitude past the pole"),
-        ("kind = \"fix\"\nlat = 0\nlon = 181\naccuracy_m = 10\ntimestamp_s = 1\nupdated_s = 1\n", "a longitude past the antimeridian"),
-        ("kind = \"fix\"\nlat = nan\nlon = 0\naccuracy_m = 10\ntimestamp_s = 1\nupdated_s = 1\n", "a NaN latitude"),
-        ("kind = \"fix\"\nlat = 0\nlon = 0\naccuracy_m = -5\ntimestamp_s = 1\nupdated_s = 1\n", "a negative accuracy"),
-        ("kind = \"fix\"\nlat = 0\nlon = 0\naccuracy_m = 10\n", "a fix with its fields missing"),
+        (
+            "kind = \"fix\"\nsource = \"geoclue\"\nlat = 91\nlon = 0\naccuracy_m = 10\ntimestamp_s = 1\nupdated_s = 1\n",
+            "a latitude past the pole",
+        ),
+        (
+            "kind = \"fix\"\nlat = 0\nlon = 181\naccuracy_m = 10\ntimestamp_s = 1\nupdated_s = 1\n",
+            "a longitude past the antimeridian",
+        ),
+        (
+            "kind = \"fix\"\nlat = nan\nlon = 0\naccuracy_m = 10\ntimestamp_s = 1\nupdated_s = 1\n",
+            "a NaN latitude",
+        ),
+        (
+            "kind = \"fix\"\nlat = 0\nlon = 0\naccuracy_m = -5\ntimestamp_s = 1\nupdated_s = 1\n",
+            "a negative accuracy",
+        ),
+        (
+            "kind = \"fix\"\nlat = 0\nlon = 0\naccuracy_m = 10\n",
+            "a fix with its fields missing",
+        ),
     ] {
         std::fs::write(&path, doc).expect("plant the file");
         assert_eq!(
@@ -376,7 +415,10 @@ fn the_path_wrapper_reads_exactly_the_two_variables() {
         2,
         "exactly two variables are read — HOME and XDG_STATE_HOME: {body}"
     );
-    assert!(body.contains("\"HOME\""), "$HOME, for the spec default: {body}");
+    assert!(
+        body.contains("\"HOME\""),
+        "$HOME, for the spec default: {body}"
+    );
     assert!(
         body.contains("\"XDG_STATE_HOME\""),
         "and the override: {body}"

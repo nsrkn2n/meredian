@@ -56,7 +56,9 @@ fn service_files() -> Vec<PathBuf> {
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         // `target/` is skipped by NAME at any depth: a build directory full of generated units would
@@ -79,7 +81,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn packaging_declares_exactly_one_service_and_no_dbus_activation_unit() {
     let found = service_files();
-    let shipped: Vec<&PathBuf> = found.iter().filter(|p| p.starts_with("packaging")).collect();
+    let shipped: Vec<&PathBuf> = found
+        .iter()
+        .filter(|p| p.starts_with("packaging"))
+        .collect();
     let fixtures: Vec<&PathBuf> = found.iter().filter(|p| p.starts_with("tests/")).collect();
 
     // ⚠️ ⚠️ MEASURED, AND IT CONTRADICTS THE PLAN. 03-08 asserts "exactly one `.service` in the
@@ -213,11 +218,15 @@ fn config_is_never_rewritten_and_the_check_can_detect_a_writer() {
     let original = b"[schedule]\nmode = \"manual\"\non = \"20:00\"\noff = \"07:00\"\n";
     std::fs::write(&path, original).expect("write a real config");
     let before_bytes = std::fs::read(&path).expect("record the bytes");
-    let before_mtime = std::fs::metadata(&path).expect("metadata").modified().expect("mtime");
+    let before_mtime = std::fs::metadata(&path)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
 
     // A FULL hydration against that config: load it, then run every step.
     let cfg = meredian::config::load(&path).expect("the config loads — it is a valid one");
-    let mut backend = meredian::adapters::fake::FakeBackend::mirrored(&[("eDP-1", None), ("HDMI-A-1", None)]);
+    let mut backend =
+        meredian::adapters::fake::FakeBackend::mirrored(&[("eDP-1", None), ("HDMI-A-1", None)]);
     let mut sink = meredian::hydration::RecordingSink::default();
     // An EXPLICIT instant, not a clock read, so this suite is deterministic — and `TimeSample` is a
     // plain struct rather than a clock call, so nothing here can depend on wall time.
@@ -239,7 +248,11 @@ fn config_is_never_rewritten_and_the_check_can_detect_a_writer() {
         !backend.commits().is_empty(),
         "the positive control: hydration must have COMMITTED, or 'nothing changed' is vacuous"
     );
-    assert_eq!(sink.seen.len(), 6, "…and it ran all six steps, not a subset");
+    assert_eq!(
+        sink.seen.len(),
+        6,
+        "…and it ran all six steps, not a subset"
+    );
 
     let after_bytes = std::fs::read(&path).expect("re-read the bytes");
     assert_eq!(
@@ -249,7 +262,10 @@ fn config_is_never_rewritten_and_the_check_can_detect_a_writer() {
     );
     assert_eq!(
         before_mtime,
-        std::fs::metadata(&path).expect("metadata").modified().expect("mtime"),
+        std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime"),
         "mtime as well, for completeness — but the byte assertion above is the load-bearing one"
     );
 
@@ -351,7 +367,9 @@ fn packaging_tooling_absence_is_reported_not_assumed() {
             let out = Command::new(p).arg("--help").output();
             match out {
                 Ok(o) if o.status.success() => {
-                    println!("`dpkg-deb` at {p} answers --help, so a real dpkg-deb -c is possible.");
+                    println!(
+                        "`dpkg-deb` at {p} answers --help, so a real dpkg-deb -c is possible."
+                    );
                     true
                 }
                 _ => {
@@ -373,7 +391,10 @@ fn packaging_tooling_absence_is_reported_not_assumed() {
         "the install list is three paths regardless of what tooling is available"
     );
     assert_eq!(
-        service_files().iter().filter(|p| p.starts_with("packaging")).count(),
+        service_files()
+            .iter()
+            .filter(|p| p.starts_with("packaging"))
+            .count(),
         1,
         "…and exactly one unit is shipped, also regardless of what tooling is available"
     );
@@ -410,7 +431,8 @@ fn the_desktop_basename_is_recorded_as_the_desktopid_phase_5_must_check() {
          screen-tinting process with no window and no clean way to stop it"
     );
     assert!(
-        text.lines().any(|l| l == "X-Meridian-DesktopId=org.meredian.Meredian.desktop"),
+        text.lines()
+            .any(|l| l == "X-Meridian-DesktopId=org.meredian.Meredian.desktop"),
         "the DesktopId is recorded IN the file, because GeoClue resolves the client's `DesktopId` to \
          the installed file whose BASENAME is that id — and the filename now MATCHES the id sent"
     );
@@ -435,8 +457,14 @@ fn the_dist_config_is_present_parseable_and_generates_no_installer() {
         "`installers = []` is DELIBERATE: [G-13] says the .deb is hand-written (packaging/control), \
          and letting cargo-dist also generate one would give the file list two sources of truth"
     );
-    assert!(text.contains("pr-run-mode"), "a dry run is the DEFAULT, not a surprise");
-    assert!(text.contains("cargo-dist-version"), "the config schema is versioned and pinned");
+    assert!(
+        text.contains("pr-run-mode"),
+        "a dry run is the DEFAULT, not a surprise"
+    );
+    assert!(
+        text.contains("cargo-dist-version"),
+        "the config schema is versioned and pinned"
+    );
     assert!(
         text.contains("aarch64-unknown-linux-gnu") && text.contains("x86_64-unknown-linux-gnu"),
         "both gnu targets are declared"

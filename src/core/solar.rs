@@ -71,8 +71,14 @@ pub enum HorizonCrossing {
 /// and a polar site can never be mistaken for "no data".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolarError {
-    PolarDay { date: NaiveDate, horizon: HorizonCrossing },
-    PolarNight { date: NaiveDate, horizon: HorizonCrossing },
+    PolarDay {
+        date: NaiveDate,
+        horizon: HorizonCrossing,
+    },
+    PolarNight {
+        date: NaiveDate,
+        horizon: HorizonCrossing,
+    },
 }
 
 /// Sunrise and sunset for one local date.
@@ -89,7 +95,10 @@ pub enum SolarError {
 /// `Upper Transit` row is used instead for a fixture-integrity test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SunTimes {
-    Crossing { rise: DateTime<Utc>, set: DateTime<Utc> },
+    Crossing {
+        rise: DateTime<Utc>,
+        set: DateTime<Utc>,
+    },
 }
 
 /// 🔴 **05-06 / LOCATION-9 — THE DEPRESSION ONE TRANSITION IS COMPUTED AT.**
@@ -267,8 +276,14 @@ pub fn solar_at(
             let civil_dusk = day.event_time(SolarEvent::Dusk(DawnType::Civil));
 
             match (civil_dawn, civil_dusk) {
-                (Some(_), _) => Err(SolarError::PolarNight { date, horizon: HorizonCrossing::AlwaysBelow }),
-                (None, _) => Err(SolarError::PolarDay { date, horizon: HorizonCrossing::AlwaysAbove }),
+                (Some(_), _) => Err(SolarError::PolarNight {
+                    date,
+                    horizon: HorizonCrossing::AlwaysBelow,
+                }),
+                (None, _) => Err(SolarError::PolarDay {
+                    date,
+                    horizon: HorizonCrossing::AlwaysAbove,
+                }),
             }
         }
     }
@@ -350,7 +365,9 @@ mod golden {
             .split_once(':')
             .unwrap_or_else(|| panic!("USNO emits HH:MM, fixture has {hhmm:?}"));
         let h: u32 = h.parse().unwrap_or_else(|_| panic!("bad hour in {hhmm:?}"));
-        let m: u32 = m.parse().unwrap_or_else(|_| panic!("bad minute in {hhmm:?}"));
+        let m: u32 = m
+            .parse()
+            .unwrap_or_else(|_| panic!("bad minute in {hhmm:?}"));
         date.and_hms_opt(h, m, 0)
             .unwrap_or_else(|| panic!("{hhmm:?} is not a valid time on {date}"))
             .and_utc()
@@ -399,8 +416,12 @@ mod golden {
     fn golden_solar(id: &str, y: i32, mo: u32, d: u32, lat: f64, lon: f64) {
         // Embed at COMPILE time. No network, no env var, no runtime file read.
         let text = match id {
-            "mid_latitude_london" => include_str!("../../tests/fixtures/solar/mid_latitude_london.json"),
-            "polar_night_tromso" => include_str!("../../tests/fixtures/solar/polar_night_tromso.json"),
+            "mid_latitude_london" => {
+                include_str!("../../tests/fixtures/solar/mid_latitude_london.json")
+            }
+            "polar_night_tromso" => {
+                include_str!("../../tests/fixtures/solar/polar_night_tromso.json")
+            }
             "polar_day_reine" => include_str!("../../tests/fixtures/solar/polar_day_reine.json"),
             other => panic!("{other}: no embedded fixture for this id"),
         };
@@ -453,7 +474,10 @@ mod golden {
                 // Tromso fixture's own note calls this out: sunrise > sunset
                 // outside the polar cases is itself a defect, not a tolerance
                 // question, so it is asserted rather than documented.
-                assert!(rise < set, "sunrise {rise} must precede sunset {set} on {date}");
+                assert!(
+                    rise < set,
+                    "sunrise {rise} must precede sunset {set} on {date}"
+                );
             }
 
             ("polar_night_tromso", Err(SolarError::PolarNight { horizon, .. })) => {
@@ -553,7 +577,14 @@ mod golden {
     #[test]
     fn ok_none_is_unreachable_for_the_polar_cases() {
         for (name, lat, lon, y, mo, d) in [
-            ("polar_night_tromso", 69.65f64, 18.96f64, 2025i32, 12u32, 21u32),
+            (
+                "polar_night_tromso",
+                69.65f64,
+                18.96f64,
+                2025i32,
+                12u32,
+                21u32,
+            ),
             ("polar_day_reine", 67.93f64, 13.09f64, 2025, 6, 21),
         ] {
             let date = NaiveDate::from_ymd_opt(y, mo, d)

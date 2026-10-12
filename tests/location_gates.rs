@@ -185,16 +185,24 @@ fn a_jump_beyond_max_is_rejected_but_the_first_fix_is_exempt() {
                  measured London→Paris at 343 556.5 m with `EARTH_RADIUS_M = {:.1}`. Got {distance_m}",
                 EARTH_RADIUS_M
             );
-            assert_eq!(max_m, DEFAULT_MAX_JUMP_M, "the verdict must carry the ceiling it broke");
+            assert_eq!(
+                max_m, DEFAULT_MAX_JUMP_M,
+                "the verdict must carry the ceiling it broke"
+            );
         }
-        other => panic!("🔴 343.6 km is past the 100 km ceiling and must be a jump rejection; got {other:?}"),
+        other => panic!(
+            "🔴 343.6 km is past the 100 km ceiling and must be a jump rejection; got {other:?}"
+        ),
     }
 
     // 🔴 THE OTHER PLANTED POSITIVE: 82.6 km is INSIDE the ceiling and is the SAME geometry 05-05's
     // LOCATION-8 movement threshold reuses. A jump gate that rejected it would be rejecting ordinary
     // travel, and would report a fix as a teleport on every train journey.
     let mut train = default_gate();
-    assert_eq!(train.check(&london(GOOD_ACCURACY_M, T)), GateVerdict::Accept);
+    assert_eq!(
+        train.check(&london(GOOD_ACCURACY_M, T)),
+        GateVerdict::Accept
+    );
     assert_eq!(
         train.check(&oxford(GOOD_ACCURACY_M, (T.0 + 1, T.1))),
         GateVerdict::Accept,
@@ -344,10 +352,19 @@ fn great_circle_matches_the_measured_table() {
 #[test]
 fn non_finite_fixes_never_accept() {
     for (name, bad) in [
-        ("NaN latitude", fix_at(f64::NAN, LONDON.1, GOOD_ACCURACY_M, T)),
+        (
+            "NaN latitude",
+            fix_at(f64::NAN, LONDON.1, GOOD_ACCURACY_M, T),
+        ),
         ("NaN accuracy", london(f64::NAN, T)),
-        ("+Inf longitude", fix_at(LONDON.0, f64::INFINITY, GOOD_ACCURACY_M, T)),
-        ("-Inf latitude", fix_at(f64::NEG_INFINITY, LONDON.1, GOOD_ACCURACY_M, T)),
+        (
+            "+Inf longitude",
+            fix_at(LONDON.0, f64::INFINITY, GOOD_ACCURACY_M, T),
+        ),
+        (
+            "-Inf latitude",
+            fix_at(f64::NEG_INFINITY, LONDON.1, GOOD_ACCURACY_M, T),
+        ),
         ("NaN accuracy on a first fix", london(f64::NAN, T)),
     ] {
         let mut gate = default_gate();
@@ -377,8 +394,10 @@ fn non_finite_fixes_never_accept() {
                     panic!("this case's offending field is neither accuracy nor a coordinate");
                 }
             }
-            other => panic!("🔴 {name} must never be ACCEPTED — every comparison against NaN is \
-                            false, so an unguarded `>` accepts it. Got {other:?}"),
+            other => panic!(
+                "🔴 {name} must never be ACCEPTED — every comparison against NaN is \
+                            false, so an unguarded `>` accepts it. Got {other:?}"
+            ),
         }
     }
 
@@ -452,10 +471,14 @@ fn defaults_are_the_requirements_numbers() {
     // existing config file in the wild omits it.
     let bare = tempfile::tempdir().expect("temp dir");
     let bare_path = bare.path().join("config.toml");
-    std::fs::write(&bare_path, "[schedule]\nmode = \"manual\"\non = \"20:00\"\noff = \"07:00\"\n")
-        .expect("write config");
-    meredian::config::load(&bare_path)
-        .expect("🔴 a config with NO `[location]` table must still load — an absent section is legal");
+    std::fs::write(
+        &bare_path,
+        "[schedule]\nmode = \"manual\"\non = \"20:00\"\noff = \"07:00\"\n",
+    )
+    .expect("write config");
+    meredian::config::load(&bare_path).expect(
+        "🔴 a config with NO `[location]` table must still load — an absent section is legal",
+    );
 
     for (key, bad_value) in [("max_accuracy_m", "-1.0"), ("max_jump_m", "-1.0")] {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -509,7 +532,9 @@ fn backoff_schedule_is_exponential_capped_and_inclusive() {
     );
 
     // The curve: 5, 10, 20, …, 1280, then capped at 1800 forever.
-    let expected_secs = [5u64, 10, 20, 40, 80, 160, 320, 640, 1280, 1800, 1800, 1800, 1800];
+    let expected_secs = [
+        5u64, 10, 20, 40, 80, 160, 320, 640, 1280, 1800, 1800, 1800, 1800,
+    ];
     for (attempt, expected) in expected_secs.iter().enumerate() {
         assert_eq!(
             BackoffSchedule::DEFAULT.next_delay(attempt as u32),
@@ -530,7 +555,10 @@ fn backoff_schedule_is_exponential_capped_and_inclusive() {
     let mut previous = StdDuration::ZERO;
     for attempt in 0..=6u32 {
         let delay = small.next_delay(attempt);
-        assert_eq!(delay, small.cap, "🔴 cap < initial must yield exactly cap at attempt {attempt}");
+        assert_eq!(
+            delay, small.cap,
+            "🔴 cap < initial must yield exactly cap at attempt {attempt}"
+        );
         // Equality here IS the two-sided bound the plan states: "≥ cap and ≤ cap" collapses to
         // exactly cap, and that is what a saturating schedule promises — never below the ceiling,
         // never above it.

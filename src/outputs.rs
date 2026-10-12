@@ -357,7 +357,10 @@ pub fn resolve_set(
                     let output: ResolvedOutput = r.into();
                     // Deduplicated by REGISTRY NAME, so two names for one monitor — or the same
                     // name twice — is one output rather than a doubled write.
-                    if !selected.iter().any(|c| c.registry_name == output.registry_name) {
+                    if !selected
+                        .iter()
+                        .any(|c| c.registry_name == output.registry_name)
+                    {
                         selected.push(output);
                     }
                 }
@@ -499,7 +502,9 @@ fn expand_clone_groups(selected: &mut Vec<ResolvedOutput>, outputs: &[OutputInfo
     // members is already selected, so a mirror nobody asked about is never dragged along.
     let mut touched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for o in outputs {
-        let Some(group) = o.mirror_of.as_ref() else { continue };
+        let Some(group) = o.mirror_of.as_ref() else {
+            continue;
+        };
         if selected.iter().any(|c| c.registry_name == o.registry_name) {
             touched.insert(group.clone());
         }
@@ -510,7 +515,9 @@ fn expand_clone_groups(selected: &mut Vec<ResolvedOutput>, outputs: &[OutputInfo
 
     let mut added: Vec<String> = Vec::new();
     for o in outputs {
-        let Some(group) = o.mirror_of.as_ref() else { continue };
+        let Some(group) = o.mirror_of.as_ref() else {
+            continue;
+        };
         if !touched.contains(group) {
             continue;
         }
@@ -545,7 +552,9 @@ pub fn requested_names(selection: &SelectionSet, outputs: &[OutputInfo]) -> Vec<
     let mut names: Vec<String> = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
     for entry in &selection.include {
-        let Some(resolved) = resolve_selector(entry, outputs) else { continue };
+        let Some(resolved) = resolve_selector(entry, outputs) else {
+            continue;
+        };
         if seen.contains(&resolved.registry_name) {
             continue;
         }
@@ -675,7 +684,11 @@ pub struct OutputWarning {
 impl OutputWarning {
     /// A machine that has warned about nothing yet.
     pub fn new() -> Self {
-        Self { active: false, latched: None, chain_latched: None }
+        Self {
+            active: false,
+            latched: None,
+            chain_latched: None,
+        }
     }
 
     /// Whether a fallback is currently in effect.
@@ -817,16 +830,26 @@ fn message(target: WarningTarget, selector: Option<&str>, resolved: usize, total
 fn chain_message(target: WarningTarget, f: &ChainFallback) -> String {
     let when = when_word(target);
     match f {
-        ChainFallback::Step { selector, step, output } => format!(
+        ChainFallback::Step {
+            selector,
+            step,
+            output,
+        } => format!(
             "{when}, output selector '{selector}' resolved by {}, not by a wl_output v4 name, \
              to '{output}'; the resolution chain fell back a step",
             resolution_word(*step)
         ),
-        ChainFallback::Index { label, registry_name } => format!(
+        ChainFallback::Index {
+            label,
+            registry_name,
+        } => format!(
             "{when}, output '{label}' (registry {registry_name}) has Index identity — it bound \
              below wl_output v4, so it can be selected only by its registry index"
         ),
-        ChainFallback::BestEffort { label, registry_name } => format!(
+        ChainFallback::BestEffort {
+            label,
+            registry_name,
+        } => format!(
             "{when}, output '{label}' (registry {registry_name}) has BestEffort identity — only \
              one of the wl_output v4 name/description events arrived, so a match on it is a \
              weaker claim"
@@ -1014,7 +1037,12 @@ pub fn render_report(rows: &[OutputReportRow], name_width: usize) -> String {
     if rows.is_empty() {
         return "meredian: no outputs are connected to this compositor\n".to_string();
     }
-    let name_col = name_width.max(rows.iter().map(|r| display_name(r).len()).max().unwrap_or(0));
+    let name_col = name_width.max(
+        rows.iter()
+            .map(|r| display_name(r).len())
+            .max()
+            .unwrap_or(0),
+    );
     let mut out = String::new();
     out.push_str(&format!(
         "{:<name_col$}  {:<10}  {:<11}  {:<8}  {}\n",
@@ -1118,8 +1146,8 @@ mod tests {
 
     #[test]
     fn chain_step_one_matches_a_stable_name() {
-        let resolved = resolve_selector("HDMI-A-1", &three_live_outputs())
-            .expect("a v4 name must resolve");
+        let resolved =
+            resolve_selector("HDMI-A-1", &three_live_outputs()).expect("a v4 name must resolve");
         assert_eq!(resolved.registry_name, 3);
         assert_eq!(resolved.quality, SelectorQuality::Stable);
         assert_eq!(resolved.resolution, Resolution::ByName);
@@ -1130,7 +1158,10 @@ mod tests {
         let resolved = resolve_selector("Dell U2723QE 27\"", &three_live_outputs())
             .expect("a description must resolve when no name matched");
         assert_eq!(resolved.resolution, Resolution::ByDescription);
-        assert_eq!(resolved.registry_name, 3, "the description belongs to HDMI-A-1");
+        assert_eq!(
+            resolved.registry_name, 3,
+            "the description belongs to HDMI-A-1"
+        );
     }
 
     #[test]
@@ -1138,16 +1169,13 @@ mod tests {
         // The selector is one output's NAME and another output's DESCRIPTION. Step 1 must win, and
         // it must win on the NAME's registry — otherwise the ranking is slice order in disguise.
         let mut outputs = three_live_outputs();
-        outputs.push(output(
-            5,
-            "SHARED",
-            "HDMI-A-1",
-            SelectorQuality::Stable,
-        ));
-        let resolved = resolve_selector("HDMI-A-1", &outputs)
-            .expect("one of the two must resolve");
+        outputs.push(output(5, "SHARED", "HDMI-A-1", SelectorQuality::Stable));
+        let resolved = resolve_selector("HDMI-A-1", &outputs).expect("one of the two must resolve");
         assert_eq!(resolved.resolution, Resolution::ByName);
-        assert_eq!(resolved.registry_name, 3, "HDMI-A-1 is output 3's NAME, not output 5's description");
+        assert_eq!(
+            resolved.registry_name, 3,
+            "HDMI-A-1 is output 3's NAME, not output 5's description"
+        );
     }
 
     #[test]
@@ -1162,8 +1190,18 @@ mod tests {
         // entry, so nothing observed the refusal at all. The guard is only witnessed when the
         // refused entry is the one a guardless loop would reach first.
         let outputs = vec![
-            output(3, "DP-1", "a below-v4 bind's nonsense", SelectorQuality::Index),
-            output(2, "DP-1", "the honest, v4-bound one", SelectorQuality::Stable),
+            output(
+                3,
+                "DP-1",
+                "a below-v4 bind's nonsense",
+                SelectorQuality::Index,
+            ),
+            output(
+                2,
+                "DP-1",
+                "the honest, v4-bound one",
+                SelectorQuality::Stable,
+            ),
         ];
         let resolved = resolve_selector("DP-1", &outputs)
             .expect("the Stable output must answer, never the Index one");
@@ -1180,7 +1218,10 @@ mod tests {
             output(2, "", "shared string", SelectorQuality::Stable),
         ];
         let resolved = resolve_selector("shared string", &by_description).expect("Stable answers");
-        assert_eq!(resolved.registry_name, 2, "the Index description must be refused too");
+        assert_eq!(
+            resolved.registry_name, 2,
+            "the Index description must be refused too"
+        );
         assert_eq!(resolved.resolution, Resolution::ByDescription);
     }
 
@@ -1197,7 +1238,11 @@ mod tests {
             assert_eq!(resolved.registry_name, expected);
             assert_eq!(resolved.quality, SelectorQuality::Index);
         }
-        assert_eq!(resolve_selector("4", &outputs), None, "no such registry name");
+        assert_eq!(
+            resolve_selector("4", &outputs),
+            None,
+            "no such registry name"
+        );
         assert_eq!(
             resolve_selector("0", &outputs),
             None,
@@ -1211,7 +1256,10 @@ mod tests {
         // with the third entry, and "4" with nothing.
         let outputs = three_live_outputs();
         let resolved = resolve_selector("2", &outputs).expect("registry name 2 exists");
-        assert_eq!(resolved.registry_name, 2, "'2' is the global NAME of eDP-1, the FIRST entry");
+        assert_eq!(
+            resolved.registry_name, 2,
+            "'2' is the global NAME of eDP-1, the FIRST entry"
+        );
         assert_eq!(
             resolve_selector("4", &outputs).map(|r| r.registry_name),
             Some(4),
@@ -1223,7 +1271,11 @@ mod tests {
     fn chain_a_selector_matching_nothing_resolves_to_none() {
         let outputs = three_live_outputs();
         assert_eq!(resolve_selector("HDMI-A-2", &outputs), None);
-        assert_eq!(resolve_selector("-1", &outputs), None, "not a registry name");
+        assert_eq!(
+            resolve_selector("-1", &outputs),
+            None,
+            "not a registry name"
+        );
         assert_eq!(resolve_selector("4294967296", &outputs), None, "beyond u32");
     }
 
@@ -1249,9 +1301,15 @@ mod tests {
             output(7, "DP-1", "older", SelectorQuality::Stable),
             output(3, "DP-1", "newer", SelectorQuality::Stable),
         ];
-        assert_eq!(resolve_selector("DP-1", &outputs).map(|r| r.registry_name), Some(7));
+        assert_eq!(
+            resolve_selector("DP-1", &outputs).map(|r| r.registry_name),
+            Some(7)
+        );
         outputs.reverse();
-        assert_eq!(resolve_selector("DP-1", &outputs).map(|r| r.registry_name), Some(3));
+        assert_eq!(
+            resolve_selector("DP-1", &outputs).map(|r| r.registry_name),
+            Some(3)
+        );
     }
 
     #[test]
@@ -1299,7 +1357,10 @@ mod tests {
         assert!(warning.note(WarningTarget::Startup, Some("DP-99"), 0, 3));
         assert!(!warning.note(WarningTarget::Startup, Some("DP-99"), 0, 3));
         assert!(!warning.note(WarningTarget::Startup, Some("DP-99"), 0, 3));
-        assert!(warning.is_active(), "still the same fallback, so still latched");
+        assert!(
+            warning.is_active(),
+            "still the same fallback, so still latched"
+        );
     }
 
     #[test]
@@ -1378,7 +1439,11 @@ mod tests {
             .map(str::trim_start)
             .filter(|line| line.starts_with("eprintln!("))
             .collect();
-        assert_eq!(calls.len(), 1, "exactly one warning line in this module: {calls:?}");
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one warning line in this module: {calls:?}"
+        );
         assert!(
             calls[0].starts_with("eprintln!(\"meredian: "),
             "the one line must carry the repo's stderr prefix, not bare text: {:?}",
@@ -1419,7 +1484,10 @@ mod tests {
         assert_eq!(
             chain_message(
                 WarningTarget::Startup,
-                &ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 },
+                &ChainFallback::Index {
+                    label: "registry-7".to_string(),
+                    registry_name: 7
+                },
             ),
             "at startup, output 'registry-7' (registry 7) has Index identity — it bound below \
              wl_output v4, so it can be selected only by its registry index"
@@ -1427,7 +1495,10 @@ mod tests {
         assert_eq!(
             chain_message(
                 WarningTarget::Startup,
-                &ChainFallback::BestEffort { label: "HDMI-A-1".to_string(), registry_name: 8 },
+                &ChainFallback::BestEffort {
+                    label: "HDMI-A-1".to_string(),
+                    registry_name: 8
+                },
             ),
             "at startup, output 'HDMI-A-1' (registry 8) has BestEffort identity — only one of \
              the wl_output v4 name/description events arrived, so a match on it is a weaker claim"
@@ -1455,13 +1526,22 @@ mod tests {
             "the identical state must be silent"
         );
         assert!(
-            !warning.note_chain(WarningTarget::ResolvedSetChanged, std::slice::from_ref(&step)),
+            !warning.note_chain(
+                WarningTarget::ResolvedSetChanged,
+                std::slice::from_ref(&step)
+            ),
             "the latch is on the state, not on the target word"
         );
 
-        let index = ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 };
+        let index = ChainFallback::Index {
+            label: "registry-7".to_string(),
+            registry_name: 7,
+        };
         assert!(
-            warning.note_chain(WarningTarget::ResolvedSetChanged, std::slice::from_ref(&index)),
+            warning.note_chain(
+                WarningTarget::ResolvedSetChanged,
+                std::slice::from_ref(&index)
+            ),
             "a changed state is a new event"
         );
         assert_eq!(warning.chain_state(), std::slice::from_ref(&index));
@@ -1560,8 +1640,14 @@ mod tests {
         assert_eq!(
             warning.chain_state().to_vec(),
             vec![
-                ChainFallback::Index { label: "registry-7".to_string(), registry_name: 7 },
-                ChainFallback::BestEffort { label: "HDMI-A-1".to_string(), registry_name: 8 },
+                ChainFallback::Index {
+                    label: "registry-7".to_string(),
+                    registry_name: 7
+                },
+                ChainFallback::BestEffort {
+                    label: "HDMI-A-1".to_string(),
+                    registry_name: 8
+                },
             ],
             "one notice per sub-Stable output, in the enumeration's own ascending order"
         );
@@ -1601,9 +1687,17 @@ mod tests {
     #[test]
     fn set_an_empty_include_is_every_output_and_is_silent() {
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&[], &[]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&[], &[]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&set), vec![2, 3, 4]);
-        assert!(!set.fell_back_to_all, "an empty include is the DEFAULT, not a failure");
+        assert!(
+            !set.fell_back_to_all,
+            "an empty include is the DEFAULT, not a failure"
+        );
         assert!(set.unmatched.is_empty());
         assert!(
             set.outputs.iter().all(|o| o.resolution == Resolution::All),
@@ -1616,8 +1710,17 @@ mod tests {
         );
         // …and the same with an exclude that subtracts nothing.
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&[], &["DP-99"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
-        assert_eq!(names(&set), vec![2, 3, 4], "an exclude that matches nothing subtracts nothing");
+        let set = resolve_set(
+            &selection(&[], &["DP-99"]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(
+            names(&set),
+            vec![2, 3, 4],
+            "an exclude that matches nothing subtracts nothing"
+        );
         assert!(!set.fell_back_to_all);
         assert!(!warning.is_active());
     }
@@ -1625,7 +1728,12 @@ mod tests {
     #[test]
     fn set_a_named_include_is_exactly_that_one_output() {
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&["HDMI-A-1"], &[]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&["HDMI-A-1"], &[]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&set), vec![3]);
         assert!(!set.fell_back_to_all);
         assert!(set.unmatched.is_empty());
@@ -1641,7 +1749,12 @@ mod tests {
     fn set_an_unknown_include_name_warns_and_falls_back_to_every_output() {
         let outputs = three_live_outputs();
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&["DP-99"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&["DP-99"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&set), vec![2, 3, 4], "the fallback is every output");
         assert!(set.fell_back_to_all, "…and it is REPORTED as a fallback");
         assert_eq!(set.unmatched, vec!["DP-99".to_string()]);
@@ -1651,10 +1764,18 @@ mod tests {
             "the fallback outputs were not selected by any step"
         );
         // A second resolve with the same selection is the per-frame case: same latch, no new line.
-        let again = resolve_set(&selection(&["DP-99"], &[]), &outputs, &mut warning, WarningTarget::ResolvedSetChanged);
+        let again = resolve_set(
+            &selection(&["DP-99"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::ResolvedSetChanged,
+        );
         assert_eq!(names(&again), vec![2, 3, 4]);
         assert!(again.fell_back_to_all);
-        assert!(warning.is_active(), "still latched on the same selector and topology");
+        assert!(
+            warning.is_active(),
+            "still latched on the same selector and topology"
+        );
     }
 
     /// A partially-matching include is NOT a fallback: the hits are kept, the misses are named,
@@ -1668,10 +1789,17 @@ mod tests {
             &mut warning,
             WarningTarget::Startup,
         );
-        assert_eq!(names(&set), vec![2], "only the name that resolved is selected");
+        assert_eq!(
+            names(&set),
+            vec![2],
+            "only the name that resolved is selected"
+        );
         assert!(!set.fell_back_to_all);
         assert_eq!(set.unmatched, vec!["DP-99".to_string()]);
-        assert!(!warning.is_active(), "a partial hit is not a fallback, so nothing warns");
+        assert!(
+            !warning.is_active(),
+            "a partial hit is not a fallback, so nothing warns"
+        );
     }
 
     // -- 06-03: clone-group expansion ---------------------------------------------
@@ -1684,7 +1812,10 @@ mod tests {
         quality: SelectorQuality,
         mirror_of: Option<&str>,
     ) -> OutputInfo {
-        OutputInfo { mirror_of: mirror_of.map(str::to_string), ..output(registry_name, output_name, description, quality) }
+        OutputInfo {
+            mirror_of: mirror_of.map(str::to_string),
+            ..output(registry_name, output_name, description, quality)
+        }
     }
 
     /// The mirrored pair this phase is about: `DP-1` and `DP-2`, one CRTC, one group. Both carry
@@ -1693,8 +1824,20 @@ mod tests {
     /// divergence judgement.
     fn mirrored_pair() -> Vec<OutputInfo> {
         vec![
-            cloning(3, "DP-1", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
-            cloning(4, "DP-2", "Dell AW3423DW", SelectorQuality::Stable, Some("DP-1")),
+            cloning(
+                3,
+                "DP-1",
+                "Dell AW3423DW",
+                SelectorQuality::Stable,
+                Some("DP-1"),
+            ),
+            cloning(
+                4,
+                "DP-2",
+                "Dell AW3423DW",
+                SelectorQuality::Stable,
+                Some("DP-1"),
+            ),
         ]
     }
 
@@ -1716,7 +1859,10 @@ mod tests {
             "the mirror's ROOT is pulled in even though the user named only DP-2"
         );
         assert!(!set.fell_back_to_all);
-        assert!(!warning.is_active(), "asking for a group as a unit is not a failure");
+        assert!(
+            !warning.is_active(),
+            "asking for a group as a unit is not a failure"
+        );
 
         // …and from the other side, so the rule is not an artefact of which half was named.
         let mut warning = OutputWarning::new();
@@ -1747,9 +1893,21 @@ mod tests {
             &mut warning,
             WarningTarget::Startup,
         );
-        let named = set.outputs.iter().find(|o| o.registry_name == 4).expect("DP-2");
-        assert_eq!(named.resolution, Resolution::ByName, "the one the user named");
-        let pulled = set.outputs.iter().find(|o| o.registry_name == 3).expect("DP-1");
+        let named = set
+            .outputs
+            .iter()
+            .find(|o| o.registry_name == 4)
+            .expect("DP-2");
+        assert_eq!(
+            named.resolution,
+            Resolution::ByName,
+            "the one the user named"
+        );
+        let pulled = set
+            .outputs
+            .iter()
+            .find(|o| o.registry_name == 3)
+            .expect("DP-1");
         assert_eq!(
             pulled.resolution,
             Resolution::ByCloneGroup,
@@ -1792,14 +1950,23 @@ mod tests {
         let mut warning = OutputWarning::new();
         let mut standalone = three_live_outputs();
         // Two monitors of the SAME MODEL — the shape a heuristic would wrongly group.
-        standalone.push(output(5, "DP-2", "Dell U2723QE 27\"", SelectorQuality::Stable));
+        standalone.push(output(
+            5,
+            "DP-2",
+            "Dell U2723QE 27\"",
+            SelectorQuality::Stable,
+        ));
         let set = resolve_set(
             &selection(&["HDMI-A-1"], &[]),
             &standalone,
             &mut warning,
             WarningTarget::Startup,
         );
-        assert_eq!(names(&set), vec![3], "no `mirror_of`, so no group to pull in");
+        assert_eq!(
+            names(&set),
+            vec![3],
+            "no `mirror_of`, so no group to pull in"
+        );
         assert!(set.clone_expanded.is_empty());
         // …and the same selection on the mirrored pair, so the contrast is the DATA and not the
         // shape of the fixture. On the pair the same selector falls back — HDMI-A-1 is not one of
@@ -1866,10 +2033,27 @@ mod tests {
     fn set_an_unrelated_mirror_is_not_dragged_along() {
         let mut outputs = mirrored_pair();
         // A second, independent pair the selection never mentions.
-        outputs.push(cloning(7, "HDMI-A-1", "Lenovo", SelectorQuality::Stable, Some("HDMI-A-1")));
-        outputs.push(cloning(8, "HDMI-A-2", "Lenovo", SelectorQuality::Stable, Some("HDMI-A-1")));
+        outputs.push(cloning(
+            7,
+            "HDMI-A-1",
+            "Lenovo",
+            SelectorQuality::Stable,
+            Some("HDMI-A-1"),
+        ));
+        outputs.push(cloning(
+            8,
+            "HDMI-A-2",
+            "Lenovo",
+            SelectorQuality::Stable,
+            Some("HDMI-A-1"),
+        ));
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&["DP-2"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&["DP-2"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&set), vec![3, 4], "only the group that was asked for");
         assert_eq!(set.clone_expanded, vec!["DP-1".to_string()]);
     }
@@ -1889,7 +2073,11 @@ mod tests {
         );
         let mut warning = OutputWarning::new();
         let resolved = resolve_set(&one, &outputs, &mut warning, WarningTarget::Startup);
-        assert_eq!(names(&resolved), vec![3, 4], "…and the resolved set is the WHOLE group");
+        assert_eq!(
+            names(&resolved),
+            vec![3, 4],
+            "…and the resolved set is the WHOLE group"
+        );
 
         // `exclude` is not part of a request: naming a monitor to leave alone is not a request
         // to tint it, so it can never create a divergence on its own.
@@ -1914,7 +2102,10 @@ mod tests {
             requested_names(&selection(&["DP-99"], &[]), &outputs).is_empty(),
             "an unknown name requests no output, so there is nothing to diverge about"
         );
-        assert!(requested_names(&selection(&[], &[]), &outputs).is_empty(), "an empty include");
+        assert!(
+            requested_names(&selection(&[], &[]), &outputs).is_empty(),
+            "an empty include"
+        );
     }
 
     /// Expansion is order-independent, which is the same property the rest of the module has: two
@@ -1926,16 +2117,27 @@ mod tests {
     fn set_expansion_is_order_independent() {
         let outputs = mirrored_pair();
         let mut warning = OutputWarning::new();
-        let forward = resolve_set(&selection(&["DP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let forward = resolve_set(
+            &selection(&["DP-1"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         let mut warning = OutputWarning::new();
-        let backward = resolve_set(&selection(&["DP-2"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let backward = resolve_set(
+            &selection(&["DP-2"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(
             names(&forward),
             names(&backward),
             "one group is one set, whichever half was named"
         );
         let forward_named: Vec<Resolution> = forward.outputs.iter().map(|o| o.resolution).collect();
-        let backward_named: Vec<Resolution> = backward.outputs.iter().map(|o| o.resolution).collect();
+        let backward_named: Vec<Resolution> =
+            backward.outputs.iter().map(|o| o.resolution).collect();
         assert_eq!(
             forward_named,
             vec![Resolution::ByName, Resolution::ByCloneGroup],
@@ -1946,22 +2148,43 @@ mod tests {
             vec![Resolution::ByCloneGroup, Resolution::ByName],
             "…and the mirror image, which is the honest report of the other file"
         );
-        assert_ne!(forward.outputs, backward.outputs, "different requests, different provenance");
+        assert_ne!(
+            forward.outputs, backward.outputs,
+            "different requests, different provenance"
+        );
     }
 
     #[test]
     fn set_exclude_subtracts_from_an_all_selection() {
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&[], &["HDMI-A-1"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&[], &["HDMI-A-1"]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&set), vec![2, 4], "everything but the excluded one");
         assert!(!set.fell_back_to_all);
-        assert!(set.unmatched.is_empty(), "an unmatched exclude is ignored, not collected");
+        assert!(
+            set.unmatched.is_empty(),
+            "an unmatched exclude is ignored, not collected"
+        );
         assert!(!warning.is_active());
         // And by DESCRIPTION, which is how a mirrored pair is named.
-        let set = resolve_set(&selection(&[], &["Dell U2723QE 27\""]), &three_live_outputs(), &mut warning, WarningTarget::ResolvedSetChanged);
+        let set = resolve_set(
+            &selection(&[], &["Dell U2723QE 27\""]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::ResolvedSetChanged,
+        );
         assert_eq!(names(&set), vec![2, 4]);
         // …and by INDEX, which is the only way an `Index`-quality output is reachable.
-        let set = resolve_set(&selection(&[], &["3"]), &three_live_outputs(), &mut warning, WarningTarget::ResolvedSetChanged);
+        let set = resolve_set(
+            &selection(&[], &["3"]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::ResolvedSetChanged,
+        );
         assert_eq!(names(&set), vec![2, 4], "'3' is HDMI-A-1's registry name");
     }
 
@@ -1971,10 +2194,18 @@ mod tests {
     #[test]
     fn set_an_exclude_that_removes_everything_falls_back_to_all_with_a_warning() {
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&["DP-1"], &["DP-1"]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&["DP-1"], &["DP-1"]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&set), vec![2, 3, 4]);
         assert!(set.fell_back_to_all);
-        assert!(warning.is_active(), "the set emptied out, so this is a fallback and must say so");
+        assert!(
+            warning.is_active(),
+            "the set emptied out, so this is a fallback and must say so"
+        );
     }
 
     /// Include and exclude together: two named in, one named out.
@@ -2007,15 +2238,37 @@ mod tests {
     fn set_duplicates_dedupe_and_the_order_is_independent_of_the_users_order() {
         let outputs = three_live_outputs();
         let mut warning = OutputWarning::new();
-        let forward = resolve_set(&selection(&["eDP-1", "DP-1", "eDP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let forward = resolve_set(
+            &selection(&["eDP-1", "DP-1", "eDP-1"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         let mut warning = OutputWarning::new();
-        let reversed = resolve_set(&selection(&["DP-1", "eDP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let reversed = resolve_set(
+            &selection(&["DP-1", "eDP-1"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&forward), vec![2, 4]);
-        assert_eq!(names(&reversed), vec![2, 4], "the same set in the same order, whatever the user wrote");
-        assert_eq!(forward.outputs, reversed.outputs, "byte-identical, not merely equal as sets");
+        assert_eq!(
+            names(&reversed),
+            vec![2, 4],
+            "the same set in the same order, whatever the user wrote"
+        );
+        assert_eq!(
+            forward.outputs, reversed.outputs,
+            "byte-identical, not merely equal as sets"
+        );
         // A second run of the forward case is identical too — the function is pure.
         let mut warning = OutputWarning::new();
-        let again = resolve_set(&selection(&["eDP-1", "DP-1", "eDP-1"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let again = resolve_set(
+            &selection(&["eDP-1", "DP-1", "eDP-1"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(again.outputs, forward.outputs);
     }
 
@@ -2030,19 +2283,37 @@ mod tests {
             output(7, "", "", SelectorQuality::Index),
         ];
         let mut warning = OutputWarning::new();
-        let by_description = resolve_set(&selection(&["Chimei Innolux 0x14C3"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let by_description = resolve_set(
+            &selection(&["Chimei Innolux 0x14C3"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&by_description), vec![2]);
-        assert_eq!(by_description.outputs[0].resolution, Resolution::ByDescription);
+        assert_eq!(
+            by_description.outputs[0].resolution,
+            Resolution::ByDescription
+        );
 
         let mut warning = OutputWarning::new();
-        let by_index = resolve_set(&selection(&["7"], &[]), &outputs, &mut warning, WarningTarget::Startup);
+        let by_index = resolve_set(
+            &selection(&["7"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert_eq!(names(&by_index), vec![7]);
         assert_eq!(by_index.outputs[0].resolution, Resolution::ByIndex);
         assert_eq!(by_index.outputs[0].quality, SelectorQuality::Index);
         // …and it is reached ONLY by its exact registry name — a padded spelling is not one,
         // because the comparison is exact and the chain refuses to guess.
         let mut warning = OutputWarning::new();
-        let refused = resolve_set(&selection(&["7 ", " 7"], &[]), &outputs, &mut warning, WarningTarget::ResolvedSetChanged);
+        let refused = resolve_set(
+            &selection(&["7 ", " 7"], &[]),
+            &outputs,
+            &mut warning,
+            WarningTarget::ResolvedSetChanged,
+        );
         assert_eq!(
             names(&refused),
             vec![2, 7],
@@ -2060,8 +2331,17 @@ mod tests {
     #[test]
     fn set_an_empty_string_entry_still_cannot_select_nothing() {
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&[""], &[]), &three_live_outputs(), &mut warning, WarningTarget::Startup);
-        assert_eq!(names(&set), vec![2, 3, 4], "an unusable selector must not tint nothing");
+        let set = resolve_set(
+            &selection(&[""], &[]),
+            &three_live_outputs(),
+            &mut warning,
+            WarningTarget::Startup,
+        );
+        assert_eq!(
+            names(&set),
+            vec![2, 3, 4],
+            "an unusable selector must not tint nothing"
+        );
         assert!(set.fell_back_to_all);
         assert_eq!(set.unmatched, vec![String::new()]);
         assert!(warning.is_active(), "and it must say so");
@@ -2071,17 +2351,37 @@ mod tests {
     #[test]
     fn set_an_empty_output_list_is_not_a_fallback() {
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&[], &[]), &[], &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&[], &[]),
+            &[],
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert!(set.outputs.is_empty());
         assert!(!set.fell_back_to_all, "there is nothing to fall back TO");
         assert!(!warning.is_active());
 
         let mut warning = OutputWarning::new();
-        let set = resolve_set(&selection(&["DP-1"], &[]), &[], &mut warning, WarningTarget::Startup);
+        let set = resolve_set(
+            &selection(&["DP-1"], &[]),
+            &[],
+            &mut warning,
+            WarningTarget::Startup,
+        );
         assert!(set.outputs.is_empty());
-        assert!(!set.fell_back_to_all, "a host with no monitors is not a fallback");
-        assert_eq!(set.unmatched, vec!["DP-1".to_string()], "but the miss is still recorded");
-        assert!(!warning.is_active(), "and 06-01's machine is silent on an empty topology");
+        assert!(
+            !set.fell_back_to_all,
+            "a host with no monitors is not a fallback"
+        );
+        assert_eq!(
+            set.unmatched,
+            vec!["DP-1".to_string()],
+            "but the miss is still recorded"
+        );
+        assert!(
+            !warning.is_active(),
+            "and 06-01's machine is silent on an empty topology"
+        );
     }
 
     /// The two wordings, asserted as different strings. A hard-coded target would print "at
@@ -2090,7 +2390,12 @@ mod tests {
     fn set_the_target_changes_the_warning_wording_between_the_first_event_and_a_later_one() {
         let outputs = three_live_outputs();
         let mut first = OutputWarning::new();
-        resolve_set(&selection(&["DP-99"], &[]), &outputs, &mut first, WarningTarget::Startup);
+        resolve_set(
+            &selection(&["DP-99"], &[]),
+            &outputs,
+            &mut first,
+            WarningTarget::Startup,
+        );
         assert!(first.is_active());
         // A later event on a NEW state re-fires, and the message is the changed-set one.
         let outputs_now_two = outputs[..2].to_vec();

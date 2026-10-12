@@ -365,7 +365,7 @@ pub trait ControlDispatch: Send + Sync + 'static {
 // a machine with no session bus at all, which is most CI machines. Re-exported as a PATH so a
 // caller cannot grow a second partial import of the same items.
 pub mod client;
-pub use client::{exit_code, Probe, UsageKind};
+pub use client::{Probe, UsageKind, exit_code};
 
 #[cfg(feature = "dbus")]
 pub mod dbus_iface {
@@ -518,7 +518,8 @@ pub mod dbus_iface {
             // answers between ticks — a READ, so it cannot itself change state.
             let pre = self.dispatch.current();
             let post = self.ask(Verb::Toggle, None)?;
-            self.publish_property_change(pre, post, &signal_emitter).await;
+            self.publish_property_change(pre, post, &signal_emitter)
+                .await;
             Ok(post.enabled())
         }
 
@@ -546,7 +547,8 @@ pub mod dbus_iface {
         ) -> zbus::fdo::Result<bool> {
             let pre = self.dispatch.current();
             let post = self.ask(Verb::Off, None)?;
-            self.publish_property_change(pre, post, &signal_emitter).await;
+            self.publish_property_change(pre, post, &signal_emitter)
+                .await;
             Ok(post.enabled())
         }
 
@@ -559,7 +561,8 @@ pub mod dbus_iface {
         ) -> zbus::fdo::Result<()> {
             let pre = self.dispatch.current();
             let post = self.ask(Verb::SetEnabled, Some(enabled))?;
-            self.publish_property_change(pre, post, &signal_emitter).await;
+            self.publish_property_change(pre, post, &signal_emitter)
+                .await;
             Ok(())
         }
 
@@ -609,7 +612,10 @@ pub mod dbus_iface {
             let (desired, applied, verified) = self.dispatch.status_extras();
             map.insert("desired".to_string(), OwnedValue::from(Str::from(desired)));
             map.insert("applied".to_string(), OwnedValue::from(Str::from(applied)));
-            map.insert("verified".to_string(), OwnedValue::from(Str::from(verified)));
+            map.insert(
+                "verified".to_string(),
+                OwnedValue::from(Str::from(verified)),
+            );
             Ok(map)
         }
 
@@ -726,9 +732,7 @@ pub mod dbus_iface {
         let service = Meredian::new(dispatch);
         let mut out = String::new();
         <Meredian<D> as zbus::object_server::Interface>::introspect_to_writer(
-            &service,
-            &mut out,
-            0,
+            &service, &mut out, 0,
         );
         out
     }

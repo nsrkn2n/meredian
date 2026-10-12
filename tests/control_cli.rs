@@ -78,7 +78,10 @@ impl PrivateBus {
         // before it begins serving.
         let mut line = String::new();
         BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
-        Ok(Self { child, address: line.trim().to_string() })
+        Ok(Self {
+            child,
+            address: line.trim().to_string(),
+        })
     }
 }
 
@@ -94,12 +97,20 @@ impl Drop for PrivateBus {
 /// 🔴 THE MISSING-TOOL GUARD. Returns `None` (loudly) when the host cannot provide a private bus, so
 /// the suite **SKIPS** rather than fails for an environmental reason.
 fn private_bus(test: &str) -> Option<PrivateBus> {
-    let daemon = Command::new("sh").args(["-c", "command -v dbus-daemon"]).output().ok()?;
+    let daemon = Command::new("sh")
+        .args(["-c", "command -v dbus-daemon"])
+        .output()
+        .ok()?;
     if !daemon.status.success() {
-        eprintln!("SKIP {test}: no `dbus-daemon` on PATH — missing tool, not a failure of the code.");
+        eprintln!(
+            "SKIP {test}: no `dbus-daemon` on PATH — missing tool, not a failure of the code."
+        );
         return None;
     }
-    let busctl = Command::new("sh").args(["-c", &format!("command -v {BUSCTL}")]).output().ok()?;
+    let busctl = Command::new("sh")
+        .args(["-c", &format!("command -v {BUSCTL}")])
+        .output()
+        .ok()?;
     if !busctl.status.success() {
         eprintln!(
             "SKIP {test}: no `{BUSCTL}` on PATH, and the property witnesses read properties through \
@@ -132,7 +143,10 @@ fn core_config() -> CoreConfig {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -152,7 +166,10 @@ struct Served {
     // the compiler can see releasing the well-known name, so an underscore field reads as "unused" —
     // and a well-meaning reader "fixing" that warning by dropping it early turns the restart witness
     // into a flaky test that cannot claim the bus. The name says what it is for.
-    #[allow(dead_code, reason = "held for its Drop: releases org.meredian.Meredian")]
+    #[allow(
+        dead_code,
+        reason = "held for its Drop: releases org.meredian.Meredian"
+    )]
     connection: zbus::blocking::Connection,
     // Dropped BEFORE the connection, so the loop stops before the name is released. The field order
     // is the drop order in Rust, and the comment is here because that is load-bearing, not a detail.
@@ -177,13 +194,17 @@ fn serve_on(address: &str) -> Served {
         state.override_state
     });
 
-// The seam TAKES the sender and builds the plane itself, so the sender is moved in and there is
+    // The seam TAKES the sender and builds the plane itself, so the sender is moved in and there is
     // no window in which a clone exists that could be dropped, leaving the plane unregistered.
-    let connection = daemon::serve_control_plane_at(tx, offset(), address)
-        .expect("🔴 a freshly spawned private bus must be connectable. `None` here means the seam is \\
-                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.");
+    let connection = daemon::serve_control_plane_at(tx, offset(), address).expect(
+        "🔴 a freshly spawned private bus must be connectable. `None` here means the seam is \\
+                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.",
+    );
 
-    Served { connection, _loop_thread: loop_thread }
+    Served {
+        connection,
+        _loop_thread: loop_thread,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -201,8 +222,10 @@ fn cli(address: &str, args: &[&str]) -> std::process::Output {
         .args(args)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
         .output()
-        .expect("🔴 the binary must be runnable by absolute path — every claim in this file is about \
-                 that binary, so not running it proves nothing")
+        .expect(
+            "🔴 the binary must be runnable by absolute path — every claim in this file is about \
+                 that binary, so not running it proves nothing",
+        )
 }
 
 fn busctl_value(address: &str, property: &str) -> String {
@@ -217,7 +240,9 @@ fn busctl_value(address: &str, property: &str) -> String {
             property,
         ])
         .output()
-        .expect("🔴 busctl must be runnable — a missing tool is handled by the SKIP guard, not here");
+        .expect(
+            "🔴 busctl must be runnable — a missing tool is handled by the SKIP guard, not here",
+        );
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(
         out.status.success(),
@@ -265,7 +290,9 @@ fn call_set_enabled(address: &str, enabled: bool) {
 fn json_override(stdout: &[u8]) -> String {
     let text = String::from_utf8_lossy(stdout).to_string();
     let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| {
-        panic!("🔴 `status --json` must print ONE valid JSON document; parse error {e}. Got: {text:?}")
+        panic!(
+            "🔴 `status --json` must print ONE valid JSON document; parse error {e}. Got: {text:?}"
+        )
     });
     parsed["override"]
         .as_str()
@@ -390,7 +417,11 @@ fn toggle_from_off_for_now_resumes_the_schedule_and_never_disables() {
     };
     let _served = serve_on(&bus.address);
 
-    assert_eq!(cli(&bus.address, &["off"]).status.code(), Some(0), "the setup `off` must succeed");
+    assert_eq!(
+        cli(&bus.address, &["off"]).status.code(),
+        Some(0),
+        "the setup `off` must succeed"
+    );
 
     assert_eq!(
         cli(&bus.address, &["toggle"]).status.code(),
@@ -460,7 +491,11 @@ fn a_fresh_daemon_on_the_same_bus_hands_the_schedule_back() {
 
     {
         let _first = serve_on(&bus.address);
-        assert_eq!(cli(&bus.address, &["off"]).status.code(), Some(0), "the setup `off` must succeed");
+        assert_eq!(
+            cli(&bus.address, &["off"]).status.code(),
+            Some(0),
+            "the setup `off` must succeed"
+        );
         assert_eq!(
             busctl_value(&bus.address, "Override"),
             "u 1",
@@ -520,7 +555,11 @@ fn the_live_interface_exposes_exactly_four_methods() {
         ])
         .output()
         .expect("busctl must be runnable");
-    assert!(out.status.success(), "🔴 busctl introspect failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "🔴 busctl introspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8_lossy(&out.stdout);
 
     // 🔴 PARSE THE TABLE, DO NOT GREP IT — AND SCOPE IT TO OUR INTERFACE.
@@ -564,7 +603,11 @@ fn the_live_interface_exposes_exactly_four_methods() {
          Introspection said:\n{text}"
     );
 
-    let methods: Vec<&str> = members.iter().filter(|(_, k)| *k == "method").map(|(n, _)| *n).collect();
+    let methods: Vec<&str> = members
+        .iter()
+        .filter(|(_, k)| *k == "method")
+        .map(|(n, _)| *n)
+        .collect();
     let mut want: Vec<&str> = vec![".Off", ".SetEnabled", ".Status", ".Toggle"];
     want.sort_unstable();
     let mut got = methods.clone();
@@ -575,10 +618,16 @@ fn the_live_interface_exposes_exactly_four_methods() {
          method would be an unrecorded widening of CONTROL-2's amendment. Introspection said:\n{text}"
     );
 
-    let properties: Vec<&str> =
-        members.iter().filter(|(_, k)| *k == "property").map(|(n, _)| *n).collect();
-    let signals: Vec<&str> =
-        members.iter().filter(|(_, k)| *k == "signal").map(|(n, _)| *n).collect();
+    let properties: Vec<&str> = members
+        .iter()
+        .filter(|(_, k)| *k == "property")
+        .map(|(n, _)| *n)
+        .collect();
+    let signals: Vec<&str> = members
+        .iter()
+        .filter(|(_, k)| *k == "signal")
+        .map(|(n, _)| *n)
+        .collect();
     assert_eq!(
         properties,
         vec![".Enabled", ".Override"],

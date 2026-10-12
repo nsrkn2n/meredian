@@ -78,7 +78,9 @@ pub struct TimeSample {
 pub struct TimerGeneration(pub u64);
 
 impl TimerGeneration {
-    pub fn next(self) -> Self { TimerGeneration(self.0.wrapping_add(1)) }
+    pub fn next(self) -> Self {
+        TimerGeneration(self.0.wrapping_add(1))
+    }
 }
 
 /// The single authoritative transition-timer intent.
@@ -240,32 +242,58 @@ impl Override {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
-    KelvinClamped { requested: f64, applied: f64 },
-    FadeDurationClamped { requested_s: u32, applied_s: u32 },
-    StaleTimerIgnored { got: TimerGeneration, current: TimerGeneration },
+    KelvinClamped {
+        requested: f64,
+        applied: f64,
+    },
+    FadeDurationClamped {
+        requested_s: u32,
+        applied_s: u32,
+    },
+    StaleTimerIgnored {
+        got: TimerGeneration,
+        current: TimerGeneration,
+    },
     /// `solar()` reported a polar day for `date`: the sun stays above the horizon, so
     /// the day has no night half and no transition.
-    PolarDay { date: NaiveDate },
+    PolarDay {
+        date: NaiveDate,
+    },
     /// `solar()` reported a polar night for `date`: the sun never rises, so the day is
     /// entirely Night.
-    PolarNight { date: NaiveDate },
+    PolarNight {
+        date: NaiveDate,
+    },
     /// CORE-13. Δ wall-clock minus Δ monotonic exceeded `TOLERATED_SKEW`: a
     /// suspend/resume discontinuity rather than ordinary timer jitter. Signed, so a
     /// clock that jumped backwards is distinguishable from one that jumped forwards.
-    WakeSkewDetected { wall_minus_mono: Duration },
+    WakeSkewDetected {
+        wall_minus_mono: Duration,
+    },
     /// CORE-12(c). The sampled civil offset changed.
     ///
     /// ⚠️ `FixedOffset`, never `UtcOffset`: chrono 0.4.45 has no crate-level type by
     /// the latter name (it was merged into `FixedOffset`), so writing `UtcOffset` is
     /// `error[E0433]: could not find UtcOffset in chrono`.
-    OffsetChanged { from: FixedOffset, to: FixedOffset },
+    OffsetChanged {
+        from: FixedOffset,
+        to: FixedOffset,
+    },
     /// A manual wall-clock rule resolved to TWO instants (an autumn fall-back hour).
-    LocalTimeAmbiguous { local: NaiveTime, policy: DstResolutionPolicy },
+    LocalTimeAmbiguous {
+        local: NaiveTime,
+        policy: DstResolutionPolicy,
+    },
     /// A manual wall-clock rule resolved to NO instant (a spring-forward gap).
-    LocalTimeNonexistent { local: NaiveTime, policy: DstResolutionPolicy },
+    LocalTimeNonexistent {
+        local: NaiveTime,
+        policy: DstResolutionPolicy,
+    },
     /// The schedule was recomputed, and here is why. One notice per recompute, so the
     /// three CORE-12 triggers are individually observable from the outside.
-    ScheduleRecomputed { reason: RecomputeReason },
+    ScheduleRecomputed {
+        reason: RecomputeReason,
+    },
 }
 
 /// Why a recompute happened.
@@ -309,13 +337,25 @@ pub struct Output {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Input {
     Startup(TimeSample),
-    TransitionTimerFired { generation: TimerGeneration, observed: TimeSample },
+    TransitionTimerFired {
+        generation: TimerGeneration,
+        observed: TimeSample,
+    },
     /// 20 Hz, an outer-owned periodic source — **never** the schedule-transition
     /// timer. Conflating the two is how "exactly one timer" turns into two.
-    FadeTick { observed: TimeSample },
-    Resumed { observed: TimeSample },
-    LocationAccepted { location: Location, observed: TimeSample },
-    OffsetChanged { observed: TimeSample },
+    FadeTick {
+        observed: TimeSample,
+    },
+    Resumed {
+        observed: TimeSample,
+    },
+    LocationAccepted {
+        location: Location,
+        observed: TimeSample,
+    },
+    OffsetChanged {
+        observed: TimeSample,
+    },
     /// 04-04 / CORRECTION #4's FIRST permitted item: the user overrode the
     /// schedule. Pure data — `Override` is a three-variant enum with no
     /// protocol, compositor or D-Bus type, so CORE-15's import gate stays green.
@@ -325,7 +365,10 @@ pub enum Input {
     /// read as if it were a modifier keyword at every use site.
     ///
     /// (`observed` like every other inward variant — see `sample_of`.)
-    OverrideChanged { override_state: Override, observed: TimeSample },
+    OverrideChanged {
+        override_state: Override,
+        observed: TimeSample,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +473,10 @@ pub struct Engine {
     /// A derived `Debug` does NOT satisfy dead-code analysis — the compiler explicitly
     /// ignores derived impls for this lint — so this needs saying out loud rather than
     /// being rediscovered as a warning.
-    #[allow(dead_code, reason = "the applied Kelvin reaches the outside via Notice::KelvinClamped")]
+    #[allow(
+        dead_code,
+        reason = "the applied Kelvin reaches the outside via Notice::KelvinClamped"
+    )]
     tint: TintSpec,
     tint_target: Mat3,
     fade: Fade,
@@ -524,7 +570,10 @@ impl Engine {
         let requested_s = config.fade.duration_secs;
         let applied_s = requested_s.max(MIN_FADE_SECS);
         if applied_s != requested_s {
-            notices.push(Notice::FadeDurationClamped { requested_s, applied_s });
+            notices.push(Notice::FadeDurationClamped {
+                requested_s,
+                applied_s,
+            });
         }
 
         // The CLAMPED config is what gets STORED, not a copy of it. Writing
@@ -622,8 +671,11 @@ impl Engine {
                 // CORE-12's startup trigger: resolve the day's schedule and publish the
                 // first deadline. With no location there is nothing to arm and the intent
                 // stays `None` — see `location_accepted_recomputes_and_rearms`.
-                self.schedule
-                    .recompute(RecomputeReason::Startup, observed.utc_now, observed.offset);
+                self.schedule.recompute(
+                    RecomputeReason::Startup,
+                    observed.utc_now,
+                    observed.offset,
+                );
                 self.drain_schedule_notices();
                 out_timer = self.schedule.transition();
                 // EXPLICIT identity apply, kept from 01-03. The daemon must ASSERT a
@@ -636,7 +688,10 @@ impl Engine {
                     progress: 0.0,
                 });
             }
-            Input::TransitionTimerFired { generation, observed: _ } => {
+            Input::TransitionTimerFired {
+                generation,
+                observed: _,
+            } => {
                 // `observed: _` because the prologue already destructured the sample
                 // into `observed`; writing `observed` in the pattern would shadow it and
                 // be an unused-binding warning.
@@ -662,8 +717,11 @@ impl Engine {
                     // `advance` may have changed which phase we are in, and the fade must
                     // anchor at the instant that is actually current. Reversing them
                     // anchors a fade at the pre-advance phase.
-                    self.fade
-                        .begin(self.tint_target, observed.utc_now, self.config.fade.duration());
+                    self.fade.begin(
+                        self.tint_target,
+                        observed.utc_now,
+                        self.config.fade.duration(),
+                    );
                     out_timer = self.schedule.transition();
                     out_frame = Some(self.snap_frame(observed.utc_now));
                 } else {
@@ -738,12 +796,14 @@ impl Engine {
                 // mid-fade; never resume "the remaining duration".
                 //
                 // (`observe()` already ran in the prologue — do not call it again.)
-                let (t, frame) =
-                    self.snap_after_discontinuity(observed, RecomputeReason::WakeSkew);
+                let (t, frame) = self.snap_after_discontinuity(observed, RecomputeReason::WakeSkew);
                 out_timer = t;
                 out_frame = Some(frame);
             }
-            Input::LocationAccepted { location, observed: _ } => {
+            Input::LocationAccepted {
+                location,
+                observed: _,
+            } => {
                 // CORE-12(a).
                 self.location = Some(location);
                 self.schedule.set_location(location);
@@ -948,7 +1008,10 @@ impl Engine {
             if what == Observation::Unchanged {
                 what = Observation::OffsetChanged;
             }
-            self.notices.push(Notice::OffsetChanged { from: self.offset, to: new_offset });
+            self.notices.push(Notice::OffsetChanged {
+                from: self.offset,
+                to: new_offset,
+            });
             self.offset = new_offset;
         }
 
@@ -1000,7 +1063,9 @@ mod integration_tests {
     use crate::core::testkit;
     use crate::core::{CurveKind, FadeConfig, ScheduleConfig, TintConfig};
 
-    fn ten() -> Duration { Duration::seconds(10) }
+    fn ten() -> Duration {
+        Duration::seconds(10)
+    }
 
     /// Every field spelled out. Struct-update syntax (`..`) needs a base expression,
     /// so `TintConfig { kelvin: 20000.0, .. }` is a PARSE error (`E0797`), never
@@ -1015,7 +1080,10 @@ mod integration_tests {
                 multipliers: None,
                 preserve_luminance: false,
             },
-            fade: FadeConfig { duration_secs, curve },
+            fade: FadeConfig {
+                duration_secs,
+                curve,
+            },
             schedule: ScheduleConfig::default(),
         }
     }
@@ -1024,7 +1092,9 @@ mod integration_tests {
     /// `0.9869`, not `1.0`, because Helland's `t >= 66` high branch applies there. A
     /// near-neutral target makes every "the fade reached its target" assertion weak,
     /// because the target is nearly the identity the fade starts from.
-    fn test_config() -> CoreConfig { config(4500.0, 10, CurveKind::Smoothstep) }
+    fn test_config() -> CoreConfig {
+        config(4500.0, 10, CurveKind::Smoothstep)
+    }
 
     /// Returns the `Output`, because `Engine::new`'s pending clamp notices are drained
     /// by whichever `handle` call happens to be FIRST — which for these tests is this one.
@@ -1063,14 +1133,22 @@ mod integration_tests {
         // this test's name true rather than approximately true: transcribing
         // RESEARCH §D.1 verbatim leaves `progress == 0.995`, not `1.0`.
         let at_deadline = testkit::sample(base, ten());
-        if let Some(frame) = engine.handle(Input::FadeTick { observed: at_deadline }).frame {
+        if let Some(frame) = engine
+            .handle(Input::FadeTick {
+                observed: at_deadline,
+            })
+            .frame
+        {
             last = Some(frame);
         }
 
         let snap = engine.snapshot();
         assert_eq!(snap.fade, FadeState::Night, "an arrived fade-in is Night");
         assert_eq!(snap.progress, 1.0, "t is exactly 1.0 at anchor + duration");
-        assert_eq!(snap.current, snap.target, "endpoint exactness, through the Engine");
+        assert_eq!(
+            snap.current, snap.target,
+            "endpoint exactness, through the Engine"
+        );
 
         let last = last.expect("the fade emitted frames");
         assert_eq!(last.matrix, snap.target);
@@ -1116,7 +1194,9 @@ mod integration_tests {
             // t = 1.0. The overshoot is the point of the jittered stream, so the fix
             // is to bring the uniform run to the deadline, not to delete the
             // overshoot.)
-            let _ = e.handle(Input::FadeTick { observed: testkit::sample(base, ten()) });
+            let _ = e.handle(Input::FadeTick {
+                observed: testkit::sample(base, ten()),
+            });
             (e, frames, after_series)
         }
 
@@ -1133,7 +1213,10 @@ mod integration_tests {
 
         // (1) Every instant the uniform run observed, the irregular run observed too.
         for instant in a_frames.keys() {
-            assert!(b_frames.contains_key(instant), "irregular run never observed utc+{instant}ms");
+            assert!(
+                b_frames.contains_key(instant),
+                "irregular run never observed utc+{instant}ms"
+            );
         }
         assert!(
             a_frames.len() >= 200,
@@ -1143,7 +1226,10 @@ mod integration_tests {
 
         // (2) ...and produced a BIT-IDENTICAL matrix there.
         for (instant, mat) in &a_frames {
-            assert_eq!(mat, &b_frames[instant], "matrix diverged at utc+{instant}ms");
+            assert_eq!(
+                mat, &b_frames[instant],
+                "matrix diverged at utc+{instant}ms"
+            );
         }
 
         // (3) Terminal state matches: fade, progress, current.
@@ -1173,16 +1259,25 @@ mod integration_tests {
         let mid = testkit::sample(base, TimeDelta::milliseconds(4000));
         let _ = engine.handle(Input::FadeTick { observed: mid });
         let before = engine.snapshot().current;
-        assert_ne!(before, Mat3::IDENTITY, "sanity: the fade has actually moved");
+        assert_ne!(
+            before,
+            Mat3::IDENTITY,
+            "sanity: the fade has actually moved"
+        );
 
         // A FRESH (non-stale) transition at the SAME instant: a toggle.
-        let out = engine.handle(Input::TransitionTimerFired { generation: engine.snapshot().generation, observed: mid });
+        let out = engine.handle(Input::TransitionTimerFired {
+            generation: engine.snapshot().generation,
+            observed: mid,
+        });
         assert!(
             out.frame.is_some(),
             "a current generation is honoured, not ignored"
         );
         assert!(
-            !out.notices.iter().any(|n| matches!(n, Notice::StaleTimerIgnored { .. })),
+            !out.notices
+                .iter()
+                .any(|n| matches!(n, Notice::StaleTimerIgnored { .. })),
             "this must not read as stale: {:?}",
             out.notices
         );
@@ -1195,7 +1290,9 @@ mod integration_tests {
 
         // ...and the NEW leg runs its own full duration from the retarget instant:
         // 4 s in, plus 10 s, is 14 s.
-        let _ = engine.handle(Input::FadeTick { observed: testkit::sample(base, TimeDelta::milliseconds(14_000)) });
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::milliseconds(14_000)),
+        });
         let snap = engine.snapshot();
         assert_eq!(snap.progress, 1.0);
         assert_eq!(snap.current, snap.target);
@@ -1223,21 +1320,29 @@ mod integration_tests {
         let mut one = Engine::new(test_config());
         startup(&mut one, base);
         arm(&mut one, base);
-        let _ = one.handle(Input::FadeTick { observed: testkit::sample(base, ten()) });
+        let _ = one.handle(Input::FadeTick {
+            observed: testkit::sample(base, ten()),
+        });
         assert_eq!(one.snapshot().progress, 1.0);
 
         // (b) Three toggles: t = 0, t = 3 s, t = 3.5 s.
         let mut three = Engine::new(test_config());
         startup(&mut three, base);
         arm(&mut three, base);
-        let _ = three.handle(Input::FadeTick { observed: testkit::sample(base, TimeDelta::milliseconds(3000)) });
+        let _ = three.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::milliseconds(3000)),
+        });
         arm_at(&mut three, base, TimeDelta::milliseconds(3000));
-        let _ = three.handle(Input::FadeTick { observed: testkit::sample(base, TimeDelta::milliseconds(3500)) });
+        let _ = three.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::milliseconds(3500)),
+        });
         arm_at(&mut three, base, TimeDelta::milliseconds(3500));
 
         // At 10 s: a queued first leg would be finished (t = 1.0). A replaced one is
         // only (10 - 3.5) / 10 along its re-anchored ramp.
-        let _ = three.handle(Input::FadeTick { observed: testkit::sample(base, ten()) });
+        let _ = three.handle(Input::FadeTick {
+            observed: testkit::sample(base, ten()),
+        });
         let p = three.snapshot().progress;
         assert!(
             (p - 0.65).abs() < 1e-12,
@@ -1246,7 +1351,9 @@ mod integration_tests {
         );
 
         // And the terminal matrix is the same endpoint a single toggle reaches.
-        let _ = three.handle(Input::FadeTick { observed: testkit::sample(base, TimeDelta::milliseconds(13_500)) });
+        let _ = three.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::milliseconds(13_500)),
+        });
         assert_eq!(three.snapshot().progress, 1.0);
         assert_eq!(three.snapshot().current, three.snapshot().target);
         assert_eq!(
@@ -1284,7 +1391,10 @@ mod integration_tests {
         });
 
         assert!(out.frame.is_none(), "a stale callback must not draw");
-        assert!(out.transition_timer.is_none(), "a stale callback must not re-arm");
+        assert!(
+            out.transition_timer.is_none(),
+            "a stale callback must not re-arm"
+        );
         assert!(
             out.notices.contains(&Notice::StaleTimerIgnored {
                 got: TimerGeneration(999),
@@ -1319,7 +1429,9 @@ mod integration_tests {
         let mut engine = Engine::new(test_config());
         startup(&mut engine, base);
 
-        let out = engine.handle(Input::FadeTick { observed: testkit::sample(base, Duration::zero()) });
+        let out = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, Duration::zero()),
+        });
         assert_eq!(out.frame, None, "no fade in flight -> no frame");
         assert!(out.transition_timer.is_none());
 
@@ -1382,7 +1494,10 @@ mod integration_tests {
         let out = startup(&mut engine, base);
 
         assert!(
-            out.notices.contains(&Notice::FadeDurationClamped { requested_s: 3, applied_s: 10 }),
+            out.notices.contains(&Notice::FadeDurationClamped {
+                requested_s: 3,
+                applied_s: 10
+            }),
             "CORE-7's floor must be ANNOUNCED; got {:?}",
             out.notices
         );
@@ -1400,11 +1515,19 @@ mod integration_tests {
         let at_three = testkit::sample(base, TimeDelta::seconds(3));
         let _ = engine.handle(Input::FadeTick { observed: at_three });
         let p3 = engine.snapshot().progress;
-        assert_ne!(p3, 1.0, "a 3 s fade reaching 1.0 means the requested duration was stored");
-        assert!((p3 - 0.3).abs() < 1e-12, "3 s into a 10 s fade is t=0.3, got {p3}");
+        assert_ne!(
+            p3, 1.0,
+            "a 3 s fade reaching 1.0 means the requested duration was stored"
+        );
+        assert!(
+            (p3 - 0.3).abs() < 1e-12,
+            "3 s into a 10 s fade is t=0.3, got {p3}"
+        );
 
         // ...and it does complete, at 10 s.
-        let _ = engine.handle(Input::FadeTick { observed: testkit::sample(base, ten()) });
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, ten()),
+        });
         assert_eq!(engine.snapshot().progress, 1.0);
         assert_eq!(engine.snapshot().current, engine.snapshot().target);
     }
@@ -1519,16 +1642,25 @@ mod schedule_tests {
                 multipliers: None,
                 preserve_luminance: false,
             },
-            fade: FadeConfig { duration_secs: 10, curve: CurveKind::Smoothstep },
+            fade: FadeConfig {
+                duration_secs: 10,
+                curve: CurveKind::Smoothstep,
+            },
             schedule: ScheduleConfig::default(),
         }
     }
 
     fn london() -> Location {
-        Location { lat: 51.5074, lon: -0.1278 }
+        Location {
+            lat: 51.5074,
+            lon: -0.1278,
+        }
     }
     fn sydney() -> Location {
-        Location { lat: -33.8688, lon: 151.2093 }
+        Location {
+            lat: -33.8688,
+            lon: 151.2093,
+        }
     }
 
     fn base() -> DateTime<Utc> {
@@ -1544,7 +1676,9 @@ mod schedule_tests {
         NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
     }
     fn utc(y: i32, m: u32, day: u32, h: u32, mi: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, day, h, mi, 0).single().expect("a unique UTC instant")
+        Utc.with_ymd_and_hms(y, m, day, h, mi, 0)
+            .single()
+            .expect("a unique UTC instant")
     }
 
     /// A sample at `base + elapsed` with an EXPLICIT offset.
@@ -1553,7 +1687,11 @@ mod schedule_tests {
     /// detection sees zero skew unless a test injects some — which is exactly what
     /// `wake_from_suspend_snaps_to_the_phase_the_schedule_says` does.
     fn at(base: DateTime<Utc>, elapsed: Duration, offset: FixedOffset) -> TimeSample {
-        TimeSample { utc_now: base + elapsed, offset, monotonic_elapsed: Some(elapsed) }
+        TimeSample {
+            utc_now: base + elapsed,
+            offset,
+            monotonic_elapsed: Some(elapsed),
+        }
     }
 
     /// Feed a location and return the deadline it armed.
@@ -1562,7 +1700,8 @@ mod schedule_tests {
             location: loc,
             observed: at(base, Duration::zero(), utc_off()),
         });
-        out.transition_timer.expect("a location with a live schedule must arm a deadline")
+        out.transition_timer
+            .expect("a location with a live schedule must arm a deadline")
     }
 
     /// 120 s: USNO publishes minute resolution, so each golden time denotes a 60 s
@@ -1595,14 +1734,19 @@ mod schedule_tests {
 
         let later = t0 + Duration::hours(1);
         let out = e.handle(Input::Startup(at(t0, Duration::hours(1), utc_off())));
-        let t = out.transition_timer.expect("Startup arms the day's deadline");
+        let t = out
+            .transition_timer
+            .expect("Startup arms the day's deadline");
 
         assert_eq!(
             t.generation,
             e.snapshot().generation,
             "the published timer and the snapshot's generation are the SAME counter"
         );
-        assert!(t.at_utc > later, "and the deadline is strictly in the future");
+        assert!(
+            t.at_utc > later,
+            "and the deadline is strictly in the future"
+        );
         assert!(
             near(t.at_utc, utc(2025, 1, 1, 8, 6)),
             "the first deadline of the Night half is today's sunrise, which USNO gives as \
@@ -1612,13 +1756,20 @@ mod schedule_tests {
 
         // The Startup frame is still the seam's deliberate explicit identity apply.
         let f = out.frame.expect("startup asserts a known state");
-        assert_eq!(f.matrix, Mat3::IDENTITY, "the daemon ASSERTS neutral, it does not assume it");
+        assert_eq!(
+            f.matrix,
+            Mat3::IDENTITY,
+            "the daemon ASSERTS neutral, it does not assume it"
+        );
         assert_eq!(f.progress, 0.0);
         assert_eq!(f.domain, ColorDomain::LinearLight);
 
         // "Exactly one" needs no assertion beyond the TYPE: `transition_timer` is an
         // `Option<TransitionTimer>`, so there is no list here to hold two.
-        assert!(recomputed_for(&out, RecomputeReason::Startup), "Startup names its own trigger");
+        assert!(
+            recomputed_for(&out, RecomputeReason::Startup),
+            "Startup names its own trigger"
+        );
     }
 
     /// CORE-12(a): a location arriving is a recompute, and it is the FIRST thing that can
@@ -1639,7 +1790,11 @@ mod schedule_tests {
             observed: at(t0, Duration::seconds(1), utc_off()),
         });
         assert!(out.transition_timer.is_some(), "and then there is");
-        assert_eq!(e.snapshot().location, Some(sydney()), "the accepted location is reported");
+        assert_eq!(
+            e.snapshot().location,
+            Some(sydney()),
+            "the accepted location is reported"
+        );
         assert!(recomputed_for(&out, RecomputeReason::LocationAccepted));
     }
 
@@ -1667,14 +1822,20 @@ mod schedule_tests {
 
         let solar_before = e.snapshot().schedule.solar_today;
         let gen_before = e.snapshot().generation;
-        assert!(solar_before.is_some(), "sanity: a location means a solar window");
+        assert!(
+            solar_before.is_some(),
+            "sanity: a location means a solar window"
+        );
 
         // ---- (a) the ANNOUNCED path ----
         let out = e.handle(Input::OffsetChanged {
             observed: at(t0, Duration::minutes(1), plus_one_hour()),
         });
         assert!(
-            out.notices.contains(&Notice::OffsetChanged { from: utc_off(), to: plus_one_hour() }),
+            out.notices.contains(&Notice::OffsetChanged {
+                from: utc_off(),
+                to: plus_one_hour()
+            }),
             "the offset change is observable as a STRUCTURED notice, not a log line; got {:?}",
             out.notices
         );
@@ -1704,7 +1865,10 @@ mod schedule_tests {
             observed: at(t0, Duration::minutes(2), utc_off()),
         });
         assert!(
-            out.notices.contains(&Notice::OffsetChanged { from: plus_one_hour(), to: utc_off() }),
+            out.notices.contains(&Notice::OffsetChanged {
+                from: plus_one_hour(),
+                to: utc_off()
+            }),
             "a DETECTED offset change on the tick path is observable too; got {:?}",
             out.notices
         );
@@ -1712,7 +1876,11 @@ mod schedule_tests {
             recomputed_for(&out, RecomputeReason::OffsetChanged),
             "and re-resolves through the same path"
         );
-        assert_eq!(e.snapshot().offset, utc_off(), "`observe()` stored the new offset");
+        assert_eq!(
+            e.snapshot().offset,
+            utc_off(),
+            "`observe()` stored the new offset"
+        );
         assert_eq!(
             e.snapshot().schedule.solar_today,
             solar_before,
@@ -1733,7 +1901,11 @@ mod schedule_tests {
         let mut e = Engine::new(cfg());
         let armed = seed(&mut e, t0, london());
         let gen_at_arm = e.snapshot().generation;
-        assert_eq!(e.snapshot().phase, Phase::Night, "00:30 local is before sunrise");
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Night,
+            "00:30 local is before sunrise"
+        );
 
         // The clock jumps an hour.
         let out = e.handle(Input::OffsetChanged {
@@ -1748,7 +1920,11 @@ mod schedule_tests {
             t.generation, gen_at_arm,
             "so the in-flight callback is still honoured rather than misread as stale"
         );
-        assert_eq!(e.snapshot().offset, plus_one_hour(), "and the new offset is in force");
+        assert_eq!(
+            e.snapshot().offset,
+            plus_one_hour(),
+            "and the new offset is in force"
+        );
 
         // Fire it, one minute past the deadline.
         let past = armed.at_utc + Duration::minutes(1);
@@ -1786,7 +1962,10 @@ mod schedule_tests {
             generation: e.snapshot().generation,
             observed: at(t0, Duration::hours(20), utc_off()),
         });
-        assert!(out.frame.is_some(), "a late callback still produces a frame");
+        assert!(
+            out.frame.is_some(),
+            "a late callback still produces a frame"
+        );
 
         let next = out.transition_timer.expect("a deadline is armed");
         assert!(
@@ -1805,7 +1984,11 @@ mod schedule_tests {
             Phase::Night,
             "and the phase is the one true at `observed`: 20:00 is well after a 16:01 sunset"
         );
-        assert_eq!(e.snapshot().schedule.phase, Phase::Night, "the stored phase agrees here");
+        assert_eq!(
+            e.snapshot().schedule.phase,
+            Phase::Night,
+            "the stored phase agrees here"
+        );
     }
 
     /// CORE-11: "a fired transition timer arms a timer for the **next** transition".
@@ -1819,23 +2002,36 @@ mod schedule_tests {
         let t0 = base();
         let mut e = Engine::new(cfg());
         let t1 = seed(&mut e, t0, london()).at_utc;
-        assert_eq!(e.snapshot().phase, Phase::Night, "sanity: before sunrise we are Night");
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Night,
+            "sanity: before sunrise we are Night"
+        );
 
         // Fire exactly on time.
         let out = e.handle(Input::TransitionTimerFired {
             generation: e.snapshot().generation,
             observed: at(t0, t1 - t0, utc_off()),
         });
-        let t2 = out.transition_timer.expect("a timer for the NEXT transition");
+        let t2 = out
+            .transition_timer
+            .expect("a timer for the NEXT transition");
 
-        assert!(t2.at_utc > t1, "the next deadline is strictly LATER than the one that fired");
+        assert!(
+            t2.at_utc > t1,
+            "the next deadline is strictly LATER than the one that fired"
+        );
         assert!(
             near(t2.at_utc, utc(2025, 1, 1, 16, 2)),
             "and it is tonight's SUNSET - the other side - which USNO gives as 16:02 UTC; \
              got {}",
             t2.at_utc
         );
-        assert_eq!(e.snapshot().phase, Phase::Day, "so the phase flipped to Day");
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Day,
+            "so the phase flipped to Day"
+        );
         assert_ne!(
             t2.generation,
             TimerGeneration(0).next(),
@@ -1865,14 +2061,19 @@ mod schedule_tests {
         });
 
         // Drive the fade to t = 0.4.
-        e.handle(Input::FadeTick { observed: at(t0, Duration::seconds(4), utc_off()) });
+        e.handle(Input::FadeTick {
+            observed: at(t0, Duration::seconds(4), utc_off()),
+        });
         let mid = e.snapshot();
         assert!(
             (mid.progress - 0.4).abs() < 1e-12,
             "sanity: the machine really is mid-fade; got {}",
             mid.progress
         );
-        assert!(mid.current != mid.target, "sanity: and really is between the two endpoints");
+        assert!(
+            mid.current != mid.target,
+            "sanity: and really is between the two endpoints"
+        );
 
         // Suspend: monotonic +1 s, wall clock +6 h. Built explicitly rather than through
         // `at`, because `at` derives `utc_now` FROM the elapsed monotonic value — which is
@@ -1898,7 +2099,11 @@ mod schedule_tests {
         );
 
         // (c) the CURRENT == target iff the schedule says Night.
-        assert_eq!(snap.phase, Phase::Night, "06:00 at London in January is Night");
+        assert_eq!(
+            snap.phase,
+            Phase::Night,
+            "06:00 at London in January is Night"
+        );
         assert_eq!(
             snap.current, snap.target,
             "so the tint is fully ON, which is what Night means"
@@ -1920,9 +2125,15 @@ mod schedule_tests {
         );
 
         // ...and the timer intent was replaced with the next transition, never left stale.
-        let t = out.transition_timer.expect("a resumed machine still has a next transition");
+        let t = out
+            .transition_timer
+            .expect("a resumed machine still has a next transition");
         assert!(t.at_utc > resume, "and it is in the future");
-        assert_eq!(t.generation, e.snapshot().generation, "and its generation is current");
+        assert_eq!(
+            t.generation,
+            e.snapshot().generation,
+            "and its generation is current"
+        );
     }
 
     /// The single timer is still a single timer after a resume: no duplication, no
@@ -1935,11 +2146,15 @@ mod schedule_tests {
 
         // Two resumes, both BEFORE the sunrise deadline, so both resolve the same instant.
         let first = e
-            .handle(Input::Resumed { observed: at(t0, Duration::hours(1), utc_off()) })
+            .handle(Input::Resumed {
+                observed: at(t0, Duration::hours(1), utc_off()),
+            })
             .transition_timer
             .expect("armed");
         let second = e
-            .handle(Input::Resumed { observed: at(t0, Duration::hours(2), utc_off()) })
+            .handle(Input::Resumed {
+                observed: at(t0, Duration::hours(2), utc_off()),
+            })
             .transition_timer
             .expect("armed");
 
@@ -1953,7 +2168,10 @@ mod schedule_tests {
             e.snapshot().generation,
             "and its generation is the current one, so a callback would be honoured"
         );
-        assert!(second.at_utc > t0 + Duration::hours(2), "and it is in the future");
+        assert!(
+            second.at_utc > t0 + Duration::hours(2),
+            "and it is in the future"
+        );
     }
 
     /// CORE-12(b) on the tick path: crossing local midnight announces its own trigger and
@@ -1965,22 +2183,35 @@ mod schedule_tests {
         seed(&mut e, t0, london());
 
         let midnight = t0 + Duration::days(1) + Duration::minutes(1);
-        let out = e.handle(Input::FadeTick { observed: at(t0, midnight - t0, utc_off()) });
+        let out = e.handle(Input::FadeTick {
+            observed: at(t0, midnight - t0, utc_off()),
+        });
 
-        assert_eq!(e.snapshot().local_date, d(2025, 1, 2), "the local day really did change");
+        assert_eq!(
+            e.snapshot().local_date,
+            d(2025, 1, 2),
+            "the local day really did change"
+        );
         assert!(
             recomputed_for(&out, RecomputeReason::LocalDayRollover),
             "and the rollover names itself; got {:?}",
             out.notices
         );
         let t = out.transition_timer.expect("a timer is armed");
-        assert!(t.at_utc > midnight, "and it is in the future, never the one that just passed");
+        assert!(
+            t.at_utc > midnight,
+            "and it is in the future, never the one that just passed"
+        );
         assert_eq!(
             e.snapshot().schedule.armed_from_local_date,
             Some(d(2025, 1, 2)),
             "and it belongs to the NEW day"
         );
-        assert_eq!(t.generation, e.snapshot().generation, "and its generation is current");
+        assert_eq!(
+            t.generation,
+            e.snapshot().generation,
+            "and its generation is current"
+        );
     }
 
     /// A recompute that MOVES the deadline invalidates the previous timer, and a callback
@@ -2022,7 +2253,10 @@ mod schedule_tests {
         });
 
         assert!(
-            out.notices.contains(&Notice::StaleTimerIgnored { got: stale_generation, current }),
+            out.notices.contains(&Notice::StaleTimerIgnored {
+                got: stale_generation,
+                current
+            }),
             "the notice SURVIVES into Output.notices - an early return here would discard it; \
              got {:?}",
             out.notices

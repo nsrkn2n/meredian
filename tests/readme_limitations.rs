@@ -33,7 +33,10 @@ const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.m
 /// One needle per roadmap item, in the roadmap's order, each with the criterion it
 /// stands for so a failure names what broke.
 const NEEDLES: [(&str, &str); 6] = [
-    ("render:non_shader_cm", "item 1 — the `render:non_shader_cm` gate"),
+    (
+        "render:non_shader_cm",
+        "item 1 — the `render:non_shader_cm` gate",
+    ),
     (
         "non_shader_cm_interop",
         "item 2 — fullscreen photo/video/game content dropping the external CTM",
@@ -71,7 +74,9 @@ fn missing_needles(slice: &str) -> Vec<(&'static str, &'static str)> {
 
 /// Whether one named needle is absent from the slice.
 fn is_missing(slice: &str, needle: &str) -> bool {
-    missing_needles(slice).iter().any(|(found, _)| *found == needle)
+    missing_needles(slice)
+        .iter()
+        .any(|(found, _)| *found == needle)
 }
 
 /// `lux` as a WORD: the tokenizer splits on non-alphanumerics, so `flux` and
@@ -91,7 +96,10 @@ fn the_readme_has_exactly_one_known_limitations_section() {
     );
 
     // The exit gate's own literal, counted the way `grep -c` counts it: matching LINES.
-    let grep_count = README.lines().filter(|line| line.contains("known limitations")).count();
+    let grep_count = README
+        .lines()
+        .filter(|line| line.contains("known limitations"))
+        .count();
     assert_eq!(
         grep_count, 1,
         "`grep -c 'known limitations' README.md` must return 1 — the exit gate's own command, and \
@@ -114,9 +122,13 @@ fn the_readme_has_exactly_one_known_limitations_section() {
 
     // Order: Output Selection → Known limitations → Status, so the reading order is
     // what it does → how to select outputs → what it cannot do → status/license.
-    let selection = README.find("\n## Output Selection").expect("the Output Selection heading exists");
+    let selection = README
+        .find("\n## Output Selection")
+        .expect("the Output Selection heading exists");
     let limitations = README.find(HEADING).expect("asserted above");
-    let status = README.find("\n## Status").expect("the Status heading exists");
+    let status = README
+        .find("\n## Status")
+        .expect("the Status heading exists");
     assert!(
         selection < limitations && limitations < status,
         "the section belongs AFTER `## Output Selection` and BEFORE `## Status`; got \
@@ -188,8 +200,14 @@ fn the_readme_cites_no_unverifiable_tool() {
     // `lux` is checked as a TOKEN, not a substring: `flux` and `luxury` must not trip the check,
     // and a real token must not hide behind punctuation. Controls prove the predicate can go both
     // ways, so this assertion is not a check that cannot fail.
-    assert!(has_lux_token("see lux here"), "positive control: the tokenizer must find a real `lux`");
-    assert!(!has_lux_token("flux and luxury"), "negative control: substrings are not tokens");
+    assert!(
+        has_lux_token("see lux here"),
+        "positive control: the tokenizer must find a real `lux`"
+    );
+    assert!(
+        !has_lux_token("flux and luxury"),
+        "negative control: substrings are not tokens"
+    );
     assert!(
         !has_lux_token(README),
         "Q-20: `lux` must not appear as a token anywhere in the README"

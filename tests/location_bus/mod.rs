@@ -37,8 +37,8 @@
 
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
@@ -49,11 +49,10 @@ use std::time::Duration as StdDuration;
 // step with what they actually use. This list is therefore exactly what the harness's OWN bodies
 // reference, no more.
 use meredian::location::{
-    Acquired, BackoffSchedule, CLIENT_INTERFACE, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome,
-    ServeSeams, Fix, default_gate_config, forward_updates, pump, read_location, serve_with,
+    Acquired, BackoffSchedule, CLIENT_INTERFACE, Fix, PATH_QUEUE_CAPACITY, PUMP_POLL, ServeOutcome,
+    ServeSeams, default_gate_config, forward_updates, pump, read_location, serve_with,
 };
 use zbus::zvariant::OwnedObjectPath;
-
 
 /// The client object path `GetClient` hands out.
 pub const CLIENT_PATH: &str = "/org/freedesktop/GeoClue2/Client";
@@ -140,9 +139,13 @@ impl PrivateBus {
         // EXACTLY ONE LINE, on fd 1. The read is bounded because the daemon writes its address before
         // it begins serving.
         let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
+        std::io::BufReader::new(child.stdout.take().expect("stdout was piped"))
+            .read_line(&mut line)?;
 
-        Ok(Self { child, address: line.trim().to_string() })
+        Ok(Self {
+            child,
+            address: line.trim().to_string(),
+        })
     }
 
     /// The bus's own address, so an including target can point a PRODUCTION connection at
@@ -170,7 +173,10 @@ impl Drop for PrivateBus {
 /// 🔴 THE MISSING-DAEMON GUARD. Returns `None` (and says so) when there is no `dbus-daemon`, so the
 /// suite **SKIPS** rather than fails on a host without one.
 pub fn private_bus(test: &str) -> Option<PrivateBus> {
-    let probe = Command::new("sh").args(["-c", "command -v dbus-daemon"]).output().ok()?;
+    let probe = Command::new("sh")
+        .args(["-c", "command -v dbus-daemon"])
+        .output()
+        .ok()?;
     if !probe.status.success() {
         eprintln!(
             "SKIP {test}: no `dbus-daemon` on PATH, so there is no private bus to serve the fake on. \
@@ -181,7 +187,9 @@ pub fn private_bus(test: &str) -> Option<PrivateBus> {
     match PrivateBus::start() {
         Ok(bus) => Some(bus),
         Err(e) => {
-            eprintln!("SKIP {test}: could not start `dbus-daemon` ({e}). Missing tool, not a failure.");
+            eprintln!(
+                "SKIP {test}: could not start `dbus-daemon` ({e}). Missing tool, not a failure."
+            );
             None
         }
     }
@@ -224,7 +232,10 @@ pub struct Sets(Arc<Mutex<Vec<(String, String)>>>);
 
 impl Sets {
     pub fn push(&self, property: &str, value: impl std::fmt::Display) {
-        self.0.lock().expect("unpoisoned").push((property.to_owned(), value.to_string()));
+        self.0
+            .lock()
+            .expect("unpoisoned")
+            .push((property.to_owned(), value.to_string()));
     }
 
     pub fn snapshot(&self) -> Vec<(String, String)> {
@@ -324,7 +335,8 @@ impl FakeClient {
     /// yet" — LOCATION-3's distinction from every other state.
     #[zbus(property)]
     pub fn location(&self) -> zbus::fdo::Result<OwnedObjectPath> {
-        Ok(OwnedObjectPath::try_from(self.location.as_str()).expect("location holds a literal path"))
+        Ok(OwnedObjectPath::try_from(self.location.as_str())
+            .expect("location holds a literal path"))
     }
 
     #[zbus(property)]
@@ -473,7 +485,11 @@ pub fn location_from(fix: Fix, reads: Arc<AtomicUsize>) -> FakeLocation {
     }
 }
 
-pub fn fake_client(sets: Sets, starts: Arc<AtomicUsize>, deny_until: Arc<AtomicUsize>) -> FakeClient {
+pub fn fake_client(
+    sets: Sets,
+    starts: Arc<AtomicUsize>,
+    deny_until: Arc<AtomicUsize>,
+) -> FakeClient {
     FakeClient {
         desktop_id: String::new(),
         requested_accuracy_level: 0,
@@ -564,7 +580,9 @@ impl Fixture {
                 .expect("the alt Location registers");
         }
 
-        let service = builder.build().expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
+        let service = builder
+            .build()
+            .expect("the fake owns org.freedesktop.GeoClue2 on the private bus");
         Some(Self {
             _service: service,
             address: bus.address.clone(),
@@ -737,7 +755,12 @@ pub fn serve_in_background(
             default_gate_config(),
             stop_rx,
             factory,
-            ServeSeams { schedule, first_fix_timeout, log: &sink, cache_path: &cache_path },
+            ServeSeams {
+                schedule,
+                first_fix_timeout,
+                log: &sink,
+                cache_path: &cache_path,
+            },
         );
         let _ = done_tx.send(outcome);
     });

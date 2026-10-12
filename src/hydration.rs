@@ -45,9 +45,9 @@
 //! count over that file — and this file does not touch it.
 
 use crate::backend::{AdapterError, CtmBackend, ProbeResult};
-use crate::core::engine::{Engine, Input, TimeSample};
 use crate::core::CoreConfig;
 use crate::core::engine::Notice;
+use crate::core::engine::{Engine, Input, TimeSample};
 use crate::reconcile::Reconciler;
 
 // Six named constants, not six bare integers at the call sites: a named constant is greppable and a
@@ -64,8 +64,14 @@ pub const STEP_TIMER: u8 = 6;
 /// ⚠️ Deliberately NOT named `STEP_LABELS`: the count that pins the six named step constants searches
 /// the `STEP_` prefix, and a seventh `pub const` carrying it would make that count read 7 on correct
 /// code. The same trap as `src/lib.rs`'s module count, one level down.
-pub const HYDRATION_LABELS: [&str; 6] =
-    ["config", "probe", "outputs", "identity-apply", "schedule", "first-timer"];
+pub const HYDRATION_LABELS: [&str; 6] = [
+    "config",
+    "probe",
+    "outputs",
+    "identity-apply",
+    "schedule",
+    "first-timer",
+];
 
 /// One hydration step, as it happened.
 ///
@@ -114,10 +120,16 @@ impl std::fmt::Display for HydrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RefusedNested { ancestor } => {
-                write!(f, "refused to run inside `{ancestor}`; meredian will not tint a nested session")
+                write!(
+                    f,
+                    "refused to run inside `{ancestor}`; meredian will not tint a nested session"
+                )
             }
             Self::NoCapability { detail } => {
-                write!(f, "this compositor exposes no usable colour surface ({detail})")
+                write!(
+                    f,
+                    "this compositor exposes no usable colour surface ({detail})"
+                )
             }
             Self::Backend(e) => write!(f, "{e}"),
         }
@@ -184,13 +196,23 @@ pub fn hydrate(
     //    Read out of `cfg` BEFORE it is moved into the engine below.
     let mode = format!("{:?}", cfg.schedule.mode);
     let fade_secs = cfg.fade.duration_secs;
-    sink.step(STEP_CONFIG, HYDRATION_LABELS[0], format!("mode={mode} fade={fade_secs}s"));
+    sink.step(
+        STEP_CONFIG,
+        HYDRATION_LABELS[0],
+        format!("mode={mode} fade={fade_secs}s"),
+    );
 
     // 2. PROBE. The BARE trait method, deliberately not the graded probe. See the module doc.
     let probed = backend.probe();
-    sink.step(STEP_PROBE, HYDRATION_LABELS[1], format!("result={:?}", probed));
+    sink.step(
+        STEP_PROBE,
+        HYDRATION_LABELS[1],
+        format!("result={:?}", probed),
+    );
     if matches!(probed, ProbeResult::Absent) {
-        return Err(HydrationError::NoCapability { detail: "no CTM surface".into() });
+        return Err(HydrationError::NoCapability {
+            detail: "no CTM surface".into(),
+        });
     }
 
     // 3. OUTPUTS. One read of the adapter's output list.
@@ -202,7 +224,11 @@ pub fn hydrate(
     // list is populated before the first probe. Adding a pump would mean either widening the trait or
     // a cfg-paired inherent-method dance, for no behavioural gain.
     let outputs = backend.outputs().to_vec();
-    sink.step(STEP_OUTPUTS, HYDRATION_LABELS[2], format!("count={}", outputs.len()));
+    sink.step(
+        STEP_OUTPUTS,
+        HYDRATION_LABELS[2],
+        format!("count={}", outputs.len()),
+    );
 
     // 4/5/6. ONE call. Core recomputes the schedule, emits the explicit identity frame, and returns
     //       the first transition timer together; this function SEQUENCES the reporting around it.
@@ -217,23 +243,32 @@ pub fn hydrate(
     //    BUG in core, not a normal outcome: the startup arm assigns it unconditionally.
     //
     //    ONE reconciler is built here and MOVED into `Hydrated` below.
-    let identity = out.frame.ok_or_else(|| HydrationError::Backend(
-        AdapterError::Unavailable {
+    let identity = out.frame.ok_or_else(|| {
+        HydrationError::Backend(AdapterError::Unavailable {
             detail: "core returned no startup frame; the identity apply is unconditional".into(),
-        },
-    ))?;
+        })
+    })?;
     // ⚠️ Assert the claim the requirement makes, not just that a frame arrived. `assert_eq!` and not
     // the debug-only form: this is a correctness claim, and a check that compiles out of the shipped
     // binary is a check that cannot fail in production. `0.0` is exactly representable, so comparing
     // an `f64` for equality is sound here.
-    assert_eq!(identity.progress, 0.0, "the startup frame must report progress 0.0");
+    assert_eq!(
+        identity.progress, 0.0,
+        "the startup frame must report progress 0.0"
+    );
     let mut reconciler = Reconciler::s24_8();
     // 06-06: hydration has NO selection, and passing the full live list keeps it the
     // all-selected case rather than a special one (for an identity frame the complement rule
     // would write the same payloads anyway, but one rule beats two).
     let all: Vec<u32> = outputs.iter().map(|o| o.registry_name).collect();
-    let committed = reconciler.reconcile(backend, &identity, &all).map_err(HydrationError::Backend)?;
-    sink.step(STEP_IDENTITY, HYDRATION_LABELS[3], format!("outputs={} committed={}", outputs.len(), committed));
+    let committed = reconciler
+        .reconcile(backend, &identity, &all)
+        .map_err(HydrationError::Backend)?;
+    sink.step(
+        STEP_IDENTITY,
+        HYDRATION_LABELS[3],
+        format!("outputs={} committed={}", outputs.len(), committed),
+    );
 
     // 5. SCHEDULE. Read back out of the engine rather than recomputed: the engine owns the schedule and
     //    a second computation here would be a second source of truth.
@@ -241,7 +276,10 @@ pub fn hydrate(
     sink.step(
         STEP_SCHEDULE,
         HYDRATION_LABELS[4],
-        format!("phase={:?} kind={:?}", snap.schedule.phase, snap.schedule.kind),
+        format!(
+            "phase={:?} kind={:?}",
+            snap.schedule.phase, snap.schedule.kind
+        ),
     );
 
     // 6. FIRST TIMER. Reported from the SAME `Output` as the frame, because it came from the same call.

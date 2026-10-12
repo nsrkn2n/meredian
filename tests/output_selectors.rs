@@ -26,9 +26,7 @@ use meredian::config::SelectionSet;
 use meredian::core::engine::{Engine, Frame};
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{self, AppState};
-use meredian::outputs::{
-    resolve_set, OutputWarning, Resolution, WarningTarget,
-};
+use meredian::outputs::{OutputWarning, Resolution, WarningTarget, resolve_set};
 
 // ---------------------------------------------------------------------------
 // A backend the test can swap in, so the topology changes under a live AppState
@@ -50,7 +48,11 @@ struct StubBackend {
 impl StubBackend {
     fn new(outputs: Vec<OutputInfo>) -> Self {
         let (events_tx, events_rx) = channel();
-        Self { outputs, events_tx, events_rx: Some(events_rx) }
+        Self {
+            outputs,
+            events_tx,
+            events_rx: Some(events_rx),
+        }
     }
 }
 
@@ -86,8 +88,16 @@ impl CtmBackend for StubBackend {
 
 fn core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -97,7 +107,11 @@ fn core_config() -> CoreConfig {
 }
 
 fn state_with(outputs: Vec<OutputInfo>) -> AppState {
-    AppState::new(Engine::new(core_config()), Box::new(StubBackend::new(outputs)), chrono::Duration::seconds(1800))
+    AppState::new(
+        Engine::new(core_config()),
+        Box::new(StubBackend::new(outputs)),
+        chrono::Duration::seconds(1800),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -158,7 +172,10 @@ fn names(set: &meredian::outputs::ResolvedSet) -> Vec<u32> {
 fn an_empty_include_is_every_output_and_the_default_comes_from_config() {
     // The default the DAEMON starts with when no config file supplies a selection.
     let default_set = SelectionSet::all();
-    assert!(default_set.is_all(), "`SelectionSet::all()` is the empty include");
+    assert!(
+        default_set.is_all(),
+        "`SelectionSet::all()` is the empty include"
+    );
 
     for doc in ["", "[outputs]\n", "[outputs]\ninclude = []\n"] {
         let loaded = meredian::config::parse_str_full(doc, std::path::Path::new("<test>"))
@@ -174,8 +191,15 @@ fn an_empty_include_is_every_output_and_the_default_comes_from_config() {
             &mut warning,
             WarningTarget::Startup,
         );
-        assert_eq!(names(&set), vec![2, 3, 4], "{doc:?} must resolve to every live output");
-        assert!(!set.fell_back_to_all, "an empty include is the default, not a failure");
+        assert_eq!(
+            names(&set),
+            vec![2, 3, 4],
+            "{doc:?} must resolve to every live output"
+        );
+        assert!(
+            !set.fell_back_to_all,
+            "an empty include is the default, not a failure"
+        );
         assert!(!warning.is_active(), "and it is quiet — nothing went wrong");
     }
 }
@@ -193,8 +217,14 @@ fn an_exclude_subtracts_from_an_all_selection() {
     );
     assert_eq!(names(&set), vec![2, 4], "every output but the excluded one");
     assert!(!set.fell_back_to_all);
-    assert!(set.unmatched.is_empty(), "an exclude that matched is not unmatched");
-    assert!(!warning.is_active(), "subtracting a named output is not a failure");
+    assert!(
+        set.unmatched.is_empty(),
+        "an exclude that matched is not unmatched"
+    );
+    assert!(
+        !warning.is_active(),
+        "subtracting a named output is not a failure"
+    );
 
     // By DESCRIPTION, which is how a mirrored pair is unavoidably named.
     let set = resolve_set(
@@ -252,9 +282,16 @@ fn duplicates_dedupe_and_the_order_is_independent_of_the_users_order() {
         &mut warning,
         WarningTarget::Startup,
     );
-    assert_eq!(names(&forward), vec![2, 4], "ascending registry name, the adapter's own order");
+    assert_eq!(
+        names(&forward),
+        vec![2, 4],
+        "ascending registry name, the adapter's own order"
+    );
     assert_eq!(names(&reversed), vec![2, 4], "not the order the user wrote");
-    assert_eq!(forward.outputs, reversed.outputs, "identical vectors, not merely equal as sets");
+    assert_eq!(
+        forward.outputs, reversed.outputs,
+        "identical vectors, not merely equal as sets"
+    );
 
     // Two names for ONE monitor — a name and its description — are one output, not two.
     let mut warning = OutputWarning::new();
@@ -287,7 +324,10 @@ fn two_runs_on_the_same_topology_produce_identical_sets() {
         &mut warning,
         WarningTarget::Startup,
     );
-    assert_eq!(first, second, "a pure function of the selection and the topology");
+    assert_eq!(
+        first, second,
+        "a pure function of the selection and the topology"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +361,10 @@ fn an_unknown_name_warns_and_falls_back_to_every_output_exactly_once() {
     );
     assert_eq!(names(&again), vec![2, 3, 4]);
     assert!(again.fell_back_to_all);
-    assert!(warning.is_active(), "still latched on the same selector and topology");
+    assert!(
+        warning.is_active(),
+        "still latched on the same selector and topology"
+    );
 
     // A topology change IS a new event — that is D2, and it is why the set carries the count.
     let smaller = &outputs[..2];
@@ -331,8 +374,15 @@ fn an_unknown_name_warns_and_falls_back_to_every_output_exactly_once() {
         &mut warning,
         WarningTarget::ResolvedSetChanged,
     );
-    assert_eq!(names(&refired), vec![2, 3], "the fallback follows the live set");
-    assert!(warning.is_active(), "and it said so again, because the set changed");
+    assert_eq!(
+        names(&refired),
+        vec![2, 3],
+        "the fallback follows the live set"
+    );
+    assert!(
+        warning.is_active(),
+        "and it said so again, because the set changed"
+    );
 }
 
 /// A partial hit is not a fallback. Two names, one wrong: the hit is kept, the miss is named, and
@@ -366,7 +416,10 @@ fn an_exclude_that_removes_everything_falls_back_to_all_with_a_warning() {
     );
     assert_eq!(names(&set), vec![2, 3, 4]);
     assert!(set.fell_back_to_all);
-    assert!(warning.is_active(), "the set emptied out, so this must say so");
+    assert!(
+        warning.is_active(),
+        "the set emptied out, so this must say so"
+    );
 }
 
 /// An empty topology is not a fallback: there is nothing to fall back TO, and a host with no
@@ -374,16 +427,30 @@ fn an_exclude_that_removes_everything_falls_back_to_all_with_a_warning() {
 #[test]
 fn an_empty_output_list_is_not_a_fallback() {
     let mut warning = OutputWarning::new();
-    let set = resolve_set(&selection(&[], &[]), &[], &mut warning, WarningTarget::Startup);
+    let set = resolve_set(
+        &selection(&[], &[]),
+        &[],
+        &mut warning,
+        WarningTarget::Startup,
+    );
     assert!(set.outputs.is_empty());
     assert!(!set.fell_back_to_all);
     assert!(!warning.is_active());
 
     let mut warning = OutputWarning::new();
-    let set = resolve_set(&selection(&["DP-1"], &[]), &[], &mut warning, WarningTarget::Startup);
+    let set = resolve_set(
+        &selection(&["DP-1"], &[]),
+        &[],
+        &mut warning,
+        WarningTarget::Startup,
+    );
     assert!(set.outputs.is_empty());
     assert!(!set.fell_back_to_all);
-    assert_eq!(set.unmatched, vec!["DP-1".to_string()], "the miss is still recorded");
+    assert_eq!(
+        set.unmatched,
+        vec!["DP-1".to_string()],
+        "the miss is still recorded"
+    );
     assert!(!warning.is_active());
 }
 
@@ -409,7 +476,10 @@ fn a_description_match_and_an_index_match_report_their_own_resolution() {
         WarningTarget::Startup,
     );
     assert_eq!(names(&by_description), vec![2]);
-    assert_eq!(by_description.outputs[0].resolution, Resolution::ByDescription);
+    assert_eq!(
+        by_description.outputs[0].resolution,
+        Resolution::ByDescription
+    );
 
     let mut warning = OutputWarning::new();
     let by_index = resolve_set(
@@ -432,7 +502,10 @@ fn a_description_match_and_an_index_match_report_their_own_resolution() {
         WarningTarget::Startup,
     );
     assert!(
-        fallback.outputs.iter().all(|o| o.resolution == Resolution::All),
+        fallback
+            .outputs
+            .iter()
+            .all(|o| o.resolution == Resolution::All),
         "the fallback outputs were not selected by any step: {:?}",
         fallback.outputs
     );
@@ -454,7 +527,11 @@ fn a_mirrored_pair_sharing_a_description_is_two_distinct_outputs() {
         &mut warning,
         WarningTarget::Startup,
     );
-    assert_eq!(names(&one), vec![8], "a name selects exactly its own output");
+    assert_eq!(
+        names(&one),
+        vec![8],
+        "a name selects exactly its own output"
+    );
     let mut warning = OutputWarning::new();
     let by_description = resolve_set(
         &selection(&["Dell U2723QE 27\""], &[]),
@@ -475,7 +552,11 @@ fn a_mirrored_pair_sharing_a_description_is_two_distinct_outputs() {
         &mut warning,
         WarningTarget::Startup,
     );
-    assert_eq!(names(&both), vec![8, 9], "two names, two monitors, in ascending order");
+    assert_eq!(
+        names(&both),
+        vec![8, 9],
+        "two names, two monitors, in ascending order"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -544,7 +625,11 @@ fn the_docs_state_the_empty_include_rule_in_words_a_user_can_check() {
             &mut warning,
             WarningTarget::Startup,
         );
-        assert_eq!(names(&set), vec![2, 3, 4], "{doc:?} must resolve to every live output");
+        assert_eq!(
+            names(&set),
+            vec![2, 3, 4],
+            "{doc:?} must resolve to every live output"
+        );
         assert!(!set.fell_back_to_all);
         assert!(!warning.is_active());
     }
@@ -563,7 +648,10 @@ fn the_docs_state_the_empty_include_rule_in_words_a_user_can_check() {
         vec![3, 4],
         "`exclude` on its own means everything except that one — not everything"
     );
-    assert!(!minus_one.fell_back_to_all, "subtracting one output is not a fallback");
+    assert!(
+        !minus_one.fell_back_to_all,
+        "subtracting one output is not a fallback"
+    );
 
     // …and the unknown-name half of the sentence, so the two documented rules are both true here
     // rather than one being asserted and the other merely claimed.
@@ -576,7 +664,10 @@ fn the_docs_state_the_empty_include_rule_in_words_a_user_can_check() {
     );
     assert_eq!(names(&set), vec![2, 3, 4]);
     assert!(set.fell_back_to_all);
-    assert!(warning.is_active(), "the documented warning must actually fire");
+    assert!(
+        warning.is_active(),
+        "the documented warning must actually fire"
+    );
 }
 
 /// The same claim, witnessed through the REAL BINARY: `meredian check-config` prints the
@@ -613,8 +704,11 @@ fn check_config_reports_the_empty_include_rule_on_stdout() {
 
     // …and a named selection reports what it parsed, so the report is not a constant string.
     let named = dir.path().join("named.toml");
-    std::fs::write(&named, "[outputs]\ninclude = [\"eDP-1\", \"DP-1\"]\nexclude = [\"HDMI-A-1\"]\n")
-        .expect("write config");
+    std::fs::write(
+        &named,
+        "[outputs]\ninclude = [\"eDP-1\", \"DP-1\"]\nexclude = [\"HDMI-A-1\"]\n",
+    )
+    .expect("write config");
     let out = Command::new(env!("CARGO_BIN_EXE_meredian"))
         .arg("check-config")
         .arg(&named)
@@ -631,7 +725,6 @@ fn check_config_reports_the_empty_include_rule_on_stdout() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // The wiring: the selection reaches the daemon, and a topology change re-resolves it
 // ---------------------------------------------------------------------------
@@ -645,7 +738,10 @@ fn check_config_reports_the_empty_include_rule_on_stdout() {
 fn the_selection_reaches_the_daemon_as_a_plain_value() {
     let state = state_with(three_live_outputs());
     // The default `new()` seeded: an empty include, every output, nothing wrong.
-    assert!(state.output_selection.is_all(), "`AppState::new` seeds the default");
+    assert!(
+        state.output_selection.is_all(),
+        "`AppState::new` seeds the default"
+    );
     assert_eq!(state.resolved_outputs.outputs.len(), 3);
     assert!(!state.resolved_outputs.fell_back_to_all);
     assert!(!state.output_warning.is_active());
@@ -658,9 +754,15 @@ fn the_selection_reaches_the_daemon_as_a_plain_value() {
         "the selection must be resolved BEFORE the loop dispatches anything"
     );
     assert_eq!(state.resolved_outputs.outputs[0].registry_name, 3);
-    assert_eq!(state.resolved_outputs.outputs[0].resolution, Resolution::ByName);
+    assert_eq!(
+        state.resolved_outputs.outputs[0].resolution,
+        Resolution::ByName
+    );
     assert_eq!(state.output_selection.include, vec!["HDMI-A-1".to_string()]);
-    assert!(!state.output_warning.is_active(), "a name that resolves warns about nothing");
+    assert!(
+        !state.output_warning.is_active(),
+        "a name that resolves warns about nothing"
+    );
 }
 
 /// 🔴 **A HOTPLUG RE-RESOLVES RATHER THAN KEEPING A STALE SET.** The selected monitor leaves, so the
@@ -669,7 +771,8 @@ fn the_selection_reaches_the_daemon_as_a_plain_value() {
 /// difference between a hotplugged-in monitor being tinted and being left neutral.
 #[test]
 fn a_topology_change_re_resolves_the_selection_instead_of_keeping_a_stale_set() {
-    let mut state = state_with(three_live_outputs()).with_output_selection(selection(&["DP-1"], &[]));
+    let mut state =
+        state_with(three_live_outputs()).with_output_selection(selection(&["DP-1"], &[]));
     assert_eq!(state.resolved_outputs.outputs.len(), 1, "DP-1 is selected");
     assert!(!state.resolved_outputs.fell_back_to_all);
     assert!(!state.output_warning.is_active());
@@ -705,26 +808,42 @@ fn a_topology_change_re_resolves_the_selection_instead_of_keeping_a_stale_set() 
 /// clock read, so this is a pure re-resolution driven by the live list.
 #[test]
 fn tick_re_resolves_when_the_topology_changes_under_it() {
-    let mut state = state_with(three_live_outputs()).with_output_selection(selection(&["DP-1"], &[]));
+    let mut state =
+        state_with(three_live_outputs()).with_output_selection(selection(&["DP-1"], &[]));
     let sample = meredian::daemon::sample_now(state.engine.snapshot().offset);
     // No change yet, so nothing re-resolves and nothing warns.
     let outcome = daemon::tick(&mut state, sample);
     assert!(outcome.committed.is_ok());
     assert_eq!(state.resolved_outputs.outputs.len(), 1, "still just DP-1");
     assert!(!state.output_warning.is_active());
-    assert!(!state.outputs_changed(), "and the guard sees the sets as equal");
+    assert!(
+        !state.outputs_changed(),
+        "and the guard sees the sets as equal"
+    );
 
     // A second monitor appears. The selection still names DP-1, which survives, so the answer is
     // unchanged — but the live set moved, so `outputs_changed` is true and `tick` re-resolves.
     state.backend = Box::new(StubBackend::new({
         let mut outputs = three_live_outputs();
-        outputs.push(output(5, "DP-2", "Dell U2723QE 27\"", SelectorQuality::Stable));
+        outputs.push(output(
+            5,
+            "DP-2",
+            "Dell U2723QE 27\"",
+            SelectorQuality::Stable,
+        ));
         outputs
     }));
     let outcome = daemon::tick(&mut state, sample);
     assert!(outcome.committed.is_ok());
-    assert_eq!(state.resolved_outputs.outputs.len(), 1, "DP-1 is still the selected one");
-    assert!(!state.resolved_outputs.fell_back_to_all, "and it still resolves, so no fallback");
+    assert_eq!(
+        state.resolved_outputs.outputs.len(),
+        1,
+        "DP-1 is still the selected one"
+    );
+    assert!(
+        !state.resolved_outputs.fell_back_to_all,
+        "and it still resolves, so no fallback"
+    );
     assert!(
         !state.output_warning.is_active(),
         "a new monitor arriving must not warn when the selection still resolves"
@@ -745,14 +864,28 @@ fn a_newly_plugged_named_monitor_joins_the_resolved_set_on_the_next_tick() {
 
     state.backend = Box::new(StubBackend::new({
         let mut outputs = three_live_outputs();
-        outputs.push(output(5, "DP-2", "Dell U2723QE 27\"", SelectorQuality::Stable));
+        outputs.push(output(
+            5,
+            "DP-2",
+            "Dell U2723QE 27\"",
+            SelectorQuality::Stable,
+        ));
         outputs
     }));
     let sample = meredian::daemon::sample_now(state.engine.snapshot().offset);
     let outcome = daemon::tick(&mut state, sample);
     assert!(outcome.committed.is_ok());
-    let names: Vec<u32> = state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
-    assert_eq!(names, vec![4, 5], "DP-2 is now live and now selected, ascending");
+    let names: Vec<u32> = state
+        .resolved_outputs
+        .outputs
+        .iter()
+        .map(|o| o.registry_name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![4, 5],
+        "DP-2 is now live and now selected, ascending"
+    );
     assert!(!state.resolved_outputs.fell_back_to_all);
     assert!(!state.output_warning.is_active());
 }
@@ -770,7 +903,10 @@ fn the_default_selection_is_every_output_and_is_quiet() {
     }
     assert_eq!(state.resolved_outputs.outputs.len(), 3);
     assert!(!state.resolved_outputs.fell_back_to_all);
-    assert!(!state.output_warning.is_active(), "nothing went wrong, so nothing is said");
+    assert!(
+        !state.output_warning.is_active(),
+        "nothing went wrong, so nothing is said"
+    );
 }
 
 /// 🔴 **THE CONSTRUCTOR RESOLVES, AND THIS TEST IS WHY THAT IS TRUE RATHER THAN MERELY COMMENTED.**

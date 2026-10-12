@@ -43,10 +43,11 @@ use meredian::adapters::fake::FakeBackend;
 use meredian::control::{self, ControlDispatch, Verb};
 use meredian::core::engine::{Engine, TimeSample};
 use meredian::core::fade::FadeState;
-use meredian::daemon::CoreMsg;
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
+use meredian::daemon::CoreMsg;
 use meredian::daemon::{
-    self, start_secondary_thread, AppState, ControlPlane, Reply, SECONDARY_THREAD_NAME, REPLY_TIMEOUT,
+    self, AppState, ControlPlane, REPLY_TIMEOUT, Reply, SECONDARY_THREAD_NAME,
+    start_secondary_thread,
 };
 
 fn offset() -> FixedOffset {
@@ -55,8 +56,16 @@ fn offset() -> FixedOffset {
 
 fn core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -66,11 +75,17 @@ fn core_config() -> CoreConfig {
 }
 
 fn anchor_utc() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn sample() -> TimeSample {
-    TimeSample { utc_now: anchor_utc(), offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: anchor_utc(),
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 /// The same anchor, `by` later on the civil timeline.
@@ -80,7 +95,11 @@ fn sample() -> TimeSample {
 /// substitute: it constructs the same struct every other sample here constructs, so the fade
 /// machine cannot tell it from a real one.
 fn sample_after(by: Duration) -> TimeSample {
-    TimeSample { utc_now: anchor_utc() + by, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: anchor_utc() + by,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 /// A REAL loop, minus the `EventLoop`.
@@ -89,7 +108,10 @@ fn sample_after(by: Duration) -> TimeSample {
 /// loop calls, then hands back the `override_state` it actually ended with so the test can prove
 /// the reply and the state AGREE — a reply that disagreed with the state would mean the client
 /// reports a transition the loop never performed.
-fn spawn_loop() -> (ChannelSender<CoreMsg>, std::thread::JoinHandle<control::Override>) {
+fn spawn_loop() -> (
+    ChannelSender<CoreMsg>,
+    std::thread::JoinHandle<control::Override>,
+) {
     let (tx, rx) = cchan::channel::<CoreMsg>();
     let handle = std::thread::spawn(move || {
         let mut state = AppState::new(
@@ -135,12 +157,11 @@ fn thread_two_is_named_and_stops_when_its_sender_drops() {
     // the body must notice and return. A body that ignored that error would spin forever
     // and `join` below would hang instead of returning.
     drop(stop_sender);
-    handle
-        .join()
-        .expect("🔴 thread 2 must return when its stop sender drops; a join that never \
-                 returns here is the shutdown deadlock this test exists to prevent");
+    handle.join().expect(
+        "🔴 thread 2 must return when its stop sender drops; a join that never \
+                 returns here is the shutdown deadlock this test exists to prevent",
+    );
 }
-
 
 /// 🔴 THE ROUND TRIP, THROUGH THE REAL LOOP AND THE REAL `handle_core_msg`.
 ///
@@ -166,7 +187,10 @@ fn a_call_posted_mid_tick_is_answered_from_the_loop_side() {
         control::Override::None,
         "`on` must clear ANY ephemeral override, so `on` from `OffForNow` lands on None"
     );
-    assert!(enabled, "`on` must report enabled, or the client's exit code lies about the toggle");
+    assert!(
+        enabled,
+        "`on` must report enabled, or the client's exit code lies about the toggle"
+    );
 
     // 🔴 A SECOND CALL, CHOSEN SO IT COULD NOT PASS IF `dispatch` DID THE WORK ITSELF.
     //
@@ -182,16 +206,19 @@ fn a_call_posted_mid_tick_is_answered_from_the_loop_side() {
     // of whether the LOOP performed the transition.
     let (off_tx, off_rx) = oneshot();
     plane.dispatch(Verb::Off, None, off_tx);
-    let (off_state, off_enabled, _t, _transitioning) = off_rx
-        .recv_timeout(patience())
-        .expect("🔴 the loop never answered an `off`, so a second keybind press would hang the client");
+    let (off_state, off_enabled, _t, _transitioning) = off_rx.recv_timeout(patience()).expect(
+        "🔴 the loop never answered an `off`, so a second keybind press would hang the client",
+    );
     assert_eq!(
         off_state,
         control::Override::OffForNow,
         "`off` from a clean state is `off-for-now`, never `disabled` — a disabled dim is the user \
          saying no, not 'not right now'"
     );
-    assert!(off_enabled, "`off` reports enabled, so the client can print a truthful exit code");
+    assert!(
+        off_enabled,
+        "`off` reports enabled, so the client can print a truthful exit code"
+    );
 
     drop(plane);
     drop(tx);
@@ -273,7 +300,9 @@ fn the_reply_resolves_under_one_millisecond() {
         median < StdDuration::from_millis(1),
         "🔴 CONTROL-4: the median oneshot reply took {median:?} over {SAMPLES} samples, which is \
          not under a millisecond. min {:?}  p95 {:?}  max {:?}",
-        samples[0], p95, max
+        samples[0],
+        p95,
+        max
     );
 
     drop(plane);
@@ -296,20 +325,28 @@ fn the_loop_is_not_blocked_while_a_call_is_in_flight() {
 
     // The call goes in first and is left UNREAD, so it is genuinely in flight when the second
     // message lands behind it.
-    tx.send(CoreMsg::SetOverride { verb: Verb::Toggle, arg: None, observed: sample(), reply: call_tx })
-        .expect("the loop's channel must accept the call");
+    tx.send(CoreMsg::SetOverride {
+        verb: Verb::Toggle,
+        arg: None,
+        observed: sample(),
+        reply: call_tx,
+    })
+    .expect("the loop's channel must accept the call");
 
     tx.send(CoreMsg::Snapshot { reply: other_tx })
         .expect("the loop's channel must accept the unrelated message");
 
-    other_rx
-        .recv_timeout(patience())
-        .expect("🔴 CONTROL-4: an unrelated message sat unserviced behind a call in flight, so \
-                 the event loop WAS blocked by the call");
+    other_rx.recv_timeout(patience()).expect(
+        "🔴 CONTROL-4: an unrelated message sat unserviced behind a call in flight, so \
+                 the event loop WAS blocked by the call",
+    );
 
     // The call's own reply is checked too: both messages are answered, in order.
     assert!(
-        call_rx.recv_timeout(patience()).expect("the call itself must still be answered") == control::Override::Disabled,
+        call_rx
+            .recv_timeout(patience())
+            .expect("the call itself must still be answered")
+            == control::Override::Disabled,
         "🔴 the in-flight call's own reply is wrong"
     );
 
@@ -344,11 +381,18 @@ fn current_agrees_with_the_state_the_loop_authorised() {
         "🔴 `current()` drifted from what the loop authorised: a property read would report a \
          different state than the one `toggle` just applied"
     );
-    assert_ne!(after_off, control::Override::None, "`off` must not be a no-op");
+    assert_ne!(
+        after_off,
+        control::Override::None,
+        "`off` must not be a no-op"
+    );
 
     drop(plane);
     drop(tx);
-    assert_eq!(loop_thread.join().expect("the loop thread must not panic"), after_off);
+    assert_eq!(
+        loop_thread.join().expect("the loop thread must not panic"),
+        after_off
+    );
 }
 
 /// 🔴 The forbidden transition, asserted through the REAL loop rather than through `apply()` alone.
@@ -363,13 +407,20 @@ fn off_for_now_never_becomes_disabled_through_the_loop() {
 
     let (rtx, rrx) = oneshot();
     plane.dispatch(Verb::Off, None, rtx);
-    assert_eq!(rrx.recv_timeout(patience()).expect("the loop must answer").0, control::Override::OffForNow);
+    assert_eq!(
+        rrx.recv_timeout(patience())
+            .expect("the loop must answer")
+            .0,
+        control::Override::OffForNow
+    );
 
     // `off` while already off-for-now must stay off-for-now, NOT become Disabled.
     let (rtx2, rrx2) = oneshot();
     plane.dispatch(Verb::Off, None, rtx2);
     assert_eq!(
-        rrx2.recv_timeout(patience()).expect("the loop must answer").0,
+        rrx2.recv_timeout(patience())
+            .expect("the loop must answer")
+            .0,
         control::Override::OffForNow,
         "🔴 CONTROL-5: `off-for-now` became `disabled`. They are different states — one resumes the \
          schedule at the next transition, the other ignores the schedule entirely — so collapsing \
@@ -412,7 +463,6 @@ fn the_reply_channel_is_the_shared_oneshot_type() {
     takes_reply(tx);
 }
 
-
 /// 🔴 A MISSING SESSION BUS MUST NOT KILL THE DAEMON.
 ///
 /// The daemon's job is the schedule and the fade. A machine with no session bus must still dim on
@@ -435,7 +485,12 @@ fn a_missing_session_bus_is_not_fatal() {
     let previous = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     // SAFETY: single-threaded section around the set/remove pair, and the only other reader of
     // this variable in this test binary is `serve_control_plane` under test.
-    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/meredian-no-bus") };
+    unsafe {
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/meredian-no-bus",
+        )
+    };
     let outcome = daemon::serve_control_plane(tx, offset());
     unsafe {
         match previous {
@@ -451,7 +506,6 @@ fn a_missing_session_bus_is_not_fatal() {
          machine really does have a bus at that address."
     );
 }
-
 
 // ---------------------------------------------------------------------------
 // 04-06 — CONTROL-2's signal clause: the fade-boundary rule, PURE, no bus
@@ -549,7 +603,8 @@ fn the_fade_boundary_advances_at_the_set_override_pump_and_not_on_steady_ticks()
     // not, the very first real transition would be compared against a value the machine never
     // held and the first boundary would be a false positive.
     assert_eq!(
-        state.last_fade, FadeState::Idle,
+        state.last_fade,
+        FadeState::Idle,
         "🔴 a fresh state must seed `last_fade` from the engine's own derived fade state, or every \
          daemon's first fade reports a boundary that never crossed anything"
     );
@@ -559,16 +614,23 @@ fn the_fade_boundary_advances_at_the_set_override_pump_and_not_on_steady_ticks()
     let (rtx, rrx) = oneshot();
     daemon::handle_core_msg(
         &mut state,
-        CoreMsg::SetOverride { verb: Verb::Off, arg: None, observed: sample(), reply: rtx },
+        CoreMsg::SetOverride {
+            verb: Verb::Off,
+            arg: None,
+            observed: sample(),
+            reply: rtx,
+        },
     );
     assert_eq!(
-        rrx.recv_timeout(patience()).expect("the handler must answer"),
+        rrx.recv_timeout(patience())
+            .expect("the handler must answer"),
         control::Override::OffForNow,
         "the setup `off` must land on off-for-now"
     );
     let after_pump = state.last_fade;
     assert_eq!(
-        after_pump, FadeState::FadingOut,
+        after_pump,
+        FadeState::FadingOut,
         "🔴 the START boundary is only reachable through `handle_core_msg`, because that is where \
          `fade.retarget` runs. If `last_fade` is still `Idle` after the override was applied, the \
          START broadcast never happens — which is the 04-UAT test-11 defect in its new form."
@@ -651,7 +713,6 @@ fn the_boundary_rule_is_called_from_both_loop_thread_sites() {
     );
 }
 
-
 /// 🔴 P1: `AppState.override_state` has EXACTLY ONE WRITER, and a second would be a bug the
 /// other tests cannot see.///
 /// ⚠️ THE NEEDLE IS SCOPED TO `state.override_state = `, NOT the bare `override_state = `. The bare
@@ -690,7 +751,10 @@ fn exactly_one_writer_of_appstate_override() {
     // 🔴 THE PLANTED POSITIVE. Without it this test could pass because the needle matches nothing
     // at all — a zero-hit scan is indistinguishable from a correct one.
     let planted = daemon_rs.replacen(&needle, &format!("{needle}state.override_state = next;"), 1);
-    assert_ne!(planted, daemon_rs, "🔴 the planting failed, so this check proves nothing");
+    assert_ne!(
+        planted, daemon_rs,
+        "🔴 the planting failed, so this check proves nothing"
+    );
     let planted_hits = planted.matches(&needle).count();
     assert_eq!(
         planted_hits, 2,
@@ -698,7 +762,6 @@ fn exactly_one_writer_of_appstate_override() {
          ({planted_hits} vs the expected 2), so the single-writer assertion above is vacuous."
     );
 }
-
 
 /// 🔴 P2: SHUTDOWN CANNOT HANG, EVEN WITH A CALL IN FLIGHT.
 ///
@@ -752,11 +815,14 @@ fn shutdown_returns_even_while_a_call_is_in_flight() {
     done_rx.recv_timeout(patience()).expect(
         "🔴 LIFECYCLE: `join()` did not return after the stop sender was dropped, so the daemon \
          would hang on shutdown. `drop(stop)` must come BEFORE `join()` — joining a thread that is \
-         still waiting on its channel is a deadlock, not a slow shutdown."
+         still waiting on its channel is a deadlock, not a slow shutdown.",
     );
 
     assert!(
-        caller.join().expect("the caller thread must not panic").is_some(),
+        caller
+            .join()
+            .expect("the caller thread must not panic")
+            .is_some(),
         "🔴 the call that was in flight when shutdown was requested was never answered, so a \
          keybind press would see a D-Bus error instead of the transition it asked for"
     );

@@ -32,9 +32,7 @@
 //! is the same defect as the grep-counted assertion in a different costume. `strip_xml_comments` runs
 //! first, so a name must come from a real element to be counted.
 
-use meredian::control::{
-    apply, Override, Verb, STATUS_KEYS,
-};
+use meredian::control::{Override, STATUS_KEYS, Verb, apply};
 
 #[test]
 fn override_machine_is_a_pure_function_over_every_state_and_verb() {
@@ -132,7 +130,11 @@ fn the_forbidden_direction_is_refused() {
     // and make Toggle non-invertible in user terms. Asserted PRESENT and asserted REFUSED.
     let from = Override::OffForNow;
     let to = apply(from, Verb::Toggle, None);
-    assert_eq!(to, Override::None, "Toggle from OffForNow must resume, not disable");
+    assert_eq!(
+        to,
+        Override::None,
+        "Toggle from OffForNow must resume, not disable"
+    );
     assert_ne!(
         to,
         Override::Disabled,
@@ -238,7 +240,11 @@ fn a_positive_control_proves_the_matrix_scans_real_variants() {
     // A matrix test over an emptied or mis-sized `ALL` reports success. These assertions are what
     // make the matrix's own pass meaningful.
     assert_eq!(Override::ALL.len(), 3);
-    assert_eq!(Override::from_u(99), None, "an out-of-range wire value must not decode");
+    assert_eq!(
+        Override::from_u(99),
+        None,
+        "an out-of-range wire value must not decode"
+    );
     assert_eq!(
         Override::from_key("OFF-FOR-NOW"),
         None,
@@ -410,7 +416,10 @@ mod method_set {
     fn the_interface_is_named_from_the_one_constant() {
         let xml = introspected();
         assert!(
-            xml.contains(&format!("<interface name=\"{}\">", meredian::control::IFACE_NAME)),
+            xml.contains(&format!(
+                "<interface name=\"{}\">",
+                meredian::control::IFACE_NAME
+            )),
             "the interface must be named from IFACE_NAME so bus, server and client cannot disagree"
         );
     }

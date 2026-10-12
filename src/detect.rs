@@ -208,7 +208,9 @@ pub enum NestingVerdict {
     NotNested,
     /// A known compositor is in the ancestor chain. The name is carried because a refusal that
     /// cannot say which compositor nested is a refusal the user cannot act on.
-    Nested { ancestor: String },
+    Nested {
+        ancestor: String,
+    },
 }
 
 /// Everything that can go wrong in detection, and why.
@@ -219,7 +221,11 @@ pub enum DetectError {
     /// `rebuild` is `None` for a backend that has **no** Cargo feature at all (sway, wlroots),
     /// which is a different problem from "the feature exists and you did not enable it" and gets a
     /// different sentence.
-    NotCompiledIn { requested: String, available: Vec<&'static str>, rebuild: Option<&'static str> },
+    NotCompiledIn {
+        requested: String,
+        available: Vec<&'static str>,
+        rebuild: Option<&'static str>,
+    },
     /// BACKEND-13: refusing to run inside another compositor, because two CTMs multiply with no
     /// undo.
     Nested { ancestor: String },
@@ -233,8 +239,16 @@ pub enum DetectError {
 impl std::fmt::Display for DetectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotCompiledIn { requested, available, rebuild } => {
-                let avail = if available.is_empty() { "none".to_string() } else { available.join(", ") };
+            Self::NotCompiledIn {
+                requested,
+                available,
+                rebuild,
+            } => {
+                let avail = if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                };
                 write!(
                     f,
                     "requested backend `{requested}` was not compiled in; available compiled \
@@ -331,11 +345,20 @@ pub fn env_pass(env: &dyn Environment) -> EnvReport {
     let reported: Vec<(&'static str, Option<String>)> =
         REPORTED_VARS.iter().map(|k| (*k, env.var(k))).collect();
 
-    let decisive = env.var(HYPRLAND_SIGNATURE_VAR).map(|_| CompositorKind::Hyprland);
-    let hint = env.var("XDG_CURRENT_DESKTOP").and_then(|v| hint_from_desktop(&v));
+    let decisive = env
+        .var(HYPRLAND_SIGNATURE_VAR)
+        .map(|_| CompositorKind::Hyprland);
+    let hint = env
+        .var("XDG_CURRENT_DESKTOP")
+        .and_then(|v| hint_from_desktop(&v));
     let x11_only = env.var("DISPLAY").is_some() && env.var("WAYLAND_DISPLAY").is_none();
 
-    EnvReport { decisive, hint, reported, x11_only }
+    EnvReport {
+        decisive,
+        hint,
+        reported,
+        x11_only,
+    }
 }
 
 /// Turn an `XDG_CURRENT_DESKTOP` value into a **hint**.
@@ -354,10 +377,12 @@ pub fn hint_from_desktop(value: &str) -> Option<CompositorKind> {
         ("wlroots", CompositorKind::Wlroots),
     ];
     let lower = value.to_ascii_lowercase();
-    lower
-        .split([':', ';'])
-        .map(str::trim)
-        .find_map(|part| TABLE.iter().find(|(needle, _)| *needle == part).map(|(_, k)| *k))
+    lower.split([':', ';']).map(str::trim).find_map(|part| {
+        TABLE
+            .iter()
+            .find(|(needle, _)| *needle == part)
+            .map(|(_, k)| *k)
+    })
 }
 
 /// What pass 2 found.
@@ -396,7 +421,12 @@ pub fn names_pass(names: &dyn NameSource) -> NamesReport {
         },
         Err(e) => {
             let detail = e.to_string();
-            NamesReport { checked: false, detail: Some(detail), gnome_names: 0, total: 0 }
+            NamesReport {
+                checked: false,
+                detail: Some(detail),
+                gnome_names: 0,
+                total: 0,
+            }
         }
     }
 }
@@ -454,7 +484,11 @@ pub struct Detection {
 /// which is the case the probe's negative genuinely covers. The `Unavailable` arm is the same
 /// decision one step earlier, and the two are asserted side by side because an implementation that
 /// got one right and the other wrong would pass whichever test covered only the other.
-pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn SurfaceProbe) -> Detection {
+pub fn detect(
+    env: &dyn Environment,
+    names: &dyn NameSource,
+    probe: &dyn SurfaceProbe,
+) -> Detection {
     let e = env_pass(env);
     let n = names_pass(names);
     let p = probe.hyprland_surface();
@@ -469,10 +503,15 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
     if let Some(decisive) = e.decisive {
         evidence.push(format!("[env] decisive claim: {}", decisive.short_name()));
     } else {
-        evidence.push(format!("[env] no decisive claim ({HYPRLAND_SIGNATURE_VAR} absent)"));
+        evidence.push(format!(
+            "[env] no decisive claim ({HYPRLAND_SIGNATURE_VAR} absent)"
+        ));
     }
     if let Some(hint) = e.hint {
-        evidence.push(format!("[env] NON-DECISIVE hint from XDG_CURRENT_DESKTOP: {}", hint.short_name()));
+        evidence.push(format!(
+            "[env] NON-DECISIVE hint from XDG_CURRENT_DESKTOP: {}",
+            hint.short_name()
+        ));
     }
     if e.x11_only {
         evidence.push(
@@ -492,7 +531,8 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
         evidence.push(format!("[dbus] authoritative check unavailable: {why}"));
         notes.push(
             "the session bus name list could not be read, so detection ran without its \
-             authoritative step".to_string(),
+             authoritative step"
+                .to_string(),
         );
     }
 
@@ -605,7 +645,8 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
                 None => {
                     notes.push(
                         "no compositor could be confirmed: the read-only probe could not run and \
-                         the environment made no compositor-specific claim".to_string(),
+                         the environment made no compositor-specific claim"
+                            .to_string(),
                     );
                     (CompositorKind::Unknown, false)
                 }
@@ -613,7 +654,13 @@ pub fn detect(env: &dyn Environment, names: &dyn NameSource, probe: &dyn Surface
         }
     };
 
-    Detection { kind, hint: e.hint, authoritative, evidence, notes }
+    Detection {
+        kind,
+        hint: e.hint,
+        authoritative,
+        evidence,
+        notes,
+    }
 }
 
 /// Detect using the real environment, the real session bus and the real registry.
@@ -641,8 +688,11 @@ pub fn detect_here() -> Detection {
 /// "Documented and deterministic" is the requirement; clever is not. The order is also not arbitrary
 /// in effect: these are the compositors v0.1 can actually tint on, in the order the README names
 /// them.
-pub const AUTO_PRIORITY: &[CompositorKind] =
-    &[CompositorKind::Hyprland, CompositorKind::Gnome, CompositorKind::Kde];
+pub const AUTO_PRIORITY: &[CompositorKind] = &[
+    CompositorKind::Hyprland,
+    CompositorKind::Gnome,
+    CompositorKind::Kde,
+];
 
 /// Pick the highest-priority tint-capable backend in `compiled`, or `None` if the build contains
 /// none.
@@ -651,7 +701,10 @@ pub const AUTO_PRIORITY: &[CompositorKind] =
 /// default feature set exactly one backend is compiled, so `select(None)` alone could never exercise
 /// the "two or more compiled in" branch the requirement names.
 pub fn choose_auto(compiled: &[&str]) -> Option<CompositorKind> {
-    AUTO_PRIORITY.iter().copied().find(|kind| compiled.contains(&kind.short_name()))
+    AUTO_PRIORITY
+        .iter()
+        .copied()
+        .find(|kind| compiled.contains(&kind.short_name()))
 }
 
 /// A selected backend plus, for `auto`, why it was chosen.
@@ -696,7 +749,10 @@ pub fn select_with_note(requested: Option<CompositorKind>) -> Result<Selection, 
                 order.join(" > "),
                 compiled.join(", ")
             );
-            Ok(Selection { kind, note: Some(note) })
+            Ok(Selection {
+                kind,
+                note: Some(note),
+            })
         }
         None => Err(no_tint_capable_backend(&compiled)),
     }
@@ -711,7 +767,11 @@ pub fn no_tint_capable_backend(compiled: &[&'static str]) -> DetectError {
         reason: format!(
             "no tint-capable backend is compiled in (compiled: {}); nothing here can drive a \
              colour matrix",
-            if compiled.is_empty() { "none".to_string() } else { compiled.join(", ") }
+            if compiled.is_empty() {
+                "none".to_string()
+            } else {
+                compiled.join(", ")
+            }
         ),
     }
 }
@@ -797,7 +857,9 @@ impl<'a> NestingDetector<'a> {
 
         for ancestor in &chain {
             if is_known_compositor(ancestor) {
-                return NestingVerdict::Nested { ancestor: ancestor.clone() };
+                return NestingVerdict::Nested {
+                    ancestor: ancestor.clone(),
+                };
             }
         }
         NestingVerdict::NotNested
@@ -821,7 +883,9 @@ impl<'a> NestingDetector<'a> {
 /// `nesting_is_case_insensitive_on_comm`.
 pub fn is_known_compositor(comm: &str) -> bool {
     let lower = comm.trim().to_ascii_lowercase();
-    KNOWN_COMPOSITORS.iter().any(|k| k.to_ascii_lowercase() == lower)
+    KNOWN_COMPOSITORS
+        .iter()
+        .any(|k| k.to_ascii_lowercase() == lower)
 }
 
 /// The verdict over injected seams. See [`NestingDetector`] for why the environment is a parameter.
@@ -868,7 +932,9 @@ pub struct ProcTree;
 
 impl ProcessTree for ProcTree {
     fn ancestors(&self) -> Vec<String> {
-        walk_ancestors(std::process::id(), |pid| Some((read_comm(pid)?, read_ppid(pid)?)))
+        walk_ancestors(std::process::id(), |pid| {
+            Some((read_comm(pid)?, read_ppid(pid)?))
+        })
     }
 }
 
@@ -940,10 +1006,17 @@ pub struct BusctlNames;
 impl NameSource for BusctlNames {
     fn well_known_names(&self) -> Result<Vec<String>, DetectError> {
         let out = std::process::Command::new("busctl")
-            .args(["--user", "call", "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ListNames"])
+            .args([
+                "--user",
+                "call",
+                "org.freedesktop.DBus",
+                "/",
+                "org.freedesktop.DBus",
+                "ListNames",
+            ])
             .output()
-            .map_err(|e| {
-                DetectError::NamesUnavailable { detail: format!("cannot run busctl: {e}") }
+            .map_err(|e| DetectError::NamesUnavailable {
+                detail: format!("cannot run busctl: {e}"),
             })?;
 
         if !out.status.success() {
@@ -966,7 +1039,9 @@ impl NameSource for BusctlNames {
 /// names" and "the read cut off after 3", and a rule that keys on a name's presence would silently
 /// flip on the second one. Pinned by `names_pass_reports_a_truncated_name_list_as_unavailable`.
 pub fn parse_busctl_as_array(raw: &str) -> Result<Vec<String>, DetectError> {
-    let bad = |why: &str| DetectError::NamesUnavailable { detail: why.to_string() };
+    let bad = |why: &str| DetectError::NamesUnavailable {
+        detail: why.to_string(),
+    };
 
     let mut tokens = raw.split_whitespace();
     match tokens.next() {
@@ -979,8 +1054,10 @@ pub fn parse_busctl_as_array(raw: &str) -> Result<Vec<String>, DetectError> {
 
     // A D-Bus name cannot contain whitespace, so whitespace splitting inside the quoted tokens is
     // safe.
-    let names: Vec<String> =
-        tokens.filter(|t| t.starts_with('"')).map(|t| t.trim_matches('"').to_string()).collect();
+    let names: Vec<String> = tokens
+        .filter(|t| t.starts_with('"'))
+        .map(|t| t.trim_matches('"').to_string())
+        .collect();
 
     if names.len() != declared {
         return Err(bad(&format!(
@@ -1015,7 +1092,9 @@ impl SurfaceProbe for HyprlandSurfaceProbe {
         match crate::adapters::hyprland::HyprlandBackend::connect() {
             Ok(_) => ProbeOutcome::Present,
             Err(AdapterError::Unavailable { detail }) => ProbeOutcome::Absent { detail },
-            Err(other) => ProbeOutcome::Unavailable { reason: other.to_string() },
+            Err(other) => ProbeOutcome::Unavailable {
+                reason: other.to_string(),
+            },
         }
     }
 }
@@ -1031,8 +1110,9 @@ pub struct HyprlandSurfaceProbe;
 impl SurfaceProbe for HyprlandSurfaceProbe {
     fn hyprland_surface(&self) -> ProbeOutcome {
         ProbeOutcome::Unavailable {
-            reason: "backend-hyprland is not compiled in, so the Hyprland read-only probe cannot run"
-                .to_string(),
+            reason:
+                "backend-hyprland is not compiled in, so the Hyprland read-only probe cannot run"
+                    .to_string(),
         }
     }
 }
@@ -1052,7 +1132,12 @@ mod tests {
 
     impl FakeEnv {
         fn new(pairs: &[(&str, &str)]) -> Self {
-            Self(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+            Self(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
         }
         fn empty() -> Self {
             Self(BTreeMap::new())
@@ -1079,7 +1164,9 @@ mod tests {
         fn well_known_names(&self) -> Result<Vec<String>, DetectError> {
             match &self.0 {
                 Ok(v) => Ok(v.clone()),
-                Err(why) => Err(DetectError::NamesUnavailable { detail: why.to_string() }),
+                Err(why) => Err(DetectError::NamesUnavailable {
+                    detail: why.to_string(),
+                }),
             }
         }
     }
@@ -1129,7 +1216,9 @@ mod tests {
         FakeProbe(ProbeOutcome::Present)
     }
     fn unavailable() -> FakeProbe {
-        FakeProbe(ProbeOutcome::Unavailable { reason: "no Wayland connection".into() })
+        FakeProbe(ProbeOutcome::Unavailable {
+            reason: "no Wayland connection".into(),
+        })
     }
 
     // ── BACKEND-13: nesting ────────────────────────────────────────────────────────────
@@ -1147,7 +1236,9 @@ mod tests {
         let tree = FakeTree(vec!["Hyprland".into(), "foot".into(), "systemd".into()]);
         assert_eq!(
             nesting_verdict(&env, &tree),
-            NestingVerdict::Nested { ancestor: "Hyprland".into() }
+            NestingVerdict::Nested {
+                ancestor: "Hyprland".into()
+            }
         );
     }
 
@@ -1170,7 +1261,10 @@ mod tests {
         // POSITIVE CONTROL: the same environment, with a compositor actually in the chain.
         let nested = FakeTree(vec!["sway".into(), "foot".into(), "systemd".into()]);
         assert!(
-            matches!(nesting_verdict(&env, &nested), NestingVerdict::Nested { .. }),
+            matches!(
+                nesting_verdict(&env, &nested),
+                NestingVerdict::Nested { .. }
+            ),
             "the positive control must still refuse, or this test proves nothing"
         );
     }
@@ -1182,7 +1276,9 @@ mod tests {
             let tree = FakeTree(vec![(*name).to_string(), "foot".into()]);
             assert_eq!(
                 nesting_verdict(&env, &tree),
-                NestingVerdict::Nested { ancestor: (*name).to_string() },
+                NestingVerdict::Nested {
+                    ancestor: (*name).to_string()
+                },
                 "{name} is in KNOWN_COMPOSITORS and must refuse"
             );
         }
@@ -1191,7 +1287,10 @@ mod tests {
     #[test]
     fn nesting_is_case_insensitive_on_comm() {
         for spelling in ["Hyprland", "hyprland", "HYPRLAND", "  hYpRlAnD  "] {
-            assert!(is_known_compositor(spelling), "{spelling:?} must match Hyprland");
+            assert!(
+                is_known_compositor(spelling),
+                "{spelling:?} must match Hyprland"
+            );
         }
         // And the negative side, so "case-insensitive" is not just "matches everything".
         assert!(!is_known_compositor("Hyprlend"), "a typo must NOT match");
@@ -1215,10 +1314,17 @@ mod tests {
     #[test]
     fn nesting_names_the_nearest_compositor_ancestor() {
         let env = FakeEnv::empty();
-        let tree = FakeTree(vec!["foot".into(), "niri".into(), "Hyprland".into(), "systemd".into()]);
+        let tree = FakeTree(vec![
+            "foot".into(),
+            "niri".into(),
+            "Hyprland".into(),
+            "systemd".into(),
+        ]);
         assert_eq!(
             nesting_verdict(&env, &tree),
-            NestingVerdict::Nested { ancestor: "niri".into() },
+            NestingVerdict::Nested {
+                ancestor: "niri".into()
+            },
             "with two compositors in the chain, the nearest one is the one we are inside"
         );
     }
@@ -1228,7 +1334,12 @@ mod tests {
         let env = FakeEnv::empty();
         let nested = FakeTree(vec!["Hyprland".into()]);
         let err = refuse_if_nested(&env, &nested).expect_err("must refuse");
-        assert_eq!(err, DetectError::Nested { ancestor: "Hyprland".into() });
+        assert_eq!(
+            err,
+            DetectError::Nested {
+                ancestor: "Hyprland".into()
+            }
+        );
         // The message must be actionable: it has to name the compositor.
         assert!(err.to_string().contains("Hyprland"), "message was {err}");
 
@@ -1243,7 +1354,10 @@ mod tests {
         let env = FakeEnv::new(&[(HYPRLAND_SIGNATURE_VAR, "abc123")]);
         let d = detect(&env, &names_of(&[]), &present());
         assert_eq!(d.kind, CompositorKind::Hyprland);
-        assert!(d.authoritative, "the read-only probe decided, so the answer is authoritative");
+        assert!(
+            d.authoritative,
+            "the read-only probe decided, so the answer is authoritative"
+        );
         // ⚠️ The environment's CONTRIBUTION must be observed, not merely present. Without this,
         // deleting the whole `decisive` rule leaves this test green — the probe alone would still
         // produce Hyprland — so the test would be named after a rule it never exercised. Found by
@@ -1254,7 +1368,9 @@ mod tests {
             "the signature is the one variable allowed to be decisive, and it must be"
         );
         assert!(
-            d.evidence.iter().any(|e| e.contains("decisive claim: hyprland")),
+            d.evidence
+                .iter()
+                .any(|e| e.contains("decisive claim: hyprland")),
             "the decisive claim must appear in the evidence trail; evidence={:?}",
             d.evidence
         );
@@ -1348,14 +1464,21 @@ mod tests {
         assert!(n.checked);
         assert_eq!(n.gnome_names, MEASURED_MUTTER_NAMES.len());
         // And the hint path still reads the desktop name, which is the honest thing to report.
-        assert_eq!(d.hint, None, "'niri' is not in the hint table; it reports Unknown by design");
+        assert_eq!(
+            d.hint, None,
+            "'niri' is not in the hint table; it reports Unknown by design"
+        );
     }
 
     #[test]
     fn detect_ignores_an_xwayland_only_display() {
         let env = FakeEnv::new(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")]);
         let d = detect(&env, &names_of(&[]), &absent());
-        assert_ne!(d.kind, CompositorKind::Hyprland, "DISPLAY must never imply Hyprland");
+        assert_ne!(
+            d.kind,
+            CompositorKind::Hyprland,
+            "DISPLAY must never imply Hyprland"
+        );
         assert_ne!(d.kind, CompositorKind::Gnome);
         assert_ne!(
             d.kind,
@@ -1371,9 +1494,18 @@ mod tests {
             .filter(|e| e.starts_with("[env] ") && e.contains('='))
             .map(|e| e.as_str())
             .collect();
-        assert_eq!(reported.len(), REPORTED_VARS.len(), "evidence={:?}", d.evidence);
+        assert_eq!(
+            reported.len(),
+            REPORTED_VARS.len(),
+            "evidence={:?}",
+            d.evidence
+        );
         assert!(reported.iter().any(|e| e.contains("DISPLAY=:0")));
-        assert!(reported.iter().any(|e| e.contains("WAYLAND_DISPLAY=wayland-1")));
+        assert!(
+            reported
+                .iter()
+                .any(|e| e.contains("WAYLAND_DISPLAY=wayland-1"))
+        );
     }
 
     // ── 07-04: the X11-ONLY signature, and everything that must NOT conclude from it ───────────
@@ -1393,8 +1525,14 @@ mod tests {
             report.x11_only,
             "DISPLAY without WAYLAND_DISPLAY is the one environment shape that names X11: {report:?}"
         );
-        assert_eq!(report.decisive, None, "no compositor-specific variable is set here");
-        assert_eq!(report.hint, None, "no desktop name either — the shape alone must do it");
+        assert_eq!(
+            report.decisive, None,
+            "no compositor-specific variable is set here"
+        );
+        assert_eq!(
+            report.hint, None,
+            "no desktop name either — the shape alone must do it"
+        );
     }
 
     /// 🔴 **THE POSITIVE CONTROL, AND IT IS THE PROBE-DECIDES RULE DOING THE WORK.**
@@ -1441,21 +1579,31 @@ mod tests {
 
         // The sibling: a build with no Hyprland backend cannot run the probe at all.
         let also = detect(&env, &names_of(&[]), &unavailable());
-        assert_eq!(also.kind, CompositorKind::X11, "the Unavailable sibling agrees");
+        assert_eq!(
+            also.kind,
+            CompositorKind::X11,
+            "the Unavailable sibling agrees"
+        );
         assert!(!also.authoritative);
 
         // And the positive control that would kill a detector refusing everything: a Wayland
         // session with the CTM global still decides Hyprland, and the signature is inert there.
         let wayland = FakeEnv::new(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")]);
         assert!(!env_pass(&wayland).x11_only);
-        assert_eq!(detect(&wayland, &names_of(&[]), &present()).kind, CompositorKind::Hyprland);
+        assert_eq!(
+            detect(&wayland, &names_of(&[]), &present()).kind,
+            CompositorKind::Hyprland
+        );
         assert!(
             detect(&wayland, &names_of(&[]), &absent()).authoritative,
             "⚠️ AND A WAYLAND SESSION'S `Absent` IS STILL AUTHORITATIVE. If this ever becomes \
              false, the X11 fix has swallowed the niri case — the most common answer this file \
              gives."
         );
-        assert_eq!(detect(&wayland, &names_of(&[]), &absent()).kind, CompositorKind::Unknown);
+        assert_eq!(
+            detect(&wayland, &names_of(&[]), &absent()).kind,
+            CompositorKind::Unknown
+        );
     }
 
     /// 🔴 **TWO SIGNATURES CAN DISAGREE, AND THE COMPOSITOR-SPECIFIC ONE WINS ON THE PROBE-CANNOT-LOOK
@@ -1474,11 +1622,11 @@ mod tests {
     /// pass whichever test covered only the other.
     #[test]
     fn a_hyprland_signature_outranks_the_x11_only_shape_where_the_probe_cannot_look() {
-        let env = FakeEnv::new(&[
-            ("DISPLAY", ":0"),
-            (HYPRLAND_SIGNATURE_VAR, "abc123"),
-        ]);
-        assert!(env_pass(&env).x11_only, "both signals really are present in this fixture");
+        let env = FakeEnv::new(&[("DISPLAY", ":0"), (HYPRLAND_SIGNATURE_VAR, "abc123")]);
+        assert!(
+            env_pass(&env).x11_only,
+            "both signals really are present in this fixture"
+        );
 
         let d = detect(&env, &names_of(&[]), &unavailable());
         assert_eq!(
@@ -1524,10 +1672,16 @@ mod tests {
              capability claim — the write path is still declined (Q-15)"
         );
         // The inverse direction, and the case that must not be confused with it.
-        assert_eq!(CompositorKind::from_short_name("unknown"), CompositorKind::Unknown);
+        assert_eq!(
+            CompositorKind::from_short_name("unknown"),
+            CompositorKind::Unknown
+        );
         assert_eq!(CompositorKind::Unknown.feature_key(), None);
         // And an unrecognised name still falls back rather than reaching for X11.
-        assert_eq!(CompositorKind::from_short_name("xorg"), CompositorKind::Unknown);
+        assert_eq!(
+            CompositorKind::from_short_name("xorg"),
+            CompositorKind::Unknown
+        );
     }
 
     /// 🔴 **X11 IS NOT AUTO-SELECTABLE, AND THAT IS NOW A SUBSTANTIVE CLAIM RATHER THAN A
@@ -1560,7 +1714,10 @@ mod tests {
         );
         // And explicitly NOT the rebuild hint: `backend-x11` compiles fine and still cannot tint.
         let msg = err.to_string();
-        assert!(msg.contains("compiled: x11"), "the message must report what IS compiled: {msg}");
+        assert!(
+            msg.contains("compiled: x11"),
+            "the message must report what IS compiled: {msg}"
+        );
         assert!(
             !msg.contains("--features"),
             "naming a rebuild flag here would tell the user to rebuild a backend that cannot tint"
@@ -1574,7 +1731,9 @@ mod tests {
         let d = detect(&env, &broken, &present());
 
         assert!(
-            d.evidence.iter().any(|e| e.contains("[dbus] authoritative check unavailable")),
+            d.evidence
+                .iter()
+                .any(|e| e.contains("[dbus] authoritative check unavailable")),
             "evidence={:?}",
             d.evidence
         );
@@ -1593,8 +1752,15 @@ mod tests {
         ]);
         let d = detect(&env, &FakeNames(Err("no bus")), &unavailable());
         assert_eq!(d.kind, CompositorKind::Hyprland);
-        assert!(!d.authoritative, "nothing confirmed it, and the type must say so");
-        assert!(d.notes.iter().any(|n| n.contains("UNCONFIRMED")), "notes={:?}", d.notes);
+        assert!(
+            !d.authoritative,
+            "nothing confirmed it, and the type must say so"
+        );
+        assert!(
+            d.notes.iter().any(|n| n.contains("UNCONFIRMED")),
+            "notes={:?}",
+            d.notes
+        );
 
         // Same unavailable probe, but ONLY the desktop name: must not conclude anything.
         let weak = FakeEnv::new(&[("XDG_CURRENT_DESKTOP", "Hyprland")]);
@@ -1617,7 +1783,10 @@ mod tests {
         ]);
         let report = env_pass(&env);
         let names: Vec<&str> = report.reported.iter().map(|(k, _)| *k).collect();
-        assert_eq!(names, REPORTED_VARS, "BACKEND-12 names these five, in this order");
+        assert_eq!(
+            names, REPORTED_VARS,
+            "BACKEND-12 names these five, in this order"
+        );
         assert!(report.reported.iter().all(|(_, v)| v.is_some()));
         assert_eq!(report.decisive, Some(CompositorKind::Hyprland));
         assert_eq!(report.hint, Some(CompositorKind::Hyprland));
@@ -1634,12 +1803,18 @@ mod tests {
 
     #[test]
     fn hint_from_desktop_handles_colon_separated_lists_and_case() {
-        assert_eq!(hint_from_desktop("ubuntu:GNOME"), Some(CompositorKind::Gnome));
+        assert_eq!(
+            hint_from_desktop("ubuntu:GNOME"),
+            Some(CompositorKind::Gnome)
+        );
         assert_eq!(hint_from_desktop("KDE"), Some(CompositorKind::Kde));
         assert_eq!(hint_from_desktop("plasma"), Some(CompositorKind::Kde));
         assert_eq!(hint_from_desktop("sway"), Some(CompositorKind::Sway));
         assert_eq!(hint_from_desktop("wlroots"), Some(CompositorKind::Wlroots));
-        assert_eq!(hint_from_desktop("Hyprland"), Some(CompositorKind::Hyprland));
+        assert_eq!(
+            hint_from_desktop("Hyprland"),
+            Some(CompositorKind::Hyprland)
+        );
         assert_eq!(hint_from_desktop("i3"), None);
         // A substring must NOT match: "gnome-wayland" is not GNOME.
         assert_eq!(hint_from_desktop("gnome-wayland"), None);
@@ -1652,13 +1827,19 @@ mod tests {
         // Any backend this build does NOT have is a guaranteed miss. Deriving the victim from the
         // live list keeps the test honest under all 15 non-empty feature sets, not just the default.
         let compiled = crate::backend_gate::compiled_backends();
-        let missing = ["kwin", "gnome", "hyprland"].into_iter().find(|n| !compiled.contains(n));
+        let missing = ["kwin", "gnome", "hyprland"]
+            .into_iter()
+            .find(|n| !compiled.contains(n));
         if missing.is_none() {
             // All three selectable backends are compiled in, so this message cannot be produced
             // here. Asserting that directly is better than an `.expect` that would panic in the two
             // combinations that compile everything — which is what an earlier version of this test
             // did, and it is the same bug twice in the same file.
-            for kind in [CompositorKind::Hyprland, CompositorKind::Gnome, CompositorKind::Kde] {
+            for kind in [
+                CompositorKind::Hyprland,
+                CompositorKind::Gnome,
+                CompositorKind::Kde,
+            ] {
                 assert_eq!(select_compiled(kind), Ok(kind), "compiled={compiled:?}");
             }
             return;
@@ -1677,9 +1858,15 @@ mod tests {
         // Hard-coding it made this test fail in the 8 combinations that include `backend-kwin`.
         assert!(msg.contains("requested backend"), "message was {msg}");
         assert!(msg.contains(missing), "message was {msg}");
-        assert!(msg.contains("available compiled backends"), "message was {msg}");
         assert!(
-            msg.contains(&format!("--features {}", asked.feature_key().expect("a real backend has a feature"))),
+            msg.contains("available compiled backends"),
+            "message was {msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "--features {}",
+                asked.feature_key().expect("a real backend has a feature")
+            )),
             "message was {msg}"
         );
         // The plan's literal case, stated as such: under the default build the missing backend IS
@@ -1688,11 +1875,14 @@ mod tests {
             assert_eq!(missing, "kwin");
             assert!(msg.contains("--features backend-kwin"), "message was {msg}");
         }
-        assert_eq!(err, DetectError::NotCompiledIn {
-            requested: missing.to_string(),
-            available: compiled,
-            rebuild: asked.feature_key(),
-        });
+        assert_eq!(
+            err,
+            DetectError::NotCompiledIn {
+                requested: missing.to_string(),
+                available: compiled,
+                rebuild: asked.feature_key(),
+            }
+        );
     }
 
     /// The positive control for the test above, in the same place: if `select_compiled` refused
@@ -1718,20 +1908,30 @@ mod tests {
         // missing. An earlier version assumed otherwise and failed in all 4 combinations containing
         // `backend-kwin` + `backend-gnome`; the `.expect` even said so. Every declared backend is
         // the candidate list, and the all-four build gets the other half of the assertion.
-        match ["hyprland", "gnome", "kwin"].into_iter().find(|n| !compiled.contains(n)) {
+        match ["hyprland", "gnome", "kwin"]
+            .into_iter()
+            .find(|n| !compiled.contains(n))
+        {
             Some(missing) => {
                 let asked = CompositorKind::from_short_name(missing);
                 let err = select_compiled(asked).expect_err("must refuse");
-                assert_eq!(err, DetectError::NotCompiledIn {
-                    requested: asked.short_name().to_string(),
-                    available: compiled.clone(),
-                    rebuild: asked.feature_key(),
-                });
+                assert_eq!(
+                    err,
+                    DetectError::NotCompiledIn {
+                        requested: asked.short_name().to_string(),
+                        available: compiled.clone(),
+                        rebuild: asked.feature_key(),
+                    }
+                );
             }
             None => {
                 // All three selectable backends are compiled in, so "not compiled in" is
                 // unreachable here and the only honest assertion is that all of them are accepted.
-                for kind in [CompositorKind::Hyprland, CompositorKind::Gnome, CompositorKind::Kde] {
+                for kind in [
+                    CompositorKind::Hyprland,
+                    CompositorKind::Gnome,
+                    CompositorKind::Kde,
+                ] {
                     assert_eq!(select_compiled(kind), Ok(kind), "compiled={compiled:?}");
                 }
             }
@@ -1756,8 +1956,14 @@ mod tests {
     fn select_explains_a_backend_with_no_cargo_feature() {
         let err = select_compiled(CompositorKind::Sway).expect_err("sway has no feature");
         let msg = err.to_string();
-        assert!(msg.contains("requested backend `sway`"), "message was {msg}");
-        assert!(!msg.contains("--features"), "no rebuild hint exists: message was {msg}");
+        assert!(
+            msg.contains("requested backend `sway`"),
+            "message was {msg}"
+        );
+        assert!(
+            !msg.contains("--features"),
+            "no rebuild hint exists: message was {msg}"
+        );
         assert!(msg.contains("no Cargo feature"), "message was {msg}");
     }
 
@@ -1765,8 +1971,18 @@ mod tests {
     fn select_auto_is_deterministic_when_several_backends_are_compiled() {
         // The default build compiles exactly ONE backend, so `select(None)` alone can never exercise
         // the multi-backend branch. `choose_auto` is pure, which is what makes this reachable.
-        assert_eq!(AUTO_PRIORITY, &[CompositorKind::Hyprland, CompositorKind::Gnome, CompositorKind::Kde]);
-        assert_eq!(choose_auto(&["gnome", "kwin", "hyprland"]), Some(CompositorKind::Hyprland));
+        assert_eq!(
+            AUTO_PRIORITY,
+            &[
+                CompositorKind::Hyprland,
+                CompositorKind::Gnome,
+                CompositorKind::Kde
+            ]
+        );
+        assert_eq!(
+            choose_auto(&["gnome", "kwin", "hyprland"]),
+            Some(CompositorKind::Hyprland)
+        );
         assert_eq!(choose_auto(&["kwin", "gnome"]), Some(CompositorKind::Gnome));
         assert_eq!(choose_auto(&["kwin"]), Some(CompositorKind::Kde));
         // X11 compiles but cannot tint, so it is never selected — and an x11-only build has no
@@ -1775,21 +1991,38 @@ mod tests {
         assert_eq!(choose_auto(&["x11", "gnome"]), Some(CompositorKind::Gnome));
         assert_eq!(choose_auto(&[]), None);
         // Input ORDER must not change the answer: that is what "deterministic priority" means.
-        assert_eq!(choose_auto(&["kwin", "gnome", "hyprland"]), choose_auto(&["hyprland", "kwin", "gnome"]));
-        assert_eq!(choose_auto(&["kwin", "gnome"]), choose_auto(&["gnome", "kwin"]));
+        assert_eq!(
+            choose_auto(&["kwin", "gnome", "hyprland"]),
+            choose_auto(&["hyprland", "kwin", "gnome"])
+        );
+        assert_eq!(
+            choose_auto(&["kwin", "gnome"]),
+            choose_auto(&["gnome", "kwin"])
+        );
 
         // Same input twice, same answer, and the note names the choice. The runtime half only runs
         // when this build HAS a tint-capable backend; the pure assertions above are the part that
         // must hold in every one of the 15 non-empty feature sets.
         match a_compiled_kind() {
             Some(kind) => {
-                let first = select_with_note(None).expect("a compiled kind exists, so auto succeeds");
-                let second = select_with_note(None).expect("a compiled kind exists, so auto succeeds");
+                let first =
+                    select_with_note(None).expect("a compiled kind exists, so auto succeeds");
+                let second =
+                    select_with_note(None).expect("a compiled kind exists, so auto succeeds");
                 assert_eq!(first, second, "auto selection must be deterministic");
-                assert_eq!(first.kind, kind, "auto must pick the highest-priority compiled backend");
+                assert_eq!(
+                    first.kind, kind,
+                    "auto must pick the highest-priority compiled backend"
+                );
                 let note = first.note.expect("an auto selection must say why");
-                assert!(note.contains(first.kind.short_name()), "note must name the choice: {note}");
-                assert!(note.contains("priority"), "note must cite the priority order: {note}");
+                assert!(
+                    note.contains(first.kind.short_name()),
+                    "note must name the choice: {note}"
+                );
+                assert!(
+                    note.contains("priority"),
+                    "note must cite the priority order: {note}"
+                );
                 // A named request has nothing to justify.
                 let named =
                     select_with_note(Some(kind)).expect("that kind is compiled, so it is accepted");
@@ -1804,9 +2037,16 @@ mod tests {
         // Exercised through the pure path: an x11-only build has a compiled backend and no tint.
         assert_eq!(choose_auto(&["x11"]), None);
         let err = no_tint_capable_backend(&["x11"]);
-        assert_eq!(err.to_string(), "no tint-capable backend is compiled in (compiled: x11); \
-                                     nothing here can drive a colour matrix");
-        assert!(no_tint_capable_backend(&[]).to_string().contains("compiled: none"));
+        assert_eq!(
+            err.to_string(),
+            "no tint-capable backend is compiled in (compiled: x11); \
+                                     nothing here can drive a colour matrix"
+        );
+        assert!(
+            no_tint_capable_backend(&[])
+                .to_string()
+                .contains("compiled: none")
+        );
     }
 
     // ── the busctl rendering ──────────────────────────────────────────────────────────
@@ -1825,7 +2065,10 @@ mod tests {
     fn parse_busctl_as_array_handles_a_wrapped_multiline_array() {
         // busctl wraps long arrays; whitespace splitting must not care.
         let raw = "as 3\n \"a\"\n \"b\"\n \"c\"\n";
-        assert_eq!(parse_busctl_as_array(raw).expect("must parse"), vec!["a", "b", "c"]);
+        assert_eq!(
+            parse_busctl_as_array(raw).expect("must parse"),
+            vec!["a", "b", "c"]
+        );
     }
 
     /// A short read must be an ERROR, not a short list. If it were a short list, any rule keying
@@ -1834,12 +2077,16 @@ mod tests {
     #[test]
     fn names_pass_reports_a_truncated_name_list_as_unavailable() {
         let raw = "as 4 \"only-one\"";
-        let err = parse_busctl_as_array(raw).expect_err("a truncated read must not look like a list");
+        let err =
+            parse_busctl_as_array(raw).expect_err("a truncated read must not look like a list");
         assert!(matches!(err, DetectError::NamesUnavailable { .. }));
         assert!(err.to_string().contains("declared 4"), "message was {err}");
 
         let n = names_pass(&FakeNames(Err("busctl declared 4 names but 1 parsed")));
-        assert!(!n.checked, "an unparseable read is an UNAVAILABLE check, not an empty one");
+        assert!(
+            !n.checked,
+            "an unparseable read is an UNAVAILABLE check, not an empty one"
+        );
         assert_eq!(n.total, 0);
         assert!(n.detail.is_some());
     }
@@ -1875,7 +2122,11 @@ mod tests {
     #[test]
     fn proc_parses_ppid_returns_none_for_junk() {
         for bad in ["", "no parens at all", "(bash)", "(bash) S"] {
-            assert_eq!(ppid_after_last_paren(bad), None, "{bad:?} must not yield a PPID");
+            assert_eq!(
+                ppid_after_last_paren(bad),
+                None,
+                "{bad:?} must not yield a PPID"
+            );
         }
     }
 
@@ -1954,10 +2205,14 @@ mod tests {
 
         // Element 0 must be THIS process, whose comm the kernel truncates to 15 bytes — so compare
         // the truncated form rather than assuming it fits.
-        let self_comm = std::fs::read_to_string("/proc/self/comm").expect("this process has a comm");
+        let self_comm =
+            std::fs::read_to_string("/proc/self/comm").expect("this process has a comm");
         let self_comm = self_comm.trim();
         assert_eq!(chain.first().map(String::as_str), Some(self_comm));
-        assert!(self_comm.len() <= 15, "the kernel truncates comm to 15 bytes: {self_comm:?}");
+        assert!(
+            self_comm.len() <= 15,
+            "the kernel truncates comm to 15 bytes: {self_comm:?}"
+        );
 
         // THE cross-check: the real parser and the pure matcher must agree. If `verdict` keyed on
         // anything but the chain this reads, this assertion fails.
@@ -1965,7 +2220,9 @@ mod tests {
         let expected = chain
             .iter()
             .find(|c| is_known_compositor(c))
-            .map(|c| NestingVerdict::Nested { ancestor: c.clone() })
+            .map(|c| NestingVerdict::Nested {
+                ancestor: c.clone(),
+            })
             .unwrap_or(NestingVerdict::NotNested);
         assert_eq!(verdict, expected, "real chain was {chain:?}");
         println!("real nesting verdict: {verdict:?}");
@@ -1986,7 +2243,10 @@ mod tests {
         match BusctlNames.well_known_names() {
             Ok(names) => {
                 println!("busctl returned {} names", names.len());
-                assert!(!names.is_empty(), "a reachable session bus always has at least its own name");
+                assert!(
+                    !names.is_empty(),
+                    "a reachable session bus always has at least its own name"
+                );
                 assert!(
                     names.iter().any(|n| n == "org.freedesktop.DBus"),
                     "the bus must own its own well-known name; got {} names",
@@ -2025,8 +2285,16 @@ mod tests {
                 // failing, which is `names_pass`'s contract.
                 println!("bus unavailable, as the design allows: {e}");
                 let d = detect(&ProcEnvironment, &BusctlNames, &absent());
-                assert_eq!(d.kind, CompositorKind::Unknown, "no bus and no probe means Unknown");
-                assert!(d.evidence.iter().any(|e| e.contains("authoritative check unavailable")));
+                assert_eq!(
+                    d.kind,
+                    CompositorKind::Unknown,
+                    "no bus and no probe means Unknown"
+                );
+                assert!(
+                    d.evidence
+                        .iter()
+                        .any(|e| e.contains("authoritative check unavailable"))
+                );
             }
         }
 
@@ -2063,7 +2331,10 @@ mod tests {
             assert!(!here.authoritative);
             return;
         }
-        assert!(here.authoritative, "a probe that answered must mark the answer authoritative");
+        assert!(
+            here.authoritative,
+            "a probe that answered must mark the answer authoritative"
+        );
         match outcome {
             ProbeOutcome::Present => assert_eq!(
                 here.kind,
@@ -2079,7 +2350,10 @@ mod tests {
                 unreachable!("asserted Not-Unavailable above")
             }
         }
-        println!("live detect_here: kind={:?} authoritative={}", here.kind, here.authoritative);
+        println!(
+            "live detect_here: kind={:?} authoritative={}",
+            here.kind, here.authoritative
+        );
     }
 
     // ── the feature-key mapping ───────────────────────────────────────────────────────
@@ -2097,16 +2371,21 @@ mod tests {
             CompositorKind::Kde,
             CompositorKind::X11,
         ] {
-            let key = kind.feature_key().expect("a declared backend has a feature");
+            let key = kind
+                .feature_key()
+                .expect("a declared backend has a feature");
             assert!(
                 key.starts_with("backend-"),
                 "{key:?} must be the Cargo feature key form"
             );
             assert_eq!(key.strip_prefix("backend-"), Some(kind.short_name()));
         }
-        for kind in [CompositorKind::Sway, CompositorKind::Wlroots, CompositorKind::Unknown] {
+        for kind in [
+            CompositorKind::Sway,
+            CompositorKind::Wlroots,
+            CompositorKind::Unknown,
+        ] {
             assert_eq!(kind.feature_key(), None, "{kind:?} declares no feature");
         }
     }
-
 }

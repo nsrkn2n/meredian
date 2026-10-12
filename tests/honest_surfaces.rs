@@ -43,8 +43,8 @@ use meredian::backend::TintCapability;
 use meredian::conflict::surface_kind;
 use meredian::detect::CompositorKind;
 use meredian::status::{
-    self, CapabilityEvidence, FamilySignals, WritePath, KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP,
-    NO_SURFACE, X11_GAMMA_DECLINED,
+    self, CapabilityEvidence, FamilySignals, KWIN_IS_KELVIN_ONLY, MUTTER_CTM_IS_A_NO_OP,
+    NO_SURFACE, WritePath, X11_GAMMA_DECLINED,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,9 @@ fn bin() -> &'static str {
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("the binary exited via a code, not a signal")
+    out.status
+        .code()
+        .expect("the binary exited via a code, not a signal")
 }
 
 fn stderr(out: &Output) -> String {
@@ -158,7 +160,10 @@ fn one_string_per_surface_and_no_second_copy() {
 /// `src/status.rs`'s own tests.
 #[test]
 fn the_mutter_line_carries_the_roadmaps_literal_verbatim() {
-    assert_eq!(status::surface_line(CompositorKind::Gnome), MUTTER_CTM_IS_A_NO_OP);
+    assert_eq!(
+        status::surface_line(CompositorKind::Gnome),
+        MUTTER_CTM_IS_A_NO_OP
+    );
     assert!(
         MUTTER_CTM_IS_A_NO_OP.contains("SetOutputCTM is a no-op on this mutter"),
         "the roadmap success criterion's literal must survive in the shipped string: \
@@ -188,7 +193,10 @@ fn the_four_honest_sentences_are_four_different_sentences() {
     for (i, a) in lines.iter().enumerate() {
         for (j, b) in lines.iter().enumerate() {
             if i != j {
-                assert_ne!(a, b, "surfaces {i} and {j} share one sentence — the collapse is here");
+                assert_ne!(
+                    a, b,
+                    "surfaces {i} and {j} share one sentence — the collapse is here"
+                );
             }
         }
     }
@@ -203,7 +211,10 @@ fn the_four_honest_sentences_are_four_different_sentences() {
 /// The KDE sentence names the capability the report gives and the expiry that undoes it.
 #[test]
 fn the_kde_line_names_the_temperature_capability_and_its_expiry() {
-    assert_eq!(status::surface_line(CompositorKind::Kde), KWIN_IS_KELVIN_ONLY);
+    assert_eq!(
+        status::surface_line(CompositorKind::Kde),
+        KWIN_IS_KELVIN_ONLY
+    );
     assert!(
         KWIN_IS_KELVIN_ONLY.contains("Temperature"),
         "the capability the report shows must be the capability the sentence names"
@@ -240,11 +251,18 @@ fn every_surface_without_a_write_path_exits_two() {
     ] {
         let report = ProbeReport::absent(&settings, status::surface_line(kind));
         let code = probe::exit_code_for(&report);
-        assert_eq!(code, std::process::ExitCode::from(2), "{kind:?} must be exit 2, got {code:?}");
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(2),
+            "{kind:?} must be exit 2, got {code:?}"
+        );
         // The detail must be IN the report — an absent detail would still exit 2 while saying
         // nothing, which is the silent-omission failure this plan exists to close.
         assert!(
-            report.notes.iter().any(|n| n.contains(status::surface_line(kind))),
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains(status::surface_line(kind))),
             "{kind:?}: the surface's own sentence must reach the notes: {:?}",
             report.notes
         );
@@ -252,8 +270,14 @@ fn every_surface_without_a_write_path_exits_two() {
 
     // And the two codes it must NOT be, from their own functions, so this is a comparison rather
     // than a literal: 3 is a conflict and 4 is a broken environment.
-    assert_ne!(probe::exit_code_for_conflict(), std::process::ExitCode::from(2));
-    assert_eq!(probe::exit_code_for_conflict(), std::process::ExitCode::from(3));
+    assert_ne!(
+        probe::exit_code_for_conflict(),
+        std::process::ExitCode::from(2)
+    );
+    assert_eq!(
+        probe::exit_code_for_conflict(),
+        std::process::ExitCode::from(3)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -270,7 +294,11 @@ fn x11_is_a_named_surface_with_no_write_path_and_no_invented_read() {
         &["hyprland", "x11"],
         FamilySignals::default(),
     );
-    assert_eq!(chosen.tint, TintCapability::Gamma, "X11's surface IS a gamma ramp");
+    assert_eq!(
+        chosen.tint,
+        TintCapability::Gamma,
+        "X11's surface IS a gamma ramp"
+    );
     match chosen.write_path {
         WritePath::ProbeOnly(reason) => assert_eq!(reason, X11_GAMMA_DECLINED),
         other => panic!("X11 must never reach a usable write path: {other:?}"),
@@ -301,11 +329,17 @@ fn kde_reports_the_temperature_capability_and_renders_that_word() {
     let chosen = status::chosen_capability(
         CompositorKind::Kde,
         &["hyprland", "kwin"],
-        FamilySignals { gnome_shell: meredian::status::Signal::Absent, kwin_bus_name: meredian::status::Signal::Present },
+        FamilySignals {
+            gnome_shell: meredian::status::Signal::Absent,
+            kwin_bus_name: meredian::status::Signal::Present,
+        },
     );
     assert_eq!(chosen.tint, TintCapability::Temperature);
     let line = status::capability_line(&chosen);
-    assert_eq!(line, "capability: Temperature", "BACKEND-2 names the word: {line}");
+    assert_eq!(
+        line, "capability: Temperature",
+        "BACKEND-2 names the word: {line}"
+    );
     match chosen.write_path {
         WritePath::ProbeOnly(reason) => assert_eq!(reason, KWIN_IS_KELVIN_ONLY),
         other => panic!("KDE must never reach a usable write path: {other:?}"),
@@ -355,10 +389,7 @@ fn exactly_one_kind_reaches_a_usable_write_path() {
             // A `//` or `///` or `*` line is prose; the file's own doc comments discuss the variant
             // and would otherwise satisfy a name-only count.
             .filter(|l| {
-                !l.is_empty()
-                    && !l.starts_with("//")
-                    && !l.starts_with('*')
-                    && l.contains(needle)
+                !l.is_empty() && !l.starts_with("//") && !l.starts_with('*') && l.contains(needle)
             })
             .map(str::to_string)
             .collect()
@@ -447,9 +478,15 @@ fn hyprland_sentence_needle() -> String {
 /// connect, which is an environment fact rather than an injected fake.
 #[test]
 fn a_display_only_session_reports_the_declined_x11_surface_and_exits_two() {
-    let out = x11_command("probe", None).output().expect("spawn meredian probe");
+    let out = x11_command("probe", None)
+        .output()
+        .expect("spawn meredian probe");
     let err = stderr(&out);
-    assert_eq!(code(&out), 2, "no usable tint capability is 2, never 4: {err}");
+    assert_eq!(
+        code(&out),
+        2,
+        "no usable tint capability is 2, never 4: {err}"
+    );
     assert!(
         err.contains(X11_GAMMA_DECLINED),
         "an X11-only session must hear the DECLINED surface named, not a generic absence: {err}"
@@ -485,9 +522,15 @@ fn a_named_desktop_on_a_display_only_session_gets_that_desktops_sentence() {
         ("ubuntu:GNOME", MUTTER_CTM_IS_A_NO_OP),
         ("KDE", KWIN_IS_KELVIN_ONLY),
     ] {
-        let out = x11_command("probe", Some(desktop)).output().expect("spawn meredian probe");
+        let out = x11_command("probe", Some(desktop))
+            .output()
+            .expect("spawn meredian probe");
         let err = stderr(&out);
-        assert_eq!(code(&out), 2, "{desktop} has no write path, so the code is still 2: {err}");
+        assert_eq!(
+            code(&out),
+            2,
+            "{desktop} has no write path, so the code is still 2: {err}"
+        );
         assert!(
             err.contains(needle),
             "{desktop} on a DISPLAY-only session must hear ITS OWN sentence, not a generic one: \
@@ -498,7 +541,11 @@ fn a_named_desktop_on_a_display_only_session_gets_that_desktops_sentence() {
         let status = x11_command("status", Some(desktop))
             .output()
             .expect("spawn meredian status");
-        assert_eq!(code(&status), 2, "{desktop}: status and probe share ONE exit mapping");
+        assert_eq!(
+            code(&status),
+            2,
+            "{desktop}: status and probe share ONE exit mapping"
+        );
         let line = stdout(&status)
             .lines()
             .find(|l| l.starts_with("write path:"))
@@ -521,18 +568,29 @@ fn a_named_desktop_on_a_display_only_session_gets_that_desktops_sentence() {
 /// enumerated ones rather than an empty note or a bare protocol name.
 #[test]
 fn the_live_unknown_session_is_a_capability_answer_not_a_failure() {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("XDG_RUNTIME_DIR").is_none()
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("XDG_RUNTIME_DIR").is_none()
     {
         // No Wayland session at all: the environment gate answers 4 and there is no capability
         // verdict to read. That is a different property, pinned by `tests/probe_cli.rs`.
         eprintln!("no Wayland session on this host; the capability half is not reachable here");
         return;
     }
-    let out = Command::new(bin()).arg("probe").output().expect("spawn meredian probe");
+    let out = Command::new(bin())
+        .arg("probe")
+        .output()
+        .expect("spawn meredian probe");
     let err = stderr(&out);
     let text = stdout(&out);
-    assert_eq!(code(&out), 2, "this host has no CTM protocol, so it is a capability answer: {err}");
-    assert!(text.contains("result:     Absent"), "the verdict is on stdout: {text}");
+    assert_eq!(
+        code(&out),
+        2,
+        "this host has no CTM protocol, so it is a capability answer: {err}"
+    );
+    assert!(
+        text.contains("result:     Absent"),
+        "the verdict is on stdout: {text}"
+    );
     let note = err
         .lines()
         .find(|l| l.contains("this compositor exposes no colour-transform protocol"))
@@ -611,13 +669,12 @@ fn the_capability_half_reads_the_surface_the_probe_reads() {
 /// `detect`'s in-file tests cover the mapping and this is the cross-check from outside.
 #[test]
 fn an_x11_kind_is_a_declined_surface_not_a_missing_build() {
-    let chosen = status::chosen_capability(
-        CompositorKind::X11,
-        &[],
-        FamilySignals::default(),
-    );
+    let chosen = status::chosen_capability(CompositorKind::X11, &[], FamilySignals::default());
     // With NOTHING compiled in the X11 arm still names its surface: the decision to decline does
     // not depend on a Cargo feature, which is the difference between "declined" and "not built".
     assert_eq!(chosen.tint, TintCapability::Gamma);
-    assert!(matches!(chosen.write_path, WritePath::ProbeOnly(X11_GAMMA_DECLINED)));
+    assert!(matches!(
+        chosen.write_path,
+        WritePath::ProbeOnly(X11_GAMMA_DECLINED)
+    ));
 }

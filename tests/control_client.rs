@@ -7,12 +7,12 @@
 //! Run with `cargo test --test control_client` — never `--lib`, which would silently skip an
 //! entire integration suite and report success.
 
-use meredian::control::client::{exit_code, Probe, UsageKind};
+use meredian::control::client::{Probe, UsageKind, exit_code};
 
 // The transport half lives behind `#[cfg(feature = "dbus")]`, so its witnesses must be gated with
 // it — otherwise this suite would fail to COMPILE in the no-D-Bus closure it is meant to describe.
 #[cfg(feature = "dbus")]
-use meredian::control::client::{bus_address_var, method_name, CALL_TIMEOUT, CONNECT_TIMEOUT};
+use meredian::control::client::{CALL_TIMEOUT, CONNECT_TIMEOUT, bus_address_var, method_name};
 #[cfg(feature = "dbus")]
 use meredian::control::{METHOD_NAMES, Verb};
 
@@ -75,8 +75,7 @@ fn zero_is_reachable_from_ready_alone() {
         .collect();
     let n = zeros.len();
     assert_eq!(
-        n,
-        1,
+        n, 1,
         "🔴 exactly ONE Probe may exit 0 â Ready. A keybind cannot tell a second zero          apart from success, so one would silently report a failure as a success.",
     );
 }
@@ -145,7 +144,9 @@ fn probe_order_is_the_contract() {
 
     let mut previous = 0usize;
     for marker in markers {
-        let at = src.find(marker).unwrap_or_else(|| panic!("{marker} vanished"));
+        let at = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker} vanished"));
         assert!(
             at > previous,
             "🔴 the probe steps are out of order: `{marker}` sits at byte {at}, which is not after \
@@ -219,76 +220,76 @@ fn the_bus_address_variable_is_named_by_one_constant() {
 }
 
 // 🔴 THE CLIENT SENDS EXACTLY THE METHODS CONTROL-2 DECLARES — no more, no fewer.
-    ///
-    /// Asserted as a whole set against `METHOD_NAMES`, the same constant the daemon's own exported
-    /// interface is generated from, so the two cannot drift. A client growing a `SetStrength` call
-    /// would satisfy "the methods I declared are all callable" while breaking CONTROL-2.
-    ///
-    /// ## 🔴 CONTROL-2's FOURTH METHOD, AND WHY THIS TEST'S ARGUMENT CHANGED WITH IT
-    ///
-    /// The two length asserts below used to read `2` and `3`, and their messages argued that `on`
-    /// and `off` MUST collapse onto two wire methods because an `Off()` would "put a FOURTH method on
-    /// the interface". **That argument was wrong and it cost a requirement.** `SetEnabled(false)` is
-    /// the STANDING override, so collapsing `off` onto it made `meredian off` yield `Disabled`
-    /// (live-measured `Override=u2`) and left `apply(_, Verb::Off, _) -> OffForNow` — CONTROL-5's
-    /// entire user-facing distinction — unreachable from every delivered surface. `Off()` is now a
-    /// recorded method, so three of the four verbs span three wire methods.
-    ///
-    /// **The messages are part of the contract, not decoration.** A `assert_eq!` whose message
-    /// argues for the opposite of the code is the defect this project has been hunted for twice
-    /// over; leaving the old text beside the new number would re-seed it. The amended rule, in both
-    /// messages: `Off` is one of CONTROL-3's OWN four verbs (`toggle|on|off|status`), so widening
-    /// adds no capability — and `SetStrength`/`SetSchedule` remain the prohibition, which is why
-    /// the `METHOD_NAMES` set beside it still refuses both.
-    #[cfg(feature = "dbus")]
-    #[test]
-    fn the_client_sends_exactly_the_methods_control_two_declares() {
-        let sent = [
-            method_name(Verb::Toggle),
-            method_name(Verb::SetEnabled),
-            method_name(Verb::On),
-            method_name(Verb::Off),
-        ];
+///
+/// Asserted as a whole set against `METHOD_NAMES`, the same constant the daemon's own exported
+/// interface is generated from, so the two cannot drift. A client growing a `SetStrength` call
+/// would satisfy "the methods I declared are all callable" while breaking CONTROL-2.
+///
+/// ## 🔴 CONTROL-2's FOURTH METHOD, AND WHY THIS TEST'S ARGUMENT CHANGED WITH IT
+///
+/// The two length asserts below used to read `2` and `3`, and their messages argued that `on`
+/// and `off` MUST collapse onto two wire methods because an `Off()` would "put a FOURTH method on
+/// the interface". **That argument was wrong and it cost a requirement.** `SetEnabled(false)` is
+/// the STANDING override, so collapsing `off` onto it made `meredian off` yield `Disabled`
+/// (live-measured `Override=u2`) and left `apply(_, Verb::Off, _) -> OffForNow` — CONTROL-5's
+/// entire user-facing distinction — unreachable from every delivered surface. `Off()` is now a
+/// recorded method, so three of the four verbs span three wire methods.
+///
+/// **The messages are part of the contract, not decoration.** A `assert_eq!` whose message
+/// argues for the opposite of the code is the defect this project has been hunted for twice
+/// over; leaving the old text beside the new number would re-seed it. The amended rule, in both
+/// messages: `Off` is one of CONTROL-3's OWN four verbs (`toggle|on|off|status`), so widening
+/// adds no capability — and `SetStrength`/`SetSchedule` remain the prohibition, which is why
+/// the `METHOD_NAMES` set beside it still refuses both.
+#[cfg(feature = "dbus")]
+#[test]
+fn the_client_sends_exactly_the_methods_control_two_declares() {
+    let sent = [
+        method_name(Verb::Toggle),
+        method_name(Verb::SetEnabled),
+        method_name(Verb::On),
+        method_name(Verb::Off),
+    ];
 
-        let mut declared: Vec<&str> = METHOD_NAMES.to_vec();
-        declared.sort_unstable();
-        declared.dedup();
+    let mut declared: Vec<&str> = METHOD_NAMES.to_vec();
+    declared.sort_unstable();
+    declared.dedup();
 
-        // Four verbs collapse onto THREE DISTINCT wire methods — `on` shares `SetEnabled` with the
-        // raw `SetEnabled` verb — so the set is DEDUPED before it is counted. Counting the raw four
-        // entries would assert an impossibility and would pass/fail for the wrong reason.
-        let mut sent: Vec<&str> = sent.to_vec();
-        sent.sort_unstable();
-        sent.dedup();
+    // Four verbs collapse onto THREE DISTINCT wire methods — `on` shares `SetEnabled` with the
+    // raw `SetEnabled` verb — so the set is DEDUPED before it is counted. Counting the raw four
+    // entries would assert an impossibility and would pass/fail for the wrong reason.
+    let mut sent: Vec<&str> = sent.to_vec();
+    sent.sort_unstable();
+    sent.dedup();
 
-        // `Status` is a method the daemon exposes and the client never needs, so the client's set is
-        // a SUBSET of the declared one — asserted as such, rather than as equality, because demanding
-        // equality would force the client to read status it has no reason to read. (Task 2 adds the
-        // `Status()` reader for `status --json`; the subset assertion stays the weaker, correct shape.)
-        assert!(
-            sent.iter().all(|m| declared.contains(m)),
-            "🔴 the client sends {:?}, which is not a subset of the declared methods {declared:?}. A \
+    // `Status` is a method the daemon exposes and the client never needs, so the client's set is
+    // a SUBSET of the declared one — asserted as such, rather than as equality, because demanding
+    // equality would force the client to read status it has no reason to read. (Task 2 adds the
+    // `Status()` reader for `status --json`; the subset assertion stays the weaker, correct shape.)
+    assert!(
+        sent.iter().all(|m| declared.contains(m)),
+        "🔴 the client sends {:?}, which is not a subset of the declared methods {declared:?}. A \
              method the daemon does not export would fail at runtime, on a keybind press.",
-            sent
-        );
-        assert_eq!(
-            sent.len(),
-            3,
-            "🔴 three of the four CONTROL-3 verbs span THREE wire methods: `Toggle`, `SetEnabled` (on \
+        sent
+    );
+    assert_eq!(
+        sent.len(),
+        3,
+        "🔴 three of the four CONTROL-3 verbs span THREE wire methods: `Toggle`, `SetEnabled` (on \
              behalf of `on`) and `Off`. `Off` is one of CONTROL-3's OWN verbs (`toggle|on|off|status`), \
              not a new capability — it exists because collapsing `off` onto `SetEnabled(false)` yielded \
              the STANDING override `Disabled` and made `off-for-now` unreachable. CONTROL-2's \
              prohibition is on `SetStrength`/`SetSchedule`, which must never appear here. Found {} \
              distinct method(s): {sent:?}",
-            sent.len()
-        );
-        assert_eq!(
-            declared.len(),
-            4,
-            "🔴 CONTROL-2's interface is exactly four methods (Toggle, SetEnabled, Status, Off) after \
+        sent.len()
+    );
+    assert_eq!(
+        declared.len(),
+        4,
+        "🔴 CONTROL-2's interface is exactly four methods (Toggle, SetEnabled, Status, Off) after \
              its RECORDED fourth amendment. A fifth must be a deliberate, recorded act."
-        );
-    }
+    );
+}
 
 // ---------------------------------------------------------------------------
 // CONTROL-8's keybind string, and the sysexits usage code
@@ -337,10 +338,13 @@ fn the_keybind_flag_is_an_accepted_no_op() {
 /// co-occur with `EXIT_NOTHING_TO_RESTORE`'s situations.
 #[test]
 fn a_bad_flag_is_the_sysexits_usage_code_not_the_files_legacy_two() {
-    let parsed =
-        meredian::control::client::parse_args(&[std::ffi::OsString::from("--definitely-not-a-flag")]);
-    let kind = parsed.expect_err("\u{1f534} an unknown flag was ACCEPTED. A typo in a keybind that is \
-         silently ignored is a keybind that silently stopped working.");
+    let parsed = meredian::control::client::parse_args(&[std::ffi::OsString::from(
+        "--definitely-not-a-flag",
+    )]);
+    let kind = parsed.expect_err(
+        "\u{1f534} an unknown flag was ACCEPTED. A typo in a keybind that is \
+         silently ignored is a keybind that silently stopped working.",
+    );
     assert_eq!(kind, meredian::control::client::UsageKind::UnknownFlag);
     let code = meredian::control::client::exit_code(&meredian::control::client::Probe::Usage(kind));
     assert_eq!(
@@ -423,7 +427,6 @@ fn the_keybind_line_is_accepted_and_answers_within_the_fifty_millisecond_budget(
     );
 }
 
-
 /// CONTROL-3: "no control path links or calls compositor/wayland adapter code".
 ///
 /// 🔴 THIS IS A SOURCE-SHAPE WITNESS, NOT A BEHAVIOURAL TEST, and the distinction is not
@@ -464,8 +467,7 @@ fn control_paths_never_call_an_adapter_function() {
     for (name, src) in control_paths {
         let hits = src.matches(&needle).count();
         assert_eq!(
-            hits,
-            0,
+            hits, 0,
             "🔴 CONTROL-3: {name} is a control path and must not reach compositor or wayland \
              adapter code, but the assembled needle appears {hits} time(s). A control path that \
              can call an adapter can fail the moment the compositor is not the one it expected."
@@ -495,7 +497,6 @@ fn control_paths_never_call_an_adapter_function() {
          prove nothing."
     );
 }
-
 
 /// 🔴 THE ARM-LEVEL CHECK, AND WHY IT IS NOT THE SAME TEST AS THE FILE-LEVEL ONE ABOVE.
 ///
@@ -528,8 +529,7 @@ fn no_arm_of_a_control_verb_reaches_an_adapter() {
         let text = arm_text(main_rs, &format!("Some(\"{verb}\") =>"));
         let hits = text.matches(&needle).count();
         assert_eq!(
-            hits,
-            0,
+            hits, 0,
             "🔴 CONTROL-3: the `meredian {verb}` arm calls {hits} adapter reference(s). A \
              dispatch arm that can reach adapter code can fail whenever the compositor is not \
              the one it expected — which is exactly the back door the requirement forbids."
@@ -541,7 +541,10 @@ fn no_arm_of_a_control_verb_reaches_an_adapter() {
     // contains no needle. Injecting a real adapter path into a real arm proves the
     // extraction reaches the arm's code AND that the needle matches there.
     let real_toggle = arm_text(main_rs, "Some(\"toggle\") =>");
-    let planted = real_toggle.replace("ExitCode::from(", "let _ = meredian::adapters::inspect; ExitCode::from(");
+    let planted = real_toggle.replace(
+        "ExitCode::from(",
+        "let _ = meredian::adapters::inspect; ExitCode::from(",
+    );
     assert_ne!(
         planted, real_toggle,
         "🔴 THE PLANTING FAILED: the toggle arm no longer contains `ExitCode::from(`, so the \
@@ -596,8 +599,7 @@ fn the_json_branch_of_status_reaches_no_adapter() {
     let region = arm_text(main_rs, "if flags.iter().any(|f| f == \"--json\") {");
     let hits = region.matches(&needle).count();
     assert_eq!(
-        hits,
-        0,
+        hits, 0,
         "🔴 CONTROL-3 names `status [--json]` as a thin D-Bus client, so the `--json` branch must \
          reach no adapter code — but it carries {hits} adapter reference(s). A state reader that can \
          touch the compositor fails on exactly the headless host it exists to serve."
@@ -704,7 +706,10 @@ mod status_json_shape {
         // would be a fixture disagreeing with the producer it stands in for.
         map.insert("desired".to_string(), OwnedValue::from(Str::from(desired)));
         map.insert("applied".to_string(), OwnedValue::from(Str::from(applied)));
-        map.insert("verified".to_string(), OwnedValue::from(Str::from(verified)));
+        map.insert(
+            "verified".to_string(),
+            OwnedValue::from(Str::from(verified)),
+        );
         map
     }
 
@@ -779,7 +784,9 @@ mod status_json_shape {
             .collect();
         let mut previous = 0usize;
         for key in &order {
-            let at = text.find(key.as_str()).unwrap_or_else(|| panic!("🔴 {key} is missing from {text}"));
+            let at = text
+                .find(key.as_str())
+                .unwrap_or_else(|| panic!("🔴 {key} is missing from {text}"));
             assert!(
                 at > previous,
                 "🔴 the keys are out of STATUS_KEYS order in the rendered line: {key} sits at {at}, \
@@ -816,15 +823,16 @@ mod status_json_shape {
     /// written to catch one.
     #[test]
     fn a_missing_honest_status_key_renders_as_unknown_and_never_as_success() {
-        const SUCCESS_WORDS: [&str; 7] =
-            ["ok", "success", "verified", "true", "applied", "yes", "warm"];
+        const SUCCESS_WORDS: [&str; 7] = [
+            "ok", "success", "verified", "true", "applied", "yes", "warm",
+        ];
         let complete = reply(true, 1, 0.0, false, 0);
         for key in ["desired", "applied", "verified"] {
             let mut partial = complete.clone();
             partial.remove(key);
             let text = meredian::control::client::render_status_json(&partial);
-            let parsed: serde_json::Value =
-                serde_json::from_str(&text).expect("🔴 the renderer must emit VALID JSON, not a Debug print");
+            let parsed: serde_json::Value = serde_json::from_str(&text)
+                .expect("🔴 the renderer must emit VALID JSON, not a Debug print");
 
             let value = parsed[key].as_str().unwrap_or_else(|| {
                 panic!("🔴 `{key}` must be present in the rendered document; got {text}")
@@ -848,7 +856,11 @@ mod status_json_shape {
             // PER-KEY assertion rather than a whole-document one: a renderer that defaulted every
             // string to "unknown" would satisfy the loop above and would be hiding two honest
             // values behind one missing key.
-            for other in ["desired", "applied", "verified"].iter().copied().filter(|k| *k != key) {
+            for other in ["desired", "applied", "verified"]
+                .iter()
+                .copied()
+                .filter(|k| *k != key)
+            {
                 let value = parsed[other].as_str().unwrap_or_else(|| {
                     panic!("🔴 only `{key}` was removed, so `{other}` must survive. Got {text}")
                 });
@@ -880,8 +892,8 @@ mod status_json_shape {
     #[test]
     fn the_line_is_valid_json_a_parser_can_read_the_override_key_from() {
         let text = meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 0));
-        let parsed: serde_json::Value =
-            serde_json::from_str(&text).expect("🔴 the renderer must emit VALID JSON, not a Debug print");
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .expect("🔴 the renderer must emit VALID JSON, not a Debug print");
         assert_eq!(
             parsed["override"].as_str(),
             Some("off-for-now"),
@@ -904,7 +916,8 @@ mod status_json_shape {
     #[test]
     fn override_is_the_human_readable_string_for_every_state() {
         for (u, expected) in [(0_u32, "none"), (1, "off-for-now"), (2, "disabled")] {
-            let text = meredian::control::client::render_status_json(&reply(true, u, 0.0, false, 0));
+            let text =
+                meredian::control::client::render_status_json(&reply(true, u, 0.0, false, 0));
             let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
             assert_eq!(
                 parsed["override"].as_str(),
@@ -956,8 +969,7 @@ mod status_json_shape {
     /// produces today.
     #[test]
     fn next_transition_is_a_timestamp_or_json_null_never_1970() {
-        let absent =
-            meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 0));
+        let absent = meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 0));
         let parsed: serde_json::Value = serde_json::from_str(&absent).expect("valid JSON");
         assert!(
             parsed["next_transition"].is_null(),
@@ -966,7 +978,13 @@ mod status_json_shape {
              timestamp for a transition that does not exist."
         );
 
-        let present = meredian::control::client::render_status_json(&reply(true, 1, 0.0, false, 1_790_000_000));
+        let present = meredian::control::client::render_status_json(&reply(
+            true,
+            1,
+            0.0,
+            false,
+            1_790_000_000,
+        ));
         let parsed: serde_json::Value = serde_json::from_str(&present).expect("valid JSON");
         assert_eq!(
             parsed["next_transition"].as_str(),
@@ -986,7 +1004,11 @@ mod status_json_shape {
     fn the_informational_keys_pass_through_unchanged() {
         let text = meredian::control::client::render_status_json(&reply(false, 2, 0.42, true, 0));
         let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
-        assert_eq!(parsed["enabled"].as_bool(), Some(false), "enabled must pass through: {text}");
+        assert_eq!(
+            parsed["enabled"].as_bool(),
+            Some(false),
+            "enabled must pass through: {text}"
+        );
         assert_eq!(
             parsed["transitioning"].as_bool(),
             Some(true),
@@ -1027,7 +1049,10 @@ mod daemonless_status_json {
             // begins serving.
             let mut line = String::new();
             BufReader::new(child.stdout.take().expect("stdout was piped")).read_line(&mut line)?;
-            Ok(Self { child, address: line.trim().to_string() })
+            Ok(Self {
+                child,
+                address: line.trim().to_string(),
+            })
         }
     }
 
@@ -1041,7 +1066,10 @@ mod daemonless_status_json {
 
     /// Skip rather than fail when the host has no `dbus-daemon` — a missing TOOL, not broken code.
     fn private_bus(test: &str) -> Option<PrivateBus> {
-        let probe = Command::new("sh").args(["-c", "command -v dbus-daemon"]).output().ok()?;
+        let probe = Command::new("sh")
+            .args(["-c", "command -v dbus-daemon"])
+            .output()
+            .ok()?;
         if !probe.status.success() {
             eprintln!(
                 "SKIP {test}: no `dbus-daemon` on PATH, so there is no private bus. Missing tool, \
@@ -1068,7 +1096,8 @@ mod daemonless_status_json {
     /// test and not by the machine.
     #[test]
     fn a_reachable_bus_with_no_daemon_exits_seventy_and_prints_no_json() {
-        let Some(bus) = private_bus("a_reachable_bus_with_no_daemon_exits_seventy_and_prints_no_json")
+        let Some(bus) =
+            private_bus("a_reachable_bus_with_no_daemon_exits_seventy_and_prints_no_json")
         else {
             return;
         };
@@ -1189,7 +1218,6 @@ mod daemonless_status_json {
              cannot produce the documented output. Got: {stdout}"
         );
     }
-
 }
 
 /// Extract one match arm's text, from its marker to the close of the first balanced `(...)`.

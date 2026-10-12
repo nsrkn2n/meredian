@@ -201,8 +201,13 @@ pub mod location_cache {
         /// `updated_s` is the clock of the WRITE, which is the record's own age — the same
         /// distinction `CacheFix` makes between `timestamp_s` (the measurement) and `updated_s` (the
         /// write). There is no measurement here to age from, so there is only one clock.
-        Advisory { reason: String, updated_s: u64 },
-        Unknown { kind: String },
+        Advisory {
+            reason: String,
+            updated_s: u64,
+        },
+        Unknown {
+            kind: String,
+        },
     }
 
     /// The parse target. Every field but `kind` is optional so a FUTURE kind's fields are ignored
@@ -269,7 +274,9 @@ pub mod location_cache {
     /// write to somebody else's state directory.
     pub fn cache_path() -> PathBuf {
         cache_path_from(
-            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default(),
             std::env::var_os("XDG_STATE_HOME"),
         )
     }
@@ -482,15 +489,21 @@ pub mod location_cache {
         match raw.kind.as_str() {
             KIND_FIX => read_fix_arm(raw, path),
             KIND_ADVISORY => read_advisory_arm(raw, path),
-            other => Some(CacheRecord::Unknown { kind: other.to_owned() }),
+            other => Some(CacheRecord::Unknown {
+                kind: other.to_owned(),
+            }),
         }
     }
 
     /// The `"fix"` arm, split out so the dispatch above stays one screen.
     fn read_fix_arm(raw: RawRecord, path: &Path) -> Option<CacheRecord> {
-        let (Some(lat), Some(lon), Some(accuracy_m), Some(timestamp_s), Some(updated_s)) =
-            (raw.lat, raw.lon, raw.accuracy_m, raw.timestamp_s, raw.updated_s)
-        else {
+        let (Some(lat), Some(lon), Some(accuracy_m), Some(timestamp_s), Some(updated_s)) = (
+            raw.lat,
+            raw.lon,
+            raw.accuracy_m,
+            raw.timestamp_s,
+            raw.updated_s,
+        ) else {
             eprintln!(
                 "meredian: the last-fix cache at {} is a fix record with a missing field; ignoring \
                  it and falling back to acquisition",
@@ -558,7 +571,10 @@ pub mod location_cache {
             );
             return None;
         };
-        Some(CacheRecord::Advisory { reason, updated_s: raw.updated_s.unwrap_or(0) })
+        Some(CacheRecord::Advisory {
+            reason,
+            updated_s: raw.updated_s.unwrap_or(0),
+        })
     }
 
     /// The usable fix at `path`, or `None` — which covers "no file", "garbage", "a missing field"
@@ -589,10 +605,16 @@ pub struct GridCell {
 /// against `NaN` is false and `contains` therefore reports absence.
 pub fn coarse_grid_cell(lat: f64, lon: f64) -> io::Result<GridCell> {
     if !(-90.0..=90.0).contains(&lat) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "latitude out of range"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "latitude out of range",
+        ));
     }
     if !(-180.0..=180.0).contains(&lon) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "longitude out of range"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "longitude out of range",
+        ));
     }
     Ok(GridCell {
         lat_deg: lat.floor() as i64,
@@ -679,7 +701,10 @@ mod tests {
     fn the_boundaries_themselves_floor_into_the_cell_they_open() {
         assert_eq!(coarse_grid_cell(0.0, 0.0).expect("in range").lat_deg, 0);
         assert_eq!(coarse_grid_cell(90.0, 180.0).expect("in range").lat_deg, 90);
-        assert_eq!(coarse_grid_cell(-90.0, -180.0).expect("in range").lon_deg, -180);
+        assert_eq!(
+            coarse_grid_cell(-90.0, -180.0).expect("in range").lon_deg,
+            -180
+        );
     }
 
     // ---- Out of range is REJECTED, not saturated into a meaningless cell.
@@ -690,13 +715,18 @@ mod tests {
         let err = coarse_grid_cell(1e300, 0.0).expect_err("1e300 is not a latitude");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(coarse_grid_cell(90.1, 0.0).is_err(), "just past the pole");
-        assert!(coarse_grid_cell(-90.1, 0.0).is_err(), "just past the other pole");
+        assert!(
+            coarse_grid_cell(-90.1, 0.0).is_err(),
+            "just past the other pole"
+        );
     }
 
     #[test]
     fn out_of_range_longitude_is_rejected() {
         assert_eq!(
-            coarse_grid_cell(0.0, 180.1).expect_err("just past the antimeridian").kind(),
+            coarse_grid_cell(0.0, 180.1)
+                .expect_err("just past the antimeridian")
+                .kind(),
             io::ErrorKind::InvalidInput
         );
         assert!(coarse_grid_cell(0.0, -180.1).is_err());
@@ -738,7 +768,11 @@ mod tests {
         let path = dir.path().join("state");
         write_private(&path, b"x").expect("a private write");
         let mode = on_disk_mode(&path);
-        assert_eq!(mode & 0o077, 0, "no group or other bits, so nothing is world-readable");
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "no group or other bits, so nothing is world-readable"
+        );
         assert_eq!(mode, 0o600);
     }
 
@@ -753,7 +787,11 @@ mod tests {
             b"bb",
             "truncate(true) — a state file that grew on every write is a bug, not a log"
         );
-        assert_eq!(on_disk_mode(&path), 0o600, "…and the mode survives the rewrite");
+        assert_eq!(
+            on_disk_mode(&path),
+            0o600,
+            "…and the mode survives the rewrite"
+        );
     }
 
     #[test]
@@ -763,8 +801,8 @@ mod tests {
         // Seeded LOOSE at creation rather than tightened afterwards, so this test never itself
         // contains the call form the plan forbids in this file.
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -774,7 +812,11 @@ mod tests {
                 .expect("seed a loose file");
             f.write_all(b"preexisting").expect("seed its contents");
         }
-        assert_eq!(on_disk_mode(&path), 0o644, "the precondition is a genuinely loose file");
+        assert_eq!(
+            on_disk_mode(&path),
+            0o644,
+            "the precondition is a genuinely loose file"
+        );
 
         write_private(&path, b"tight").expect("a private write over it");
         // ⚠️ Recorded honestly rather than asserted as a win: the requested mode is applied only when

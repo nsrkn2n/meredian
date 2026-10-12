@@ -31,15 +31,15 @@ mod topology_fake;
 use meredian::backend::{OutputInfo, SelectorQuality};
 use meredian::config::SelectionSet;
 use meredian::outputs::{
-    requested_names, resolve_set, OutputWarning, Resolution, ResolvedSet, WarningTarget,
+    OutputWarning, Resolution, ResolvedSet, WarningTarget, requested_names, resolve_set,
 };
 use meredian::topology::{
-    validate_no_divergent_clones, Availability, Divergence, HyprctlTopology, NoTopology,
-    OutputTopology,
+    Availability, Divergence, HyprctlTopology, NoTopology, OutputTopology,
+    validate_no_divergent_clones,
 };
 
 use topology_fake::{
-    cloning, mirrored_pair, names, names_of, three_live_outputs, three_way_mirror, FakeTopology,
+    FakeTopology, cloning, mirrored_pair, names, names_of, three_live_outputs, three_way_mirror,
 };
 
 // ---------------------------------------------------------------------------
@@ -75,7 +75,11 @@ fn mirror_of_is_a_first_class_field_on_the_output_shape() {
     );
     let pair = mirrored_pair();
     assert_eq!(pair[0].mirror_of.as_deref(), Some("DP-1"), "the root");
-    assert_eq!(pair[1].mirror_of.as_deref(), Some("DP-1"), "…and the mirror, same identifier");
+    assert_eq!(
+        pair[1].mirror_of.as_deref(),
+        Some("DP-1"),
+        "…and the mirror, same identifier"
+    );
 }
 
 /// The field round-trips through the event stream the adapter publishes, so a consumer sees the
@@ -84,7 +88,9 @@ fn mirror_of_is_a_first_class_field_on_the_output_shape() {
 fn a_clone_group_survives_the_outputs_changed_event() {
     let published = mirrored_pair();
     assert!(
-        published.iter().all(|o| o.mirror_of == Some("DP-1".to_string())),
+        published
+            .iter()
+            .all(|o| o.mirror_of == Some("DP-1".to_string())),
         "every member carries the group: {:?}",
         published.iter().map(|o| &o.mirror_of).collect::<Vec<_>>()
     );
@@ -118,7 +124,10 @@ fn group_expansion_pulls_the_whole_mirror_into_the_resolved_set() {
         );
         assert!(!set.fell_back_to_all);
         assert!(set.unmatched.is_empty());
-        assert!(!warning.is_active(), "asking for a group as a unit is not a failure");
+        assert!(
+            !warning.is_active(),
+            "asking for a group as a unit is not a failure"
+        );
     }
 
     // By REGISTRY NAME too, which is the only route an `Index`-quality output has.
@@ -129,7 +138,11 @@ fn group_expansion_pulls_the_whole_mirror_into_the_resolved_set() {
         &mut warning,
         WarningTarget::Startup,
     );
-    assert_eq!(names(&set), vec![3, 4], "'4' is DP-2's registry global name");
+    assert_eq!(
+        names(&set),
+        vec![3, 4],
+        "'4' is DP-2's registry global name"
+    );
 }
 
 /// The arrival is marked [`Resolution::ByCloneGroup`] and never `ByName`. Reporting `ByName` for
@@ -140,9 +153,21 @@ fn group_expansion_pulls_the_whole_mirror_into_the_resolved_set() {
 #[test]
 fn an_expanded_output_reports_by_clone_group_and_never_by_name() {
     let set = clone_group_expansion(&selection(&["DP-2"], &[]), &mirrored_pair());
-    let by_selector = set.outputs.iter().find(|o| o.registry_name == 4).expect("DP-2");
-    assert_eq!(by_selector.resolution, Resolution::ByName, "the one that was named");
-    let pulled_in = set.outputs.iter().find(|o| o.registry_name == 3).expect("DP-1");
+    let by_selector = set
+        .outputs
+        .iter()
+        .find(|o| o.registry_name == 4)
+        .expect("DP-2");
+    assert_eq!(
+        by_selector.resolution,
+        Resolution::ByName,
+        "the one that was named"
+    );
+    let pulled_in = set
+        .outputs
+        .iter()
+        .find(|o| o.registry_name == 3)
+        .expect("DP-1");
     assert_eq!(pulled_in.resolution, Resolution::ByCloneGroup);
     assert_ne!(pulled_in.resolution, Resolution::ByName);
     assert_ne!(pulled_in.resolution, Resolution::ByIndex);
@@ -175,7 +200,11 @@ fn a_three_way_mirror_is_pulled_whole_from_any_single_member() {
 #[test]
 fn an_exclude_naming_half_a_mirror_is_undone_and_recorded() {
     let set = clone_group_expansion(&selection(&["DP-2"], &["DP-1"]), &mirrored_pair());
-    assert_eq!(names(&set), vec![3, 4], "subtracting DP-1 would half-tint the pair");
+    assert_eq!(
+        names(&set),
+        vec![3, 4],
+        "subtracting DP-1 would half-tint the pair"
+    );
     assert_eq!(
         set.clone_expanded,
         vec!["DP-1".to_string()],
@@ -205,7 +234,10 @@ fn expansion_never_invents_a_group_when_the_source_was_absent() {
     assert!(set.clone_expanded.is_empty());
     // And the fallback still works, so the phase's other invariant is unaffected.
     let set = clone_group_expansion(&selection(&["DP-99"], &[]), &standalone);
-    assert!(set.fell_back_to_all, "an unknown name still falls back to all");
+    assert!(
+        set.fell_back_to_all,
+        "an unknown name still falls back to all"
+    );
 }
 
 /// A mirror nobody asked about is not dragged along: expansion only ever touches groups the
@@ -213,8 +245,20 @@ fn expansion_never_invents_a_group_when_the_source_was_absent() {
 #[test]
 fn an_unrelated_mirror_is_not_dragged_along() {
     let mut outputs = mirrored_pair();
-    outputs.push(cloning(7, "HDMI-A-1", "Lenovo", SelectorQuality::Stable, Some("HDMI-A-1")));
-    outputs.push(cloning(8, "HDMI-A-2", "Lenovo", SelectorQuality::Stable, Some("HDMI-A-1")));
+    outputs.push(cloning(
+        7,
+        "HDMI-A-1",
+        "Lenovo",
+        SelectorQuality::Stable,
+        Some("HDMI-A-1"),
+    ));
+    outputs.push(cloning(
+        8,
+        "HDMI-A-2",
+        "Lenovo",
+        SelectorQuality::Stable,
+        Some("HDMI-A-1"),
+    ));
     let set = clone_group_expansion(&selection(&["DP-2"], &[]), &outputs);
     assert_eq!(names(&set), vec![3, 4], "only the group that was asked for");
     assert_eq!(set.clone_expanded, vec!["DP-1".to_string()]);
@@ -262,22 +306,32 @@ fn a_divergent_pair_is_divergent_naming_the_group_and_both_members() {
     let verdict = validate_no_divergent_clones(&names_of(&["DP-1", "DP-2"]), &topology);
     assert_eq!(
         verdict,
-        Divergence::Divergent { group: "DP-1".to_string(), members: names_of(&["DP-1", "DP-2"]) }
+        Divergence::Divergent {
+            group: "DP-1".to_string(),
+            members: names_of(&["DP-1", "DP-2"])
+        }
     );
     let (group, members) = verdict.divergent().expect("must be divergent");
     assert_eq!(group, "DP-1", "the group the message has to name");
     assert_eq!(members, names_of(&["DP-1", "DP-2"]), "…and both monitors");
     assert!(
-        !verdict.divergent().map(|(g, _)| g.is_empty()).unwrap_or(true),
+        !verdict
+            .divergent()
+            .map(|(g, _)| g.is_empty())
+            .unwrap_or(true),
         "the group name must never be empty"
     );
 
     // …and against the REAL parser's output over the repo's own shipped fixture, so the
     // judgement is witnessed through the production code path and not only through a fake.
-    let hyprctl = HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_identity.json"));
+    let hyprctl =
+        HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_identity.json"));
     assert_eq!(
         validate_no_divergent_clones(&names_of(&["DP-1", "HDMI-A-1"]), &hyprctl),
-        Divergence::Divergent { group: "DP-1".to_string(), members: names_of(&["DP-1", "HDMI-A-1"]) },
+        Divergence::Divergent {
+            group: "DP-1".to_string(),
+            members: names_of(&["DP-1", "HDMI-A-1"])
+        },
         "the fixture's DP-1 + HDMI-A-1 pair IS a divergent request"
     );
 }
@@ -296,7 +350,8 @@ fn an_identical_group_request_is_accepted() {
             "{requested:?} asks for the whole group as a unit"
         );
     }
-    let hyprctl = HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_identity.json"));
+    let hyprctl =
+        HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_identity.json"));
     for requested in [names_of(&["DP-1"]), names_of(&["HDMI-A-1"])] {
         assert_eq!(
             validate_no_divergent_clones(&requested, &hyprctl),
@@ -343,7 +398,11 @@ fn an_absent_topology_accepts_every_request() {
 fn a_reported_source_with_no_mirrors_also_accepts_everything() {
     let hyprctl =
         HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_warm.json"));
-    assert!(hyprctl.availability().reported(), "{:?}", hyprctl.availability());
+    assert!(
+        hyprctl.availability().reported(),
+        "{:?}",
+        hyprctl.availability()
+    );
     assert_eq!(
         validate_no_divergent_clones(&names_of(&["eDP-1", "DP-2", "DP-3"]), &hyprctl),
         Divergence::None,
@@ -352,14 +411,16 @@ fn a_reported_source_with_no_mirrors_also_accepts_everything() {
     // …and the two states are NOT the same value, which is what makes the honest-absence warning
     // possible at all.
     assert_ne!(hyprctl.availability(), NoTopology.availability());
-    assert!(matches!(NoTopology.availability(), Availability::Absent { .. }));
+    assert!(matches!(
+        NoTopology.availability(),
+        Availability::Absent { .. }
+    ));
 }
 
 /// Two independent groups, each named once, is the ordinary multi-monitor configuration.
 #[test]
 fn one_member_from_each_of_two_groups_is_accepted() {
-    let topology =
-        FakeTopology::groups(&[("DP-1", &["DP-2"]), ("HDMI-A-1", &["HDMI-A-2"])]);
+    let topology = FakeTopology::groups(&[("DP-1", &["DP-2"]), ("HDMI-A-1", &["HDMI-A-2"])]);
     assert_eq!(
         validate_no_divergent_clones(&names_of(&["DP-1", "HDMI-A-1"]), &topology),
         Divergence::None,
@@ -384,7 +445,10 @@ fn the_reported_group_is_a_function_of_the_topology_not_the_request_order() {
     let topology = FakeTopology::mirrored("DP-1", &["DP-2"]);
     let forward = validate_no_divergent_clones(&names_of(&["DP-1", "DP-2"]), &topology);
     let reversed = validate_no_divergent_clones(&names_of(&["DP-2", "DP-1"]), &topology);
-    assert_eq!(forward.divergent().map(|(g, _)| g), reversed.divergent().map(|(g, _)| g));
+    assert_eq!(
+        forward.divergent().map(|(g, _)| g),
+        reversed.divergent().map(|(g, _)| g)
+    );
     assert_eq!(forward.divergent().map(|(g, _)| g), Some("DP-1"));
     let Divergence::Divergent { members, .. } = reversed else {
         panic!("must be divergent");
@@ -415,7 +479,10 @@ fn a_repeated_member_is_one_request_not_two() {
 #[test]
 fn an_empty_request_is_accepted() {
     let topology = FakeTopology::mirrored("DP-1", &["DP-2"]);
-    assert_eq!(validate_no_divergent_clones(&[], &topology), Divergence::None);
+    assert_eq!(
+        validate_no_divergent_clones(&[], &topology),
+        Divergence::None
+    );
 }
 
 /// 🔴 **`requested_names` IS THE DIRECT SET, WHICH IS THE ONE THING THAT MAKES THE JUDGEMENT
@@ -445,7 +512,11 @@ fn the_direct_request_and_the_clone_complete_set_are_two_different_things() {
         "two direct members — the shape the judge refuses"
     );
     let resolved = clone_group_expansion(&both, &outputs);
-    assert_eq!(names(&resolved), vec![3, 4], "…and the same set, calm as ever");
+    assert_eq!(
+        names(&resolved),
+        vec![3, 4],
+        "…and the same set, calm as ever"
+    );
     assert!(
         resolved.clone_expanded.is_empty(),
         "nothing was added: the pair was already whole"
@@ -465,7 +536,10 @@ fn the_direct_request_and_the_clone_complete_set_are_two_different_things() {
         requested_names(&selection(&["DP-99"], &[]), &outputs).is_empty(),
         "an unknown name is not a request for any output"
     );
-    assert!(requested_names(&selection(&[], &[]), &outputs).is_empty(), "an empty include");
+    assert!(
+        requested_names(&selection(&[], &[]), &outputs).is_empty(),
+        "an empty include"
+    );
 }
 
 /// The end-to-end shape a user's file produces: `include` → `requested_names` → the judgement.
@@ -479,16 +553,31 @@ fn the_whole_chain_from_a_config_selection_to_a_verdict() {
         validate_no_divergent_clones(&requested_names(sel, &outputs), &topology)
     };
 
-    assert_eq!(verdict_for(&selection(&["DP-1"], &[])), Divergence::None, "one half");
-    assert_eq!(verdict_for(&selection(&["DP-2"], &[])), Divergence::None, "the other half");
     assert_eq!(
-        verdict_for(&selection(&["DP-1", "DP-2"], &[])).divergent().map(|(g, _)| g),
-        verdict_for(&selection(&["DP-2", "DP-1"], &[])).divergent().map(|(g, _)| g),
+        verdict_for(&selection(&["DP-1"], &[])),
+        Divergence::None,
+        "one half"
+    );
+    assert_eq!(
+        verdict_for(&selection(&["DP-2"], &[])),
+        Divergence::None,
+        "the other half"
+    );
+    assert_eq!(
+        verdict_for(&selection(&["DP-1", "DP-2"], &[]))
+            .divergent()
+            .map(|(g, _)| g),
+        verdict_for(&selection(&["DP-2", "DP-1"], &[]))
+            .divergent()
+            .map(|(g, _)| g),
         "the same group is reported whichever order the user wrote"
     );
     assert_eq!(
         verdict_for(&selection(&["DP-1", "DP-2"], &[])),
-        Divergence::Divergent { group: "DP-1".to_string(), members: names_of(&["DP-1", "DP-2"]) },
+        Divergence::Divergent {
+            group: "DP-1".to_string(),
+            members: names_of(&["DP-1", "DP-2"])
+        },
         "both halves named separately is the refused shape"
     );
     assert_eq!(
@@ -516,7 +605,10 @@ fn the_gate_accepts_a_request_that_names_one_member_of_a_clone_group() {
     let gate = meredian::daemon::mirror_gate(&selection(&["DP-1"], &[]), &outputs, &topology);
     assert_eq!(gate, meredian::daemon::MirrorGate::Validated);
     assert!(gate.is_accepted());
-    assert!(!gate.is_skipped(), "the check RAN — that is not the same as being skipped");
+    assert!(
+        !gate.is_skipped(),
+        "the check RAN — that is not the same as being skipped"
+    );
     assert_eq!(gate.divergent(), None);
 }
 
@@ -536,8 +628,14 @@ fn the_gate_refuses_a_request_that_names_both_halves_of_a_clone_group() {
             members: names_of(&["DP-1", "DP-2"])
         }
     );
-    assert!(!gate.is_accepted(), "this is the one arm that stops the run");
-    assert_eq!(gate.divergent(), Some(("DP-1", &names_of(&["DP-1", "DP-2"])[..])));
+    assert!(
+        !gate.is_accepted(),
+        "this is the one arm that stops the run"
+    );
+    assert_eq!(
+        gate.divergent(),
+        Some(("DP-1", &names_of(&["DP-1", "DP-2"])[..]))
+    );
 }
 
 /// 🔴 **THE HONEST-ABSENCE ARM, AND IT IS THE ONE THIS HOST'S SHAPE MAKES REAL.** A source that
@@ -553,30 +651,37 @@ fn the_gate_skips_with_a_reason_when_the_source_could_not_look() {
         let meredian::daemon::MirrorGate::Skipped { reason } = &gate else {
             panic!("{include:?} must be SKIPPED, not judged: {gate:?}");
         };
-        assert!(gate.is_accepted(), "an unavailable source accepts every request");
+        assert!(
+            gate.is_accepted(),
+            "an unavailable source accepts every request"
+        );
         assert!(gate.is_skipped(), "…and says it skipped rather than passed");
-        assert!(!reason.is_empty(), "the reason must name why, in words a user can act on");
+        assert!(
+            !reason.is_empty(),
+            "the reason must name why, in words a user can act on"
+        );
     }
 
     // …and the REAL absent implementation, so this arm is witnessed with the type production
     // hands the adapter on a host where `hyprctl` could not be read.
-    let gate = meredian::daemon::mirror_gate(
-        &selection(&["DP-1", "DP-2"], &[]),
-        &outputs,
-        &NoTopology,
-    );
+    let gate =
+        meredian::daemon::mirror_gate(&selection(&["DP-1", "DP-2"], &[]), &outputs, &NoTopology);
     let meredian::daemon::MirrorGate::Skipped { reason } = &gate else {
         panic!("NoTopology must be Skipped: {gate:?}");
     };
     assert!(gate.is_accepted());
-    assert!(reason.contains("UNKNOWN"), "the reason must name the mirror state as unknown: {reason}");
+    assert!(
+        reason.contains("UNKNOWN"),
+        "the reason must name the mirror state as unknown: {reason}"
+    );
 }
 
 /// A source that looked and found NO mirrors is `Validated`, not `Skipped`. These are different
 /// states with different sentences, which is the whole reason `Availability` exists.
 #[test]
 fn the_gate_distinguishes_looked_and_found_nothing_from_could_not_look() {
-    let looked = HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_warm.json"));
+    let looked =
+        HyprctlTopology::from_captured(include_str!("fixtures/hyprctl/monitors_warm.json"));
     let could_not = FakeTopology::absent();
     assert!(
         looked.availability().reported() != could_not.availability().reported(),
@@ -621,7 +726,10 @@ fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
         .split("fn run_loop(")
         .nth(1)
         .expect("🔴 `fn run_loop(` is missing from main.rs, so this check cannot see it at all");
-    let end = run_loop[1..].find("\n}").map(|i| i + 1).unwrap_or(run_loop.len());
+    let end = run_loop[1..]
+        .find("\n}")
+        .map(|i| i + 1)
+        .unwrap_or(run_loop.len());
     let run_loop = &run_loop[..end];
     let gate_calls = run_loop.matches("mirror_gate(").count();
     assert_eq!(
@@ -632,11 +740,13 @@ fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
 
     // 2. AFTER the backend is built — i.e. after enumeration, which is the only point at which
     //    clone groups are knowable at all.
-    let backend_at = run_loop
-        .find("hyprland_backend_concrete")
-        .expect("🔴 the compositor-contact arm is missing from `run_loop`, so the gate's position \
-                 relative to enumeration cannot be measured");
-    let gate_at = run_loop.find("mirror_gate(").expect("🔴 the gate call is missing");
+    let backend_at = run_loop.find("hyprland_backend_concrete").expect(
+        "🔴 the compositor-contact arm is missing from `run_loop`, so the gate's position \
+                 relative to enumeration cannot be measured",
+    );
+    let gate_at = run_loop
+        .find("mirror_gate(")
+        .expect("🔴 the gate call is missing");
     assert!(
         backend_at < gate_at,
         "D3: divergence is a TOPOLOGY-DEPENDENT error, so it can only be judged once the adapter \
@@ -645,10 +755,10 @@ fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
 
     // 3. BEFORE the first thing that can mutate. `hydrate` contains LIFECYCLE-3's explicit
     //    identity apply, which is the first CTM write of the run.
-    let hydrate_at = run_loop
-        .find("hydration::hydrate(")
-        .expect("🔴 the hydration call is missing from `run_loop`, so 'before the first \
-                 mutation' cannot be measured");
+    let hydrate_at = run_loop.find("hydration::hydrate(").expect(
+        "🔴 the hydration call is missing from `run_loop`, so 'before the first \
+                 mutation' cannot be measured",
+    );
     assert!(
         gate_at < hydrate_at,
         "D3: NO pixel may change before the exit-4 check. `hydrate` performs the explicit \
@@ -658,7 +768,9 @@ fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
 
     // 4. Nothing in between may apply either: `AppState::new` is where the daemon becomes able to
     //    tick, and `tick` reconciles.
-    let state_at = run_loop.find("AppState::new(").expect("🔴 `AppState::new(` is missing");
+    let state_at = run_loop
+        .find("AppState::new(")
+        .expect("🔴 `AppState::new(` is missing");
     assert!(
         gate_at < state_at,
         "the gate must precede the state that can start committing. gate={gate_at}, state={state_at}"
@@ -674,7 +786,10 @@ fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
         .split("pub fn mirror_gate(")
         .nth(1)
         .expect("🔴 `pub fn mirror_gate(` must exist in src/daemon.rs");
-    let gate_body_end = gate_fn[1..].find("\n}").map(|i| i + 1).unwrap_or(gate_fn.len());
+    let gate_body_end = gate_fn[1..]
+        .find("\n}")
+        .map(|i| i + 1)
+        .unwrap_or(gate_fn.len());
     let gate_sig = &gate_fn[..gate_body_end];
     assert!(
         !gate_sig.contains("&mut"),
@@ -690,8 +805,10 @@ fn the_exit_four_gate_sits_after_enumeration_and_before_the_first_mutation() {
         .split("fn load_and_run(")
         .nth(1)
         .expect("`fn load_and_run(` must exist");
-    let static_end =
-        static_path[1..].find("\nfn ").map(|i| i + 1).unwrap_or(static_path.len());
+    let static_end = static_path[1..]
+        .find("\nfn ")
+        .map(|i| i + 1)
+        .unwrap_or(static_path.len());
     let static_path = &static_path[..static_end];
     assert!(
         !static_path.contains("mirror_gate"),

@@ -41,15 +41,15 @@ pub mod core;
 //
 // ⚠️ `daemon` is a FOURTH such departure (plan 03-04): LIFECYCLE-1's `calloop` loop, its `AppState`
 // owned BY VALUE, and the two named timer slots. Also a top-level sibling of `core/`, NOT a member.
-pub mod backend;
-pub mod protocol;
 pub mod adapters;
+pub mod backend;
 pub mod backend_gate;
-pub mod detect;
-pub mod reconcile;
-pub mod status;
-pub mod startup_fade;
 pub mod daemon;
+pub mod detect;
+pub mod protocol;
+pub mod reconcile;
+pub mod startup_fade;
+pub mod status;
 
 // ⚠️ `hydration` is a FIFTH such departure (plan 03-05): LIFECYCLE-3's six startup steps, with an
 // injectable `HydrationSink` carrying a MONOTONIC STEP INDEX so the order is a whole-vector equality
@@ -68,8 +68,8 @@ pub mod notify;
 // that it "performs no zoneinfo read", so the read lives here while the DST-ambiguity POLICY stays in
 // core. The process-local type is used ONLY as a cross-check in one test, never as a source: it follows
 // `$TZ`, and `$TZ` is unset on a machine whose localtime is America/Detroit.
-pub mod timezone;
 pub mod privacy;
+pub mod timezone;
 
 // ⚠️ `control` is an EIGHTH such departure (plan 04-01): CONTROL-1's bus identity and CONTROL-2's fixed
 // method set. A top-level sibling of `core/`, NOT a member — and the load-bearing detail is that only

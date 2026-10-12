@@ -39,7 +39,7 @@ use meredian::core::engine::{Engine, TimeSample};
 use meredian::core::solar::Location;
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{self, AppState, CoreMsg, MOVE_TRIGGER_M};
-use meredian::location::{great_circle_m, Fix, FixSource, LocationQuality};
+use meredian::location::{Fix, FixSource, LocationQuality, great_circle_m};
 
 // ---------------------------------------------------------------------------
 // RESEARCH Q-E's coordinates. `const`, so a mutation cannot silently re-seed the fixture — and the
@@ -65,18 +65,29 @@ fn utc_offset() -> FixedOffset {
 fn base() -> DateTime<Utc> {
     // 2026-03-28T22:00:00Z — the evening before Central Europe's spring-forward, so a +1 → +2
     // offset change is the transition Berlin actually makes rather than an arbitrary different one.
-    Utc.with_ymd_and_hms(2026, 3, 28, 22, 0, 0).single().expect("a unique UTC instant")
+    Utc.with_ymd_and_hms(2026, 3, 28, 22, 0, 0)
+        .single()
+        .expect("a unique UTC instant")
 }
 
 fn at(base: DateTime<Utc>, elapsed: Duration, offset: FixedOffset) -> TimeSample {
     // `monotonic_elapsed` tracks the SAME synthetic clock as `utc_now`, so CORE-13's skew detector
     // sees exactly zero skew unless a test injects some. A skew signal nobody asked for is a bug in
     // the generator, not a finding.
-    TimeSample { utc_now: base + elapsed, offset, monotonic_elapsed: Some(elapsed) }
+    TimeSample {
+        utc_now: base + elapsed,
+        offset,
+        monotonic_elapsed: Some(elapsed),
+    }
 }
 
 fn fix(lat: f64, lon: f64, accuracy_m: f64, timestamp: (u64, u64)) -> Fix {
-    Fix { lat, lon, accuracy_m, timestamp }
+    Fix {
+        lat,
+        lon,
+        accuracy_m,
+        timestamp,
+    }
 }
 
 fn geoclue_quality(timestamp: (u64, u64)) -> LocationQuality {
@@ -109,7 +120,11 @@ fn cache_quality() -> LocationQuality {
 fn post(state: &mut AppState, location: Location, observed: TimeSample, quality: LocationQuality) {
     daemon::handle_core_msg(
         state,
-        CoreMsg::LocationAccepted { location, observed, quality },
+        CoreMsg::LocationAccepted {
+            location,
+            observed,
+            quality,
+        },
     );
 }
 
@@ -133,8 +148,16 @@ fn state_with_backend(backend: Box<dyn meredian::backend::CtmBackend>) -> AppSta
 /// unfailable.
 fn core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig::default(),
     }
 }
@@ -146,8 +169,16 @@ fn one_output_state() -> AppState {
 /// On 18:00, off 06:00 — the pair `tests/daemon_lifecycle.rs` uses, wrapping midnight.
 fn manual_core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -184,11 +215,17 @@ fn manual_schedule_state() -> AppState {
 #[test]
 fn first_geoclue_fix_forwards() {
     let mut state = one_output_state();
-    assert_eq!(state.location_last, None, "🔴 PLANTED POSITIVE: no reference point yet");
+    assert_eq!(
+        state.location_last, None,
+        "🔴 PLANTED POSITIVE: no reference point yet"
+    );
 
     post(
         &mut state,
-        Location { lat: LONDON.0, lon: LONDON.1 },
+        Location {
+            lat: LONDON.0,
+            lon: LONDON.1,
+        },
         at(base(), Duration::zero(), utc_offset()),
         geoclue_quality(T),
     );
@@ -196,7 +233,10 @@ fn first_geoclue_fix_forwards() {
     let (generation, armed, location) = state_of(&state);
     assert_eq!(
         location,
-        Some(Location { lat: LONDON.0, lon: LONDON.1 }),
+        Some(Location {
+            lat: LONDON.0,
+            lon: LONDON.1
+        }),
         "🔴 the ONLY writer of `snapshot().location` is the LocationAccepted arm, so this proves the \
          engine was called at all"
     );
@@ -205,7 +245,10 @@ fn first_geoclue_fix_forwards() {
         "and the schedule recomputed: the generation advanced off its no-location floor (got \
          {generation})"
     );
-    assert!(armed.is_some(), "and a deadline is armed, because a location now exists");
+    assert!(
+        armed.is_some(),
+        "and a deadline is armed, because a location now exists"
+    );
     assert_eq!(
         state.location_last,
         Some((LONDON.0, LONDON.1)),
@@ -227,7 +270,10 @@ fn a_100_metre_move_does_not_recompute() {
     let mut state = one_output_state();
     post(
         &mut state,
-        Location { lat: LONDON.0, lon: LONDON.1 },
+        Location {
+            lat: LONDON.0,
+            lon: LONDON.1,
+        },
         at(base(), Duration::zero(), utc_offset()),
         geoclue_quality(T),
     );
@@ -241,11 +287,17 @@ fn a_100_metre_move_does_not_recompute() {
          the case below would not be testing the gate at all. (lon + 0.001deg was expected to be \
          about 85 m)"
     );
-    assert!(distance_m > 1.0, "and it must actually MOVE — 0 m would pass vacuously");
+    assert!(
+        distance_m > 1.0,
+        "and it must actually MOVE — 0 m would pass vacuously"
+    );
 
     post(
         &mut state,
-        Location { lat: moved_to.0, lon: moved_to.1 },
+        Location {
+            lat: moved_to.0,
+            lon: moved_to.1,
+        },
         at(base(), Duration::seconds(300), utc_offset()),
         geoclue_quality((T.0 + 300, 0)),
     );
@@ -256,7 +308,10 @@ fn a_100_metre_move_does_not_recompute() {
         "🔴 a sub-5 km fix must NOT recompute: the generation held (was {gen_before}, now \
          {gen_after})"
     );
-    assert_eq!(armed_after, armed_before, "and the armed deadline did not move");
+    assert_eq!(
+        armed_after, armed_before,
+        "and the armed deadline did not move"
+    );
 
     // ⚠️ **MEASURED: AT 69 m THE GENERATION AND DEADLINE ASSERTIONS ABOVE ARE VACUOUS, AND THAT IS
     // RECORDED RATHER THAN SMOOTHED OVER.** `core::solar` resolves sunrise/sunset to whole SECONDS,
@@ -273,7 +328,10 @@ fn a_100_metre_move_does_not_recompute() {
     // the same pair of assertions has something to fail on there.
     assert_eq!(
         location_after,
-        Some(Location { lat: LONDON.0, lon: LONDON.1 }),
+        Some(Location {
+            lat: LONDON.0,
+            lon: LONDON.1
+        }),
         "and the engine still resolves the OLD coordinates — the fix never reached core"
     );
     assert_eq!(
@@ -312,14 +370,31 @@ fn a_small_move_still_lands_in_the_cache_status_reads() {
     let record = meredian::privacy::location_cache::read_fix_at(&cache_path)
         .expect("the record is readable");
     assert_eq!(record.lat(), LONDON.0, "the new latitude");
-    assert_eq!(record.lon(), LONDON.1 + 0.001, "🔴 and the new longitude — the gate cannot touch it");
+    assert_eq!(
+        record.lon(),
+        LONDON.1 + 0.001,
+        "🔴 and the new longitude — the gate cannot touch it"
+    );
 
     // And the gate: the posted message reaches `handle_core_msg` and is declined.
     let msg = rx.try_recv().expect("the fix was posted inward");
     let mut state = one_output_state();
-    if let CoreMsg::LocationAccepted { location, observed, quality } = msg {
+    if let CoreMsg::LocationAccepted {
+        location,
+        observed,
+        quality,
+    } = msg
+    {
         // Seed the ruler first, so this is a MOVE rather than a first fix.
-        post(&mut state, Location { lat: LONDON.0, lon: LONDON.1 }, observed, quality);
+        post(
+            &mut state,
+            Location {
+                lat: LONDON.0,
+                lon: LONDON.1,
+            },
+            observed,
+            quality,
+        );
         let gen_before = state_of(&state).0;
         post(&mut state, location, observed, quality);
         assert_eq!(
@@ -344,7 +419,10 @@ fn a_4_2_km_move_does_not_recompute() {
     let mut state = one_output_state();
     post(
         &mut state,
-        Location { lat: LONDON.0, lon: LONDON.1 },
+        Location {
+            lat: LONDON.0,
+            lon: LONDON.1,
+        },
         at(base(), Duration::zero(), utc_offset()),
         geoclue_quality(T),
     );
@@ -364,13 +442,19 @@ fn a_4_2_km_move_does_not_recompute() {
     let mut control = one_output_state();
     post(
         &mut control,
-        Location { lat: LONDON.0, lon: LONDON.1 },
+        Location {
+            lat: LONDON.0,
+            lon: LONDON.1,
+        },
         at(base(), Duration::zero(), utc_offset()),
         cache_quality(),
     );
     post(
         &mut control,
-        Location { lat: moved_to.0, lon: moved_to.1 },
+        Location {
+            lat: moved_to.0,
+            lon: moved_to.1,
+        },
         at(base(), Duration::seconds(300), utc_offset()),
         config_quality(),
     );
@@ -388,20 +472,36 @@ fn a_4_2_km_move_does_not_recompute() {
 
     post(
         &mut state,
-        Location { lat: moved_to.0, lon: moved_to.1 },
+        Location {
+            lat: moved_to.0,
+            lon: moved_to.1,
+        },
         at(base(), Duration::seconds(300), utc_offset()),
         geoclue_quality((T.0 + 300, 0)),
     );
 
     let (gen_after, armed_after, location_after) = state_of(&state);
-    assert_eq!(gen_after, gen_before, "🔴 the generation held: {gen_before} → {gen_after}");
-    assert_eq!(armed_after, armed_before, "🔴 and the armed deadline did NOT move");
+    assert_eq!(
+        gen_after, gen_before,
+        "🔴 the generation held: {gen_before} → {gen_after}"
+    );
+    assert_eq!(
+        armed_after, armed_before,
+        "🔴 and the armed deadline did NOT move"
+    );
     assert_eq!(
         location_after,
-        Some(Location { lat: LONDON.0, lon: LONDON.1 }),
+        Some(Location {
+            lat: LONDON.0,
+            lon: LONDON.1
+        }),
         "and the engine never saw the new coordinates"
     );
-    assert_eq!(state.location_last, Some((LONDON.0, LONDON.1)), "the ruler did not move");
+    assert_eq!(
+        state.location_last,
+        Some((LONDON.0, LONDON.1)),
+        "the ruler did not move"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -418,7 +518,10 @@ fn london_to_oxford_82_6_km_recomputes() {
     let mut state = one_output_state();
     post(
         &mut state,
-        Location { lat: LONDON.0, lon: LONDON.1 },
+        Location {
+            lat: LONDON.0,
+            lon: LONDON.1,
+        },
         at(base(), Duration::zero(), utc_offset()),
         geoclue_quality(T),
     );
@@ -434,20 +537,33 @@ fn london_to_oxford_82_6_km_recomputes() {
 
     post(
         &mut state,
-        Location { lat: OXFORD.0, lon: OXFORD.1 },
+        Location {
+            lat: OXFORD.0,
+            lon: OXFORD.1,
+        },
         at(base(), Duration::seconds(600), utc_offset()),
         geoclue_quality((T.0 + 600, 0)),
     );
 
     let (gen_after, armed_after, location_after) = state_of(&state);
-    assert!(gen_after > gen_before, "82.6 km recomputes: {gen_before} → {gen_after}");
+    assert!(
+        gen_after > gen_before,
+        "82.6 km recomputes: {gen_before} → {gen_after}"
+    );
     assert_ne!(armed_after, armed_before, "and the deadline actually moved");
     assert_eq!(
         location_after,
-        Some(Location { lat: OXFORD.0, lon: OXFORD.1 }),
+        Some(Location {
+            lat: OXFORD.0,
+            lon: OXFORD.1
+        }),
         "the engine resolves Oxford now"
     );
-    assert_eq!(state.location_last, Some(OXFORD), "and the ruler moved with it");
+    assert_eq!(
+        state.location_last,
+        Some(OXFORD),
+        "and the ruler moved with it"
+    );
 }
 
 /// 🔴 **THE LONGITUDE DELTA AT THE EQUATOR WHOSE GREAT-CIRCLE DISTANCE IS *EXACTLY* THE THRESHOLD
@@ -513,7 +629,10 @@ fn exactly_5000_metres_forwards() {
 
     post(
         &mut state,
-        Location { lat: 0.0, lon: delta },
+        Location {
+            lat: 0.0,
+            lon: delta,
+        },
         at(base(), Duration::seconds(600), utc_offset()),
         geoclue_quality((T.0 + 600, 0)),
     );
@@ -524,7 +643,13 @@ fn exactly_5000_metres_forwards() {
         "🔴 EXACTLY 5 000 m must recompute: `>=`, not `>`. A strict comparison leaves the \
          generation at {gen_before}."
     );
-    assert_eq!(location_after, Some(Location { lat: 0.0, lon: delta }));
+    assert_eq!(
+        location_after,
+        Some(Location {
+            lat: 0.0,
+            lon: delta
+        })
+    );
     assert_eq!(state.location_last, Some((0.0, delta)));
 }
 
@@ -553,7 +678,10 @@ fn metres_4999_does_not() {
 
     post(
         &mut state,
-        Location { lat: 0.0, lon: delta },
+        Location {
+            lat: 0.0,
+            lon: delta,
+        },
         at(base(), Duration::seconds(600), utc_offset()),
         geoclue_quality((T.0 + 600, 0)),
     );
@@ -564,13 +692,20 @@ fn metres_4999_does_not() {
         "🔴 4 999 m must NOT recompute; a `>=` that had become `>` would still pass this one, which \
          is why `exactly_5000_metres_forwards` is the case that decides the polarity."
     );
-    assert_eq!(state.location_last, Some((0.0, 0.0)), "the ruler did not move");
+    assert_eq!(
+        state.location_last,
+        Some((0.0, 0.0)),
+        "the ruler did not move"
+    );
 }
 
 /// 🔴 **THE `MOVE_TRIGGER_M` CONSTANT'S OWN EXACTNESS, ASSERTED SO A RETUNING IS VISIBLE.**
 #[test]
 fn the_move_trigger_is_exactly_five_thousand_metres() {
-    assert_eq!(MOVE_TRIGGER_M, 5_000.0, "`~5 km` rounds to 5000, and the value is the decision");
+    assert_eq!(
+        MOVE_TRIGGER_M, 5_000.0,
+        "`~5 km` rounds to 5000, and the value is the decision"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -588,7 +723,10 @@ fn config_seed_always_forwards_despite_a_close_cached_fix() {
     // The cache-sourced London fix, as the startup seeding posts it.
     post(
         &mut state,
-        Location { lat: LONDON.0, lon: LONDON.1 },
+        Location {
+            lat: LONDON.0,
+            lon: LONDON.1,
+        },
         at(base(), Duration::zero(), utc_offset()),
         cache_quality(),
     );
@@ -597,11 +735,17 @@ fn config_seed_always_forwards_despite_a_close_cached_fix() {
     // A Config post 100 m away — past a distance measurement, far below the threshold.
     let moved_to = (LONDON.0, LONDON.1 + 0.001);
     let distance_m = great_circle_m(LONDON.0, LONDON.1, moved_to.0, moved_to.1);
-    assert!(distance_m < MOVE_TRIGGER_M, "the fixture is a sub-threshold move: {distance_m} m");
+    assert!(
+        distance_m < MOVE_TRIGGER_M,
+        "the fixture is a sub-threshold move: {distance_m} m"
+    );
 
     post(
         &mut state,
-        Location { lat: moved_to.0, lon: moved_to.1 },
+        Location {
+            lat: moved_to.0,
+            lon: moved_to.1,
+        },
         at(base(), Duration::seconds(300), utc_offset()),
         config_quality(),
     );
@@ -609,7 +753,10 @@ fn config_seed_always_forwards_despite_a_close_cached_fix() {
     let (_, _, location_after) = state_of(&state);
     assert_eq!(
         location_after,
-        Some(Location { lat: moved_to.0, lon: moved_to.1 }),
+        Some(Location {
+            lat: moved_to.0,
+            lon: moved_to.1
+        }),
         "🔴 the Config seed reached the engine regardless of how close it is to the cached fix"
     );
     // ⚠️ **NOT ASSERTED: THAT THE GENERATION ADVANCED.** Measured, it does not — and that is the
@@ -621,9 +768,12 @@ fn config_seed_always_forwards_despite_a_close_cached_fix() {
     // What DOES have teeth is `location_after` above: only `engine.handle` writes
     // `snapshot().location`, so a gate that distance-gated the Config tier would have left the
     // engine at London and that assertion would fail.
-    assert_eq!(state.location_last, Some(moved_to), "and the ruler followed the Config pair");
+    assert_eq!(
+        state.location_last,
+        Some(moved_to),
+        "and the ruler followed the Config pair"
+    );
 }
-
 
 // ---------------------------------------------------------------------------
 // 5. P-15's DST re-arm, reached through the location path
@@ -664,12 +814,21 @@ fn berlin_dst_offset_change_rearms_the_timer() {
     // A location accepted while Berlin is still on winter time, at 22:00Z = 23:00 local.
     post(
         &mut state,
-        Location { lat: BERLIN.0, lon: BERLIN.1 },
+        Location {
+            lat: BERLIN.0,
+            lon: BERLIN.1,
+        },
         at(base(), Duration::zero(), winter),
         geoclue_quality(T),
     );
     let (gen_after_location, armed_winter, location) = state_of(&state);
-    assert_eq!(location, Some(Location { lat: BERLIN.0, lon: BERLIN.1 }));
+    assert_eq!(
+        location,
+        Some(Location {
+            lat: BERLIN.0,
+            lon: BERLIN.1
+        })
+    );
     let armed_winter = armed_winter.expect("a location with a live schedule arms a deadline");
     assert!(
         gen_after_location > 0,
@@ -679,7 +838,9 @@ fn berlin_dst_offset_change_rearms_the_timer() {
     // The same wall clock an hour later in UTC, now on summer time: 21:00Z = 23:00 local at +02:00.
     daemon::handle_core_msg(
         &mut state,
-        CoreMsg::OffsetChanged { observed: at(base(), Duration::hours(-1), summer) },
+        CoreMsg::OffsetChanged {
+            observed: at(base(), Duration::hours(-1), summer),
+        },
     );
     let (gen_after_offset, armed_summer, _) = state_of(&state);
     let armed_summer = armed_summer.expect("the re-arm still leaves a deadline armed");

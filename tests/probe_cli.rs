@@ -40,7 +40,10 @@ fn bin() -> &'static str {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(bin()).args(args).output().expect("spawn meredian")
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("spawn meredian")
 }
 
 fn run_without_wayland_env(args: &[&str]) -> Output {
@@ -65,7 +68,9 @@ fn stderr(out: &Output) -> String {
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("exit code is always present on unix and windows")
+    out.status
+        .code()
+        .expect("exit code is always present on unix and windows")
 }
 
 fn wayland_env_present() -> bool {
@@ -80,7 +85,11 @@ fn wayland_env_present() -> bool {
 fn no_arguments_is_a_usage_error_and_prints_usage_on_stderr() {
     let out = run(&[]);
     assert_eq!(code(&out), 2, "a bare `meredian` is a usage error");
-    assert!(stdout(&out).is_empty(), "usage belongs on stderr, not stdout: {:?}", stdout(&out));
+    assert!(
+        stdout(&out).is_empty(),
+        "usage belongs on stderr, not stdout: {:?}",
+        stdout(&out)
+    );
     assert!(stderr(&out).contains("usage:"), "{}", stderr(&out));
     // The usage text must list BOTH subcommands now.
     assert!(stderr(&out).contains("probe"), "{}", stderr(&out));
@@ -95,11 +104,23 @@ fn check_config_keeps_phase_ones_exit_codes() {
     let bad = dir.path().join("bad.toml");
     std::fs::write(&bad, "[tint]\ntemperatur = 4500\n").expect("write");
 
-    assert_eq!(code(&run(&["check-config", good.to_str().expect("utf8")])), 0, "valid is 0");
-    assert_eq!(code(&run(&["check-config", bad.to_str().expect("utf8")])), 4, "invalid is 4");
+    assert_eq!(
+        code(&run(&["check-config", good.to_str().expect("utf8")])),
+        0,
+        "valid is 0"
+    );
+    assert_eq!(
+        code(&run(&["check-config", bad.to_str().expect("utf8")])),
+        4,
+        "invalid is 4"
+    );
     // An empty TOML document is valid and `validate()` fills defaults — Phase 1's documented
     // behaviour, re-asserted so a schema change cannot quietly turn /dev/null into a 4.
-    assert_eq!(code(&run(&["check-config", "/dev/null"])), 0, "an empty document is valid");
+    assert_eq!(
+        code(&run(&["check-config", "/dev/null"])),
+        0,
+        "an empty document is valid"
+    );
 }
 
 /// The argv off-by-one Phase 1 fixed. `args.first()` is the subcommand and the path is
@@ -127,7 +148,10 @@ fn help_is_zero_and_names_probe() {
         let out = run(&[flag]);
         assert_eq!(code(&out), 0, "`meredian {flag}` is 0");
         let text = format!("{}{}", stdout(&out), stderr(&out));
-        assert!(text.contains("probe"), "`{flag}` must mention probe: {text}");
+        assert!(
+            text.contains("probe"),
+            "`{flag}` must mention probe: {text}"
+        );
     }
 }
 
@@ -190,7 +214,9 @@ this run cannot distinguish `the compositor has no CTM protocol` from `meredian 
 registry`. stdout: {text:?}"
     );
     assert!(
-        listed.iter().any(|l| l.trim_start().starts_with("wl_compositor ")),
+        listed
+            .iter()
+            .any(|l| l.trim_start().starts_with("wl_compositor ")),
         "POSITIVE CONTROL FAILED: `wl_compositor` is a core Wayland interface every compositor \
 must advertise, and it is not in the listing {listed:?} — the registry was not actually read"
     );
@@ -198,7 +224,9 @@ must advertise, and it is not in the listing {listed:?} — the registry was not
     // The target must not appear among the listing entries — asserted independently of the verdict,
     // so a verdict that lies about its own listing fails.
     assert!(
-        !listed.iter().any(|l| l.trim_start().starts_with("hyprland_ctm_control_manager_v1")),
+        !listed.iter().any(|l| l
+            .trim_start()
+            .starts_with("hyprland_ctm_control_manager_v1")),
         "the verdict and the listing must agree: {verdict} but the listing has {listed:?}"
     );
 
@@ -217,7 +245,10 @@ must advertise, and it is not in the listing {listed:?} — the registry was not
     );
 
     // No count assertion, and no assertion about any other global's presence. See the module doc.
-    assert!(!err.contains("panicked"), "a panic must not be reported as a verdict: {err:?}");
+    assert!(
+        !err.contains("panicked"),
+        "a panic must not be reported as a verdict: {err:?}"
+    );
 }
 
 /// The other half of the same conflation: with **no** Wayland environment there is no compositor
@@ -242,13 +273,22 @@ stdout: {text:?}\nstderr: {:?}",
 #[test]
 fn probe_without_a_wayland_environment_exits_four() {
     let out = run_without_wayland_env(&["probe"]);
-    assert_eq!(code(&out), 4, "stdout: {:?}\nstderr: {:?}", stdout(&out), stderr(&out));
+    assert_eq!(
+        code(&out),
+        4,
+        "stdout: {:?}\nstderr: {:?}",
+        stdout(&out),
+        stderr(&out)
+    );
     let err = stderr(&out);
     assert!(
         err.contains("WAYLAND_DISPLAY") && err.contains("XDG_RUNTIME_DIR"),
         "the message must name both variables so the user knows what to set: {err}"
     );
-    assert!(err.contains("environment error"), "and must say which kind of failure it is: {err}");
+    assert!(
+        err.contains("environment error"),
+        "and must say which kind of failure it is: {err}"
+    );
 }
 
 /// LIVE. On this machine (`niri`) `meredian probe` must honestly report `Absent` and exit 2, and
@@ -271,7 +311,11 @@ fn probe_on_this_machine_reports_absent_and_never_guesses_a_zero_setting() {
     // `unknown` here because **`hyprctl` is not installed on this machine**. On a real Hyprland
     // box it reads an integer, and the `unknown` claim below stops being available.
     if text.contains("result:     Absent") {
-        assert_eq!(code(&out), 2, "no CTM protocol is `no capability` (2), never 4");
+        assert_eq!(
+            code(&out),
+            2,
+            "no CTM protocol is `no capability` (2), never 4"
+        );
         assert!(text.contains("capability: None"), "{text}");
     } else {
         // A Hyprland session: `Present` or `PresentButDisabled` are both legitimate, and both must
@@ -285,8 +329,14 @@ fn probe_on_this_machine_reports_absent_and_never_guesses_a_zero_setting() {
 
     // Wherever the verdict landed, the read values must be shown, and an unreadable one must read
     // `unknown` — never `0`, which would mean "disable".
-    assert!(text.contains("render:non_shader_cm="), "the settings must be reported: {text}");
-    assert!(text.contains("render:ctm_animation="), "including ctm_animation: {text}");
+    assert!(
+        text.contains("render:non_shader_cm="),
+        "the settings must be reported: {text}"
+    );
+    assert!(
+        text.contains("render:ctm_animation="),
+        "including ctm_animation: {text}"
+    );
     assert!(
         !text.contains("render:non_shader_cm=0\n"),
         "an option this build could not read must not be rendered as 0 (disable): {text}"
@@ -305,7 +355,10 @@ fn the_verdict_goes_to_stdout_and_diagnostics_to_stderr() {
     let out = run(&["probe"]);
     let text = stdout(&out);
     let err = stderr(&out);
-    assert!(text.contains("result:"), "the verdict must be on stdout: {text:?}");
+    assert!(
+        text.contains("result:"),
+        "the verdict must be on stdout: {text:?}"
+    );
     assert!(
         !text.contains("meredian:"),
         "diagnostics must not pollute stdout: {text:?}"
@@ -323,7 +376,11 @@ fn the_verdict_goes_to_stdout_and_diagnostics_to_stderr() {
 #[test]
 fn probe_with_an_unknown_flag_is_a_usage_error_not_a_config_error() {
     let out = run(&["probe", "--make-it-so"]);
-    assert_eq!(code(&out), 2, "a bad flag is a usage error; 4 is reserved for config files");
+    assert_eq!(
+        code(&out),
+        2,
+        "a bad flag is a usage error; 4 is reserved for config files"
+    );
     assert!(stderr(&out).contains("unknown flag"), "{}", stderr(&out));
     assert!(stderr(&out).contains("usage:"), "{}", stderr(&out));
 }
@@ -358,11 +415,20 @@ fn the_binary_returns_the_codes_the_library_names() {
         }
     }
 
-    assert_eq!(exit_code_for(&report(ProbeResult::Present, None)), ExitCode::SUCCESS);
-    assert_eq!(exit_code_for(&report(ProbeResult::Absent, None)), ExitCode::from(2));
+    assert_eq!(
+        exit_code_for(&report(ProbeResult::Present, None)),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        exit_code_for(&report(ProbeResult::Absent, None)),
+        ExitCode::from(2)
+    );
     assert_eq!(
         exit_code_for(&report(
-            ProbeResult::PresentButDisabled { reason: "r".into(), remediation: "x".into() },
+            ProbeResult::PresentButDisabled {
+                reason: "r".into(),
+                remediation: "x".into()
+            },
             None,
         )),
         ExitCode::from(2),

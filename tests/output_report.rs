@@ -61,7 +61,12 @@ fn fixture() -> Vec<OutputInfo> {
         output(2, "eDP-1", "Chimei Innolux 0x14C3", SelectorQuality::Stable),
         output(3, "HDMI-A-1", "Dell U2723QE 27\"", SelectorQuality::Stable),
         output(4, "DP-1", "AMD Radeon PRO WX 3200", SelectorQuality::Stable),
-        output(5, "", "a description with no name", SelectorQuality::BestEffort),
+        output(
+            5,
+            "",
+            "a description with no name",
+            SelectorQuality::BestEffort,
+        ),
         output(6, "", "", SelectorQuality::Index),
     ]
 }
@@ -69,7 +74,12 @@ fn fixture() -> Vec<OutputInfo> {
 /// Resolve one selection against `outputs`, with a fresh warning machine (so a test that cares
 /// only about rows cannot observe another test's latch).
 fn resolve(selection: &SelectionSet, outputs: &[OutputInfo]) -> meredian::outputs::ResolvedSet {
-    resolve_set(selection, outputs, &mut OutputWarning::new(), WarningTarget::Startup)
+    resolve_set(
+        selection,
+        outputs,
+        &mut OutputWarning::new(),
+        WarningTarget::Startup,
+    )
 }
 
 /// The display name of one rendered row line: the first whitespace-delimited token, which is
@@ -99,11 +109,19 @@ fn every_live_output_appears_exactly_once_in_enumeration_order() {
     // Exactly once, in the TEXT: each display name heads exactly one line.
     let text = render_report(&rows, DEFAULT_NAME_WIDTH);
     let data: Vec<&str> = text.lines().skip(1).collect();
-    assert_eq!(data.len(), outputs.len(), "header plus one line per output:\n{text}");
+    assert_eq!(
+        data.len(),
+        outputs.len(),
+        "header plus one line per output:\n{text}"
+    );
     let mut heads: Vec<&str> = data.iter().map(|l| line_token(l)).collect();
     heads.sort_unstable();
     heads.dedup();
-    assert_eq!(heads.len(), outputs.len(), "no display name appears twice:\n{text}");
+    assert_eq!(
+        heads.len(),
+        outputs.len(),
+        "no display name appears twice:\n{text}"
+    );
 }
 
 /// The NAME column shows the compositor's own handle, and a below-v4 bind gets the registry
@@ -124,7 +142,10 @@ fn a_below_v4_output_shows_a_registry_name_and_never_a_fabricated_one() {
         .iter()
         .find(|r| r.registry_name == 6)
         .expect("the Index output is live and must be listed");
-    assert_eq!(index.name, None, "no name event can arrive below wl_output v4");
+    assert_eq!(
+        index.name, None,
+        "no name event can arrive below wl_output v4"
+    );
     assert_eq!(index.quality, SelectorQuality::Index);
     assert!(!index.selected, "this selection did not name it");
     assert_eq!(index.resolution, Resolution::ByIndex);
@@ -139,8 +160,14 @@ fn a_below_v4_output_shows_a_registry_name_and_never_a_fabricated_one() {
         .lines()
         .find(|l| line_token(l) == "registry-6")
         .unwrap_or_else(|| panic!("the Index row must show registry-6:\n{text}"));
-    assert!(line.contains("Index"), "its quality is reported verbatim:\n{text}");
-    assert!(line.contains("index"), "and the step that can answer for it:\n{text}");
+    assert!(
+        line.contains("Index"),
+        "its quality is reported verbatim:\n{text}"
+    );
+    assert!(
+        line.contains("index"),
+        "and the step that can answer for it:\n{text}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +224,10 @@ fn the_quality_column_reports_all_three_tiers_verbatim() {
     let rows = report_rows(&resolve(&SelectionSet::all(), &outputs), &outputs);
     let text = render_report(&rows, DEFAULT_NAME_WIDTH);
     for word in ["Stable", "BestEffort", "Index"] {
-        assert!(text.contains(word), "the quality column must carry {word}:\n{text}");
+        assert!(
+            text.contains(word),
+            "the quality column must carry {word}:\n{text}"
+        );
     }
 }
 
@@ -226,11 +256,17 @@ fn selection_state_distinguishes_a_named_output_from_a_clone_group_arrival() {
     let resolved = resolve(&selection, &outputs);
     let rows = report_rows(&resolved, &outputs);
 
-    let named = rows.iter().find(|r| r.registry_name == 4).expect("DP-1 is live");
+    let named = rows
+        .iter()
+        .find(|r| r.registry_name == 4)
+        .expect("DP-1 is live");
     assert!(named.selected);
     assert_eq!(named.resolution, Resolution::ByName);
 
-    let expanded = rows.iter().find(|r| r.registry_name == 7).expect("DP-2 is live");
+    let expanded = rows
+        .iter()
+        .find(|r| r.registry_name == 7)
+        .expect("DP-2 is live");
     assert!(expanded.selected, "the whole clone group joins the set");
     assert_eq!(
         expanded.resolution,
@@ -238,7 +274,10 @@ fn selection_state_distinguishes_a_named_output_from_a_clone_group_arrival() {
         "the half the user never named must not be reported as selected by a selector"
     );
 
-    let untouched = rows.iter().find(|r| r.registry_name == 2).expect("eDP-1 is live");
+    let untouched = rows
+        .iter()
+        .find(|r| r.registry_name == 2)
+        .expect("eDP-1 is live");
     assert!(!untouched.selected);
     assert_eq!(
         untouched.resolution,
@@ -273,7 +312,10 @@ fn a_mirrored_output_shows_its_group_and_a_plain_one_stays_blank() {
         .lines()
         .find(|l| line_token(l) == "DP-1")
         .expect("DP-1 is listed");
-    assert!(mirrored.contains("group=DP-1"), "the group is named:\n{text}");
+    assert!(
+        mirrored.contains("group=DP-1"),
+        "the group is named:\n{text}"
+    );
 
     let plain = text
         .lines()
@@ -328,10 +370,17 @@ fn the_json_carries_the_same_fields_with_lowercase_tokens() {
         .iter()
         .find(|o| o["registry_name"] == 6)
         .expect("the Index output is in the document");
-    assert_eq!(index["name"], serde_json::Value::Null, "no fabricated name in JSON either");
+    assert_eq!(
+        index["name"],
+        serde_json::Value::Null,
+        "no fabricated name in JSON either"
+    );
     assert_eq!(index["quality"], "index");
     assert_eq!(index["resolution"], "index");
-    assert_eq!(index["selected"], false, "this selection named DP-1, not it");
+    assert_eq!(
+        index["selected"], false,
+        "this selection named DP-1, not it"
+    );
     assert_eq!(index["mirror_of"], serde_json::Value::Null);
 
     // The two views cannot disagree about the steps this fixture produces. Each word is
@@ -354,7 +403,8 @@ fn the_empty_selection_reports_the_all_step_rather_than_a_selector() {
     let outputs = fixture();
     let rows = report_rows(&resolve(&SelectionSet::all(), &outputs), &outputs);
     assert!(
-        rows.iter().all(|r| r.selected && r.resolution == Resolution::All),
+        rows.iter()
+            .all(|r| r.selected && r.resolution == Resolution::All),
         "an empty include selects everything, and no chain step answered: {rows:?}"
     );
     let text = render_report(&rows, DEFAULT_NAME_WIDTH);
@@ -420,7 +470,10 @@ fn column_alignment_holds_when_the_longest_name_shortens_and_lengthens() {
         long_name.len() + 2,
         "a longer name widens the column instead of truncating:\n{long}"
     );
-    assert!(long.contains(long_name), "the full name is never lost:\n{long}");
+    assert!(
+        long.contains(long_name),
+        "the full name is never lost:\n{long}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -522,7 +575,10 @@ fn help_exits_zero_and_names_both_flags() {
         text.contains("usage: meredian outputs [--json] [--width <n>]"),
         "the usage line names both flags: {text}"
     );
-    assert!(text.contains("--json") && text.contains("--width"), "{text}");
+    assert!(
+        text.contains("--json") && text.contains("--width"),
+        "{text}"
+    );
     assert!(
         text.contains("0 = report printed") && text.contains("nothing to enumerate"),
         "the exit codes are documented in the help: {text}"
@@ -538,7 +594,10 @@ fn help_exits_zero_and_names_both_flags() {
 #[test]
 fn a_selector_argument_is_a_usage_error_never_a_filter() {
     let scratch = Scratch::new("selector");
-    for args in [&["outputs", "DP-1"][..], &["outputs", "--selector", "DP-1"][..]] {
+    for args in [
+        &["outputs", "DP-1"][..],
+        &["outputs", "--selector", "DP-1"][..],
+    ] {
         let out = run(args, &scratch);
         assert_eq!(
             out.status.code(),
@@ -644,8 +703,14 @@ fn the_live_report_lists_every_output_with_honest_columns() {
     );
 
     let (header, rows) = report_lines(&stdout_of(&out));
-    assert!(header.starts_with("NAME"), "the header names the first column: {header:?}");
-    assert!(!rows.is_empty(), "a live session must enumerate at least one output");
+    assert!(
+        header.starts_with("NAME"),
+        "the header names the first column: {header:?}"
+    );
+    assert!(
+        !rows.is_empty(),
+        "a live session must enumerate at least one output"
+    );
     for row in &rows {
         let tokens: Vec<&str> = row.split_whitespace().collect();
         assert!(
@@ -693,7 +758,12 @@ fn the_live_report_surfaces_the_unknown_selector_fallback() {
     let scratch = Scratch::new("bogus");
     scratch.write_default_config("[outputs]\ninclude = [\"MEREDIAN-NO-SUCH-OUTPUT\"]\n");
     let out = run(&["outputs"], &scratch);
-    assert_eq!(out.status.code(), Some(0), "the fallback is not an error: {}", stderr_of(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the fallback is not an error: {}",
+        stderr_of(&out)
+    );
 
     let err = stderr_of(&out);
     assert!(
@@ -709,6 +779,9 @@ fn the_live_report_surfaces_the_unknown_selector_fallback() {
             tokens[2], "all",
             "a fallback row reports `all`, never a fabricated selector step: {row:?}"
         );
-        assert_eq!(tokens[3], "selected", "the fallback tints everything: {row:?}");
+        assert_eq!(
+            tokens[3], "selected",
+            "the fallback tints everything: {row:?}"
+        );
     }
 }

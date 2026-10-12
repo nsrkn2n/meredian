@@ -30,12 +30,10 @@ use std::time::Duration;
 
 use meredian::adapters::fake::FakeBackend;
 use meredian::backend::CtmBackend;
-use meredian::daemon;
 use meredian::core::engine::{Input, TimeSample};
 use meredian::core::mat3::ColorDomain;
-use meredian::core::{
-    CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig,
-};
+use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
+use meredian::daemon;
 
 /// The identity payload, s24.8.
 const IDENTITY_WIRE: [i32; 9] = [256, 0, 0, 0, 256, 0, 0, 0, 256];
@@ -79,7 +77,11 @@ impl NotifySocket {
         let sock = UnixDatagram::bind(&path).expect("bind AF_UNIX/SOCK_DGRAM");
         sock.set_read_timeout(Some(Duration::from_secs(2)))
             .expect("a read timeout, so a missing datagram fails rather than hangs");
-        Self { path, sock, _dir: dir }
+        Self {
+            path,
+            sock,
+            _dir: dir,
+        }
     }
 
     /// How many datagrams are waiting, and their contents. `WouldBlock`/`TimedOut` counts as **zero**.
@@ -97,7 +99,7 @@ impl NotifySocket {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return out
+                    return out;
                 }
                 Err(e) => panic!("reading the notify socket failed: {e}"),
             }
@@ -129,12 +131,20 @@ fn two_outputs() -> FakeBackend {
 /// A manual schedule, so the schedule resolves against a wall-clock rule. See the note on
 /// `hydration_order`'s determinism test for why `Auto` + no location cannot carry an instant.
 fn manual_cfg() -> CoreConfig {
-    let time =
-        |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).expect("a whole-hour wall-clock time is valid");
+    let time = |h, m| {
+        chrono::NaiveTime::from_hms_opt(h, m, 0).expect("a whole-hour wall-clock time is valid")
+    };
     CoreConfig {
         tint: TintConfig::default(),
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
-        schedule: ScheduleConfig { mode: ScheduleMode::Manual, on: time(18, 0), off: time(6, 0) },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
+        schedule: ScheduleConfig {
+            mode: ScheduleMode::Manual,
+            on: time(18, 0),
+            off: time(6, 0),
+        },
     }
 }
 
@@ -185,7 +195,11 @@ fn ready_is_sent_exactly_once_and_only_after_hydration_completes() {
     });
 
     // ---- THE POSITIVE HALF. Exactly one, and it says READY.
-    assert_eq!(datagrams.len(), 1, "exactly ONE datagram must arrive — {datagrams:?}");
+    assert_eq!(
+        datagrams.len(),
+        1,
+        "exactly ONE datagram must arrive — {datagrams:?}"
+    );
     assert!(
         datagrams[0].starts_with("READY=1"),
         "the datagram must announce readiness, got {:?}",
@@ -224,7 +238,10 @@ fn ready_is_sent_exactly_once_and_only_after_hydration_completes() {
 fn no_datagram_is_sent_when_hydration_stops_at_the_probe() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sock = NotifySocket::bind();
-    assert!(sock.drain().is_empty(), "pre-condition: the socket starts empty");
+    assert!(
+        sock.drain().is_empty(),
+        "pre-condition: the socket starts empty"
+    );
 
     let (datagrams, steps_reported) = with_notify_socket(&sock.path, || {
         let mut backend = two_outputs();
@@ -246,7 +263,8 @@ fn no_datagram_is_sent_when_hydration_stops_at_the_probe() {
         "the fake really did stop at step 2, so the negative control is exercising the right path"
     );
     assert_eq!(
-        datagrams.len(), 0,
+        datagrams.len(),
+        0,
         "a hydration that failed must send NO datagram — a daemon announcing readiness and then \\
          reporting no capability has told systemd a falsehood"
     );
@@ -284,13 +302,21 @@ fn notify_is_a_silent_no_op_when_there_is_no_systemd() {
 
     // `io::Error` has no `PartialEq`, so the verdict is compared as a bool — the point is that it
     // succeeded, not which zero-sized error it did not return.
-    assert!(outcomes.0.is_ok(), "`ready` must be a no-op with no socket, got {:?}", outcomes.0);
+    assert!(
+        outcomes.0.is_ok(),
+        "`ready` must be a no-op with no socket, got {:?}",
+        outcomes.0
+    );
     assert!(
         outcomes.1.is_ok(),
         "`watchdog_ping` must be a no-op with no socket, got {:?}",
         outcomes.1
     );
-    assert!(outcomes.2.is_ok(), "`stopping` must be a no-op with no socket, got {:?}", outcomes.2);
+    assert!(
+        outcomes.2.is_ok(),
+        "`stopping` must be a no-op with no socket, got {:?}",
+        outcomes.2
+    );
     assert_eq!(
         outcomes.3, None,
         "and no watchdog is configured without an exported interval, so no timer is armed"
@@ -312,16 +338,16 @@ fn notify_is_a_silent_no_op_when_there_is_no_systemd() {
 fn the_production_path_seeds_the_shadow_between_hydration_and_the_loop() {
     let main_src = include_str!("../src/main.rs");
 
-    let seed = main_src
-        .find("daemon::seed_shadow(&mut state")
-        .expect("`src/main.rs` MUST seed the shadow — M54 deleted this call and every behavioural test \
-                 stayed green, because they all drive `seed_shadow` directly");
+    let seed = main_src.find("daemon::seed_shadow(&mut state").expect(
+        "`src/main.rs` MUST seed the shadow — M54 deleted this call and every behavioural test \
+                 stayed green, because they all drive `seed_shadow` directly",
+    );
     let hydrate = main_src
         .find("hydration::hydrate(&mut sink")
         .expect("the hydration call must exist");
-    let loop_start = main_src
-        .find("daemon::start_after_hydration(")
-        .expect("the loop must be started through `start_after_hydration`, which is where READY=1 lives");
+    let loop_start = main_src.find("daemon::start_after_hydration(").expect(
+        "the loop must be started through `start_after_hydration`, which is where READY=1 lives",
+    );
 
     assert!(
         hydrate < seed,
@@ -355,7 +381,10 @@ fn the_production_path_seeds_the_shadow_between_hydration_and_the_loop() {
 fn stopping_is_announced_before_the_manager_is_destroyed() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sock = NotifySocket::bind();
-    assert!(sock.drain().is_empty(), "pre-condition: the socket starts empty");
+    assert!(
+        sock.drain().is_empty(),
+        "pre-condition: the socket starts empty"
+    );
 
     // A SECOND HANDLE ON THE SAME SOCKET, for the destroyer to read from.
     //
@@ -364,33 +393,38 @@ fn stopping_is_announced_before_the_manager_is_destroyed() {
     // and `connect` only fixes the default peer for sending — so the first attempt at this test used a
     // connected reader, found an empty queue at destroy time, and would have "passed" for the wrong
     // reason under the mutation. `try_clone` is a second descriptor on the same receiving socket.
-    let reader = sock.sock.try_clone().expect("a second handle on the notify socket");
+    let reader = sock
+        .sock
+        .try_clone()
+        .expect("a second handle on the notify socket");
 
     // How many datagrams had arrived BY THE TIME the destroyer ran.
     let seen_at_destroy = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorder = seen_at_destroy.clone();
 
     let (after, state) = with_notify_socket(&sock.path, || {
-        let mut state = ready_state().with_destroyer(Box::new(move |_b: &mut dyn meredian::backend::CtmBackend| {
-            let mut buf = [0u8; 4096];
-            let mut got = Vec::new();
-            loop {
-                match reader.recv(&mut buf) {
-                    Ok(n) => got.push(String::from_utf8_lossy(&buf[..n]).into_owned()),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break
+        let mut state = ready_state().with_destroyer(Box::new(
+            move |_b: &mut dyn meredian::backend::CtmBackend| {
+                let mut buf = [0u8; 4096];
+                let mut got = Vec::new();
+                loop {
+                    match reader.recv(&mut buf) {
+                        Ok(n) => got.push(String::from_utf8_lossy(&buf[..n]).into_owned()),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
-            *recorder.lock().expect("unpoisoned") = got;
-            true
-        }));
+                *recorder.lock().expect("unpoisoned") = got;
+                true
+            },
+        ));
         let code = state.shutdown();
         assert_eq!(code, 0, "a clean shutdown exits 0");
         (sock.drain(), state)
@@ -410,7 +444,10 @@ fn stopping_is_announced_before_the_manager_is_destroyed() {
         at_destroy[0]
     );
     // The positive control: the destroyer really ran, and nothing arrived after it either.
-    assert_eq!(state.resets, 1, "the destroyer ran exactly once — otherwise the above proves nothing");
+    assert_eq!(
+        state.resets, 1,
+        "the destroyer ran exactly once — otherwise the above proves nothing"
+    );
     eprintln!("DEBUG sock_path={:?}", sock.path);
     assert_eq!(
         after.len(),
@@ -512,12 +549,13 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
 
     let mut backend = two_outputs();
     let mut sink = meredian::hydration::RecordingSink::default();
-    let mut hydrated =
-        meredian::hydration::hydrate(&mut sink, cfg, &mut backend, sample).expect("hydration succeeds");
+    let mut hydrated = meredian::hydration::hydrate(&mut sink, cfg, &mut backend, sample)
+        .expect("hydration succeeds");
 
     // The shadow, seeded from the POST-hydration snapshot — the same call `src/main.rs` makes.
-    let shadow = meredian::startup_fade::reconstruct(&hydrated.engine.snapshot(), sample.utc_now, duration)
-        .expect("a manual schedule 15 minutes into its fade IS reconstructible");
+    let shadow =
+        meredian::startup_fade::reconstruct(&hydrated.engine.snapshot(), sample.utc_now, duration)
+            .expect("a manual schedule 15 minutes into its fade IS reconstructible");
     let at = sample.utc_now;
     let warm_matrix = shadow.matrix_at(at);
     assert!(
@@ -532,8 +570,12 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     //
     // ⚠️ So the engine is driven through a REAL transition at the reconstructed anchor first, which is
     // the only way it grows a fade of its own.
-    let anchor = meredian::startup_fade::shadow_anchor(&hydrated.engine.snapshot(), sample.utc_now, duration)
-        .expect("a manual schedule mid-fade has a derivable anchor");
+    let anchor = meredian::startup_fade::shadow_anchor(
+        &hydrated.engine.snapshot(),
+        sample.utc_now,
+        duration,
+    )
+    .expect("a manual schedule mid-fade has a derivable anchor");
     //
     // ⚠️ The ORDER of the two fires is load-bearing and was got wrong on the first attempt: the engine
     // must first ADVANCE PAST the boundary (observed at `sample`, i.e. after it) so the schedule's
@@ -541,12 +583,16 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     // `fade.begin` starts a fade whose anchor is the real one. Doing them the other way round leaves the
     // fade anchored at `sample`, and the engine then reports IDENTITY at `sample` — which is what the
     // first attempt measured. Both fires read their generation from the engine; nothing is hard-coded.
-    let at_anchor = TimeSample { utc_now: anchor, ..sample };
+    let at_anchor = TimeSample {
+        utc_now: anchor,
+        ..sample
+    };
     for observed in [sample, at_anchor] {
         let generation = hydrated.engine.snapshot().schedule.generation;
-        hydrated
-            .engine
-            .handle(Input::TransitionTimerFired { generation, observed });
+        hydrated.engine.handle(Input::TransitionTimerFired {
+            generation,
+            observed,
+        });
     }
     let engine_frame = hydrated
         .engine
@@ -555,13 +601,12 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
         .expect("an engine mid-fade emits a frame");
 
     // The shadow's own polled frame, not a hand-constructed one.
-    let mut poller = meredian::startup_fade::reconstruct(
-        &hydrated.engine.snapshot(),
-        sample.utc_now,
-        duration,
-    )
-    .expect("reconstructible");
-    let shadow_frame = poller.poll(sample.utc_now).expect("a mid-fade shadow polls Some");
+    let mut poller =
+        meredian::startup_fade::reconstruct(&hydrated.engine.snapshot(), sample.utc_now, duration)
+            .expect("reconstructible");
+    let shadow_frame = poller
+        .poll(sample.utc_now)
+        .expect("a mid-fade shadow polls Some");
 
     assert_eq!(
         shadow_frame.matrix, engine_frame.matrix,
@@ -571,7 +616,10 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
         shadow_frame.progress, engine_frame.progress,
         "and on the same progress — the raw ramp parameter is what the fade is defined by"
     );
-    assert_eq!(engine_frame.progress, 0.5, "900 s into 1800 s is exactly half");
+    assert_eq!(
+        engine_frame.progress, 0.5,
+        "900 s into 1800 s is exactly half"
+    );
     assert_eq!(
         engine_frame.matrix.c[4], WARM_C4,
         "the measured mid-fade green coefficient. Plan 03-06 quotes 0.8775171705552682 for this slot; \
@@ -587,10 +635,16 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     let mut reconciler = meredian::reconcile::Reconciler::s24_8();
     // 06-06: no selection here — the full live list is the all-selected case.
     let all: Vec<u32> = backend.outputs().iter().map(|o| o.registry_name).collect();
-    reconciler.reconcile(&mut backend, &frame, &all).expect("a LinearLight frame is appliable");
+    reconciler
+        .reconcile(&mut backend, &frame, &all)
+        .expect("a LinearLight frame is appliable");
     backend.flush();
 
-    assert_eq!(backend.commits().len(), 1, "the first frame after a mid-fade restart commits once");
+    assert_eq!(
+        backend.commits().len(),
+        1,
+        "the first frame after a mid-fade restart commits once"
+    );
     for (name, payload) in &backend.commits()[0].writes {
         assert_eq!(
             *payload, WARM_WIRE,
@@ -613,10 +667,12 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     // is also exactly what a restarted daemon looks like.
     let mut fresh_backend = two_outputs();
     let mut fresh_sink = meredian::hydration::RecordingSink::default();
-    let fresh = meredian::hydration::hydrate(&mut fresh_sink, manual_cfg(), &mut fresh_backend, sample)
-        .expect("hydration succeeds");
+    let fresh =
+        meredian::hydration::hydrate(&mut fresh_sink, manual_cfg(), &mut fresh_backend, sample)
+            .expect("hydration succeeds");
 
-    let mut state = meredian::daemon::AppState::new(fresh.engine, Box::new(fresh_backend), duration);
+    let mut state =
+        meredian::daemon::AppState::new(fresh.engine, Box::new(fresh_backend), duration);
     state.generation = state.engine.snapshot().schedule.generation;
     assert!(
         meredian::daemon::seed_shadow(&mut state, sample.utc_now, duration),
@@ -631,7 +687,10 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     let current = state.generation;
     daemon::handle_core_msg(
         &mut state,
-        daemon::CoreMsg::TransitionFired { generation: current, observed: sample },
+        daemon::CoreMsg::TransitionFired {
+            generation: current,
+            observed: sample,
+        },
     );
     assert!(
         state.shadow.is_none(),

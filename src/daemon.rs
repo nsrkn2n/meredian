@@ -110,9 +110,9 @@
 //! `core`'s whole design refuses — `meredian-ci` bans that spelling BY NAME under `src/core/` for
 //! this reason, and the ban is not lifted here.
 
+use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration as StdDuration;
-use std::process::ExitCode;
 
 use calloop::channel::{Channel, Sender as ChannelSender};
 use calloop::ping::{Ping, PingSource, make_ping};
@@ -122,16 +122,16 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::backend::{AdapterError, CtmBackend, OutputInfo};
 use crate::config::SelectionSet;
-use crate::outputs::{self, OutputWarning, ResolvedSet, WarningTarget};
-use crate::topology::{validate_no_divergent_clones, Availability, Divergence, OutputTopology};
-use crate::{notify, privacy, startup_fade};
 use crate::control::{self, Override, Verb};
-use crate::location;
 use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
 use crate::core::fade::{Fade, FadeState};
 use crate::core::mat3::{ColorDomain, Mat3};
 use crate::core::solar::Location;
+use crate::location;
+use crate::outputs::{self, OutputWarning, ResolvedSet, WarningTarget};
 use crate::reconcile::Reconciler;
+use crate::topology::{Availability, Divergence, OutputTopology, validate_no_divergent_clones};
+use crate::{notify, privacy, startup_fade};
 
 /// The fade-tick period. `Input::FadeTick`'s doc calls for 20 Hz from an OUTER-OWNED periodic source.
 pub const FADE_TICK_PERIOD: StdDuration = StdDuration::from_millis(50);
@@ -502,7 +502,12 @@ impl AppState {
             &mut self.output_warning,
             target,
         );
-        self.outputs_snapshot = self.backend.outputs().iter().map(|o| o.registry_name).collect();
+        self.outputs_snapshot = self
+            .backend
+            .outputs()
+            .iter()
+            .map(|o| o.registry_name)
+            .collect();
     }
 
     /// Whether the live output set differs from the one the current resolved set was computed
@@ -560,7 +565,9 @@ impl AppState {
         // socket, so an `Err` here means systemd was listening and the datagram could not be sent, and a
         // daemon that refuses to shut down because of that would be strictly worse.
         if let Err(e) = notify::stopping("shutting down on a signal") {
-            eprintln!("meredian: could not signal STOPPING=1 to systemd ({e}); shutting down anyway");
+            eprintln!(
+                "meredian: could not signal STOPPING=1 to systemd ({e}); shutting down anyway"
+            );
         }
         // ⚠️ IDEMPOTENT, deliberately. A signal can arrive twice (a SIGTERM from the user and a
         // SIGINT from a Ctrl-C), and `ExecStopPost=` runs the restore as a SEPARATE process afterwards.
@@ -751,8 +758,10 @@ fn publish_fade_boundary(state: &mut AppState) {
                 &body,
             )
         {
-            eprintln!("meredian: could not broadcast the fade boundary ({e}); the fade itself \
-                       is unaffected");
+            eprintln!(
+                "meredian: could not broadcast the fade boundary ({e}); the fade itself \
+                       is unaffected"
+            );
         }
     }
     // Nothing to broadcast: a crossing with no connection yet (the startup window — see the
@@ -888,13 +897,19 @@ pub fn commit_all(state: &mut AppState, frame: &Frame) -> Result<usize, AdapterE
     // The RESOLVED SET is the payload decision, derived HERE, per call: the reconciler turns it
     // into per-output payloads (selected → the frame, complement → identity) and the adapter
     // writes every live output in one commit.
-    let selected: Vec<u32> =
-        state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
+    let selected: Vec<u32> = state
+        .resolved_outputs
+        .outputs
+        .iter()
+        .map(|o| o.registry_name)
+        .collect();
     // ⚠️ `?` BEFORE the bookkeeping, and that ORDER IS THE HONESTY CONTRACT. An `Err` returns here,
     // so a frame the adapter could NOT write never reaches `last_committed` and can never be
     // reported as `applied`. That is the whole difference between this field and a cache of "what
     // the engine wanted": the wanted frame is a wish, and only the reconciled one is a fact.
-    let written = state.reconciler.reconcile(&mut *state.backend, frame, &selected)?;
+    let written = state
+        .reconciler
+        .reconcile(&mut *state.backend, frame, &selected)?;
     // 🔴 ON `Ok` — **INCLUDING `Ok(0)`** — AND THE `Ok(0)` HALF IS THE SUBTLE ONE. Zero writes
     // means the reconciler's diff found every live output already carrying this frame's payload:
     // the screen DOES hold the frame the daemon believes is applied, so "applied" is true and
@@ -951,7 +966,7 @@ pub fn describe_matrix(m: &Mat3) -> &'static str {
 impl AppState {
     /// 🔴 **THE MATRIX THE ENGINE IS CURRENTLY AIMING AT — AND THE PLAN'S LITERAL FORMULA WAS
     /// MEASURED WRONG, SO THIS IS NOT `snapshot().target`.**
-///
+    ///
     /// `07-03-PLAN.md` writes `desired` as `describe_matrix(&state.engine.snapshot().target)`, and
     /// `Snapshot::target` is — MEASURED, `src/core/engine.rs:834` — **always `self.tint_target`**, the
     /// matrix the CONFIGURATION produces. It is a constant for the whole process lifetime: it does not
@@ -1014,7 +1029,11 @@ impl AppState {
             // applied, so there is nothing to be unable to verify.
             None => String::from("nothing applied yet"),
         };
-        StatusExtras { desired, applied, verified }
+        StatusExtras {
+            desired,
+            applied,
+            verified,
+        }
     }
 }
 
@@ -1144,7 +1163,10 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     // (`let _ = tick(...)`), so growing the struct would widen every construction site for a field
     // nobody reads.
     publish_fade_boundary(state);
-    TickOutcome { committed, shadow_dropped }
+    TickOutcome {
+        committed,
+        shadow_dropped,
+    }
 }
 
 /// 🔴 **06-04 / OUTPUTS-7 — THE CURRENT MATRIX, AS A FRAME, WHEN NOTHING IS MOVING.**
@@ -1267,7 +1289,10 @@ pub fn reassert(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     // ⚠️ `shadow_dropped` is FALSE and is not derived: this pass performs NO hand-off, so the field
     // would have no honest value to carry. `TickOutcome` is the shape the loop already consumes,
     // and an explicitly-wrong `true` would be worse than an honest `false`.
-    TickOutcome { committed, shadow_dropped: false }
+    TickOutcome {
+        committed,
+        shadow_dropped: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,7 +1311,10 @@ pub type Reply<T> = Sender<T>;
 #[derive(Debug)]
 pub enum CoreMsg {
     /// A schedule transition fired. Carries the sample, so the handler reads no clock.
-    TransitionFired { generation: TimerGeneration, observed: TimeSample },
+    TransitionFired {
+        generation: TimerGeneration,
+        observed: TimeSample,
+    },
     /// The compositor woke us from suspend. CORE-13's trigger.
     Resumed { observed: TimeSample },
     /// The civil offset changed (LIFECYCLE-7's zone, or a DST boundary).
@@ -1384,7 +1412,9 @@ pub enum CoreMsg {
     /// doc). This handler only STORES the connection — it reads no clock, not even a derived one —
     /// so it carries none. `Shutdown`, `Snapshot` and `OverrideQuery` already reason this way.
     #[cfg(feature = "dbus")]
-    ControlReady { connection: zbus::blocking::Connection },
+    ControlReady {
+        connection: zbus::blocking::Connection,
+    },
 }
 
 /// ⚠️ **`CoreMsg` carries the `TimeSample` in EVERY variant**, for the same reason `Input` does:
@@ -1398,7 +1428,10 @@ pub enum CoreMsg {
 /// words.
 pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
     match msg {
-        CoreMsg::TransitionFired { generation, observed } => {
+        CoreMsg::TransitionFired {
+            generation,
+            observed,
+        } => {
             // ⚠️ `was_current` is computed BEFORE the engine is told, against the generation the
             // daemon believed was armed. Comparing the engine's RETURNED timer against
             // `state.generation` afterwards would be wrong: `advance` flips the phase and re-arms, so
@@ -1408,7 +1441,10 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             // own is that a stale callback yields `out.transition_timer == None`, which is why the
             // shadow cannot be dropped by a stale timer even if this check were removed.
             let was_current = generation == state.generation;
-            let out = state.engine.handle(Input::TransitionTimerFired { generation, observed });
+            let out = state.engine.handle(Input::TransitionTimerFired {
+                generation,
+                observed,
+            });
             if let Some(timer) = out.transition_timer {
                 if was_current {
                     state.shadow = None;
@@ -1422,7 +1458,11 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
         CoreMsg::OffsetChanged { observed } => {
             state.engine.handle(Input::OffsetChanged { observed });
         }
-        CoreMsg::LocationAccepted { location, observed, quality } => {
+        CoreMsg::LocationAccepted {
+            location,
+            observed,
+            quality,
+        } => {
             // 🔴 05-05 / LOCATION-8: THE MOVEMENT GATE, AND IT IS THIS HANDLER'S AND NOBODY ELSE'S.
             //
             // The comparison is `great_circle_m(prev, new) >= MOVE_TRIGGER_M`, evaluated only when a
@@ -1455,19 +1495,27 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             if moved {
                 // The core call is Phase 1's, unchanged: CORE-12(a) recomputes, re-arms and bumps
                 // the generation. `src/core/` is not touched by this plan.
-                state.engine.handle(Input::LocationAccepted { location, observed });
+                state
+                    .engine
+                    .handle(Input::LocationAccepted { location, observed });
                 // 🔴 **STORED ONLY WHEN FORWARDED**, and that is the load-bearing half of the gate —
                 // see the field's own doc for what a "last heard" ruler would do to a slow drift.
                 state.location_last = Some((location.lat, location.lon));
             }
         }
-        CoreMsg::SetOverride { verb, arg, observed, reply } => {
+        CoreMsg::SetOverride {
+            verb,
+            arg,
+            observed,
+            reply,
+        } => {
             // 🔴 04-04. `apply` is 04-01's PURE function: no clock, no channel, no
             // `&mut AppState`. Everything that mutates goes through the engine.
             let next = control::apply(state.override_state, verb, arg);
-            state
-                .engine
-                .handle(Input::OverrideChanged { override_state: next, observed });
+            state.engine.handle(Input::OverrideChanged {
+                override_state: next,
+                observed,
+            });
             state.override_state = next;
             // ⚠️ A REFUSED transition is INVISIBLE here and that is DELIBERATE. The
             // forbidden `off-for-now -> disabled` returns `current` unchanged, so
@@ -1533,7 +1581,11 @@ pub fn now_utc() -> DateTime<Utc> {
 /// Read one clock sample. Every tick goes through this, and `tick` itself takes the sample as a
 /// parameter so it never reads a clock at all.
 pub fn sample_now(offset: chrono::FixedOffset) -> TimeSample {
-    TimeSample { utc_now: now_utc(), offset, monotonic_elapsed: None }
+    TimeSample {
+        utc_now: now_utc(),
+        offset,
+        monotonic_elapsed: None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,7 +1631,9 @@ impl SignalSources {
 ///
 /// All three converge on ONE shutdown path, so "SIGTERM leaves a neutral screen" and "SIGHUP leaves a
 /// neutral screen" are the same code and cannot drift.
-pub fn install_signals(loop_handle: &LoopHandle<AppState>) -> Result<SignalSources, calloop::Error> {
+pub fn install_signals(
+    loop_handle: &LoopHandle<AppState>,
+) -> Result<SignalSources, calloop::Error> {
     let signals = Signals::new(&DAEMON_SIGNALS)?;
     let mut sources = SignalSources::default();
     // ⚠️ `Signals`'s `EventSource::Ret` is `()`, MEASURED (`type Ret = ()` at `signals.rs:289`), so
@@ -1706,7 +1760,11 @@ impl control::ControlDispatch for ControlPlane {
     /// mistake degrades to a neutral answer rather than a hang.
     fn current(&self) -> Override {
         let (tx, rx) = channel();
-        if self.inward.send(CoreMsg::OverrideQuery { reply: tx }).is_err() {
+        if self
+            .inward
+            .send(CoreMsg::OverrideQuery { reply: tx })
+            .is_err()
+        {
             eprintln!("meredian: the control loop is gone; reporting `None`");
             return Override::None;
         }
@@ -1721,12 +1779,7 @@ impl control::ControlDispatch for ControlPlane {
         }
     }
 
-    fn dispatch(
-        &self,
-        verb: Verb,
-        arg: Option<bool>,
-        reply: Reply<(Override, bool, f64, bool)>,
-    ) {
+    fn dispatch(&self, verb: Verb, arg: Option<bool>, reply: Reply<(Override, bool, f64, bool)>) {
         // 🔴 ONE CLOCK READ for the whole event, captured HERE on thread 2 at call time. It is
         // never re-read inside the loop: a second read of the same instant is a different value,
         // and `Snapshot::progress` is defined against ONE anchor.
@@ -1737,7 +1790,12 @@ impl control::ControlDispatch for ControlPlane {
         let (next_tx, next_rx) = channel();
         if self
             .inward
-            .send(CoreMsg::SetOverride { verb, arg, observed, reply: next_tx })
+            .send(CoreMsg::SetOverride {
+                verb,
+                arg,
+                observed,
+                reply: next_tx,
+            })
             .is_err()
         {
             eprintln!("meredian: the control loop is gone; not applying `{verb:?}`");
@@ -1749,14 +1807,20 @@ impl control::ControlDispatch for ControlPlane {
                 // The loop did not answer in time. Say so and return WITHOUT replying: the caller
                 // is already inside its own timeout, and inventing a value here would report a
                 // transition that never happened.
-                eprintln!("meredian: the control loop did not answer `{verb:?}` within {REPLY_TIMEOUT:?}");
+                eprintln!(
+                    "meredian: the control loop did not answer `{verb:?}` within {REPLY_TIMEOUT:?}"
+                );
                 return;
             }
         };
 
         // ROUND TRIP TWO — the read side of the status tuple. `next` is what the loop authorised.
         let (snap_tx, snap_rx) = channel();
-        let (t, transitioning) = if self.inward.send(CoreMsg::Snapshot { reply: snap_tx }).is_ok() {
+        let (t, transitioning) = if self
+            .inward
+            .send(CoreMsg::Snapshot { reply: snap_tx })
+            .is_ok()
+        {
             match snap_rx.recv_timeout(REPLY_TIMEOUT) {
                 Ok(snapshot) => {
                     // 🔴 `t` IS `Snapshot::progress`, whose own doc says it is "the RAW ramp
@@ -1798,7 +1862,11 @@ impl control::ControlDispatch for ControlPlane {
     fn status_extras(&self) -> (String, String, String) {
         let unknown = || String::from("unknown");
         let (tx, rx) = channel();
-        if self.inward.send(CoreMsg::StatusExtras { reply: tx }).is_err() {
+        if self
+            .inward
+            .send(CoreMsg::StatusExtras { reply: tx })
+            .is_err()
+        {
             eprintln!("meredian: the control loop is gone; reporting the status as unknown");
             return (unknown(), unknown(), unknown());
         }
@@ -1943,7 +2011,9 @@ fn serve_control_plane_on(
             // exactly the same position as no bus at all, which is why `publish_fade_boundary`
             // treats `None` as silence rather than as an error.
             if let Some(broadcast) = open_broadcast_connection(address) {
-                let _ = ready_tx.send(CoreMsg::ControlReady { connection: broadcast });
+                let _ = ready_tx.send(CoreMsg::ControlReady {
+                    connection: broadcast,
+                });
             }
             Some(connection)
         }
@@ -2000,14 +2070,18 @@ fn open_broadcast_connection(address: Option<&str>) -> Option<zbus::blocking::Co
                 // Not a serving failure, so it does NOT go through `report_bus_failure`: that
                 // function's words are about `meredian toggle|on|off|status` not working, and the
                 // methods DO work here. The daemon is serving; it is only silent.
-                eprintln!("meredian: could not open the signal connection, so fade boundaries will \
-                           not be broadcast ({e}); the control methods themselves are unaffected");
+                eprintln!(
+                    "meredian: could not open the signal connection, so fade boundaries will \
+                           not be broadcast ({e}); the control methods themselves are unaffected"
+                );
                 None
             }
         },
         Err(e) => {
-            eprintln!("meredian: could not open the signal connection, so fade boundaries will not \
-                       be broadcast ({e}); the control methods themselves are unaffected");
+            eprintln!(
+                "meredian: could not open the signal connection, so fade boundaries will not \
+                       be broadcast ({e}); the control methods themselves are unaffected"
+            );
             None
         }
     }
@@ -2058,7 +2132,9 @@ pub fn arm_transition(at: DateTime<Utc>) -> Result<(Ping, PingSource), std::io::
     // the read spelled out here the count was 2, and a test asserts exactly 1 — which then failed on
     // THIS COMMENT until it was reworded. That is the trap one level up from the usual: not only the
     // code, but the sentence explaining the code.
-    let delay = (at - now_utc()).to_std().unwrap_or(StdDuration::from_millis(0));
+    let delay = (at - now_utc())
+        .to_std()
+        .unwrap_or(StdDuration::from_millis(0));
     // Arm by handing the delay to the ping: calloop's Ping has no timer of its own, so the daemon's
     // loop re-pings on its own schedule. The VALUE is kept so the schedule is observable and testable.
     let _ = delay;
@@ -2111,27 +2187,27 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // The sender is handed OUT so an adapter can post inward; the loop keeps only the receiving half.
     let (msg_tx, msg_rx): (ChannelSender<CoreMsg>, Channel<CoreMsg>) = calloop::channel::channel();
     let _outward = msg_tx;
-    let _msg_token: RegistrationToken = match loop_handle.insert_source(
-        msg_rx,
-        |event, _, state| {
+    let _msg_token: RegistrationToken =
+        match loop_handle.insert_source(msg_rx, |event, _, state| {
             if let calloop::channel::Event::Msg(msg) = event {
                 handle_core_msg(state, msg);
             }
             // `Channel<T>`'s `Ret` is `()` too, so the callback returns unit.
-        },
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("meredian: cannot attach the message channel ({e})");
-            return 1;
-        }
-    };
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("meredian: cannot attach the message channel ({e})");
+                return 1;
+            }
+        };
 
     let _signals: SignalSources = match install_signals(&loop_handle) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("meredian: cannot install signal sources ({e}); refusing to run a daemon that \
-                       cannot be stopped cleanly");
+            eprintln!(
+                "meredian: cannot install signal sources ({e}); refusing to run a daemon that \
+                       cannot be stopped cleanly"
+            );
             return 1;
         }
     };
@@ -2152,21 +2228,19 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // Cloned BEFORE the closure takes the original, because `move` would otherwise move it and the
     // kick below would have nothing to ping with.
     let kicker = fade_ping.clone();
-    let _fade_token: RegistrationToken = match loop_handle.insert_source(
-        fade_source,
-        move |_, _, state| {
+    let _fade_token: RegistrationToken =
+        match loop_handle.insert_source(fade_source, move |_, _, state| {
             // Re-ping FIRST, so a slow tick does not silently become a slower one.
             fade_ping.ping();
             let _ = tick(state, sample_now(state.engine.snapshot().offset));
             // `PingSource`'s `Ret` is `()`.
-        },
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("meredian: cannot attach the fade tick ({e})");
-            return 1;
-        }
-    };
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("meredian: cannot attach the fade tick ({e})");
+                return 1;
+            }
+        };
     kicker.ping();
 
     // 🔴 RESILIENCE-2: ONE SELF-REARMING CALLOOP TIMER, AND IT IS **NOT** A NEW CHANNEL.
@@ -2184,23 +2258,21 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // field's own doc points at. The configuration travels in; the mechanism stays in the loop.
     if let Some(interval) = reassert_interval(state.reassert_secs) {
         let timer = calloop::timer::Timer::from_duration(interval);
-        let _reassert_token: RegistrationToken = match loop_handle.insert_source(
-            timer,
-            move |_, _, state| {
+        let _reassert_token: RegistrationToken =
+            match loop_handle.insert_source(timer, move |_, _, state| {
                 let sample = sample_now(state.engine.snapshot().offset);
                 let _ = reassert(state, sample);
                 // Re-arm for the NEXT interval from NOW, not from the scheduled instant: a pass
                 // that took longer than the interval must not schedule the next one in the past,
                 // which is how a periodic source becomes a busy loop.
                 calloop::timer::TimeoutAction::ToDuration(interval)
-            },
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("meredian: cannot arm the re-assert backstop ({e})");
-                return 1;
-            }
-        };
+            }) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("meredian: cannot arm the re-assert backstop ({e})");
+                    return 1;
+                }
+            };
     } else {
         // ⚠️ NOT AN ERROR. `0` is the documented disable value and a user chose it, so this is one
         // line naming the choice — never a warning, never a failure, and never a silent no-op that
@@ -2267,9 +2339,7 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     //
     // `SolarAngle` reaches this file by full module path, exactly as `core::solar::Location` does.
     let (rise_angle, set_angle) = startup.event_angles;
-    state
-        .engine
-        .set_event_angles(rise_angle, set_angle);
+    state.engine.set_event_angles(rise_angle, set_angle);
     let plan = location::plan_startup(
         &startup.mode,
         startup.coords,

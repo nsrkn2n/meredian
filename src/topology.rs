@@ -92,9 +92,7 @@ pub enum Availability {
     /// The source read the compositor's own report. It may still have found no mirrors.
     Reported,
     /// The source could not read it. `reason` names why, in words a user can act on.
-    Absent {
-        reason: String,
-    },
+    Absent { reason: String },
 }
 
 impl Availability {
@@ -152,8 +150,7 @@ pub trait OutputTopology {
 ///
 /// A single literal so the wording exists once. Any caller that wants to say "mirror
 /// validation was skipped" prints this, and the tests assert against it.
-pub const NO_TOPOLOGY_REASON: &str =
-    "no compositor mirror source is available on this host, so mirroring is UNKNOWN and \
+pub const NO_TOPOLOGY_REASON: &str = "no compositor mirror source is available on this host, so mirroring is UNKNOWN and \
      clone-group validation could not run";
 
 /// A source that knows nothing, and says so.
@@ -173,7 +170,9 @@ impl OutputTopology for NoTopology {
     }
 
     fn availability(&self) -> Availability {
-        Availability::Absent { reason: NO_TOPOLOGY_REASON.to_string() }
+        Availability::Absent {
+            reason: NO_TOPOLOGY_REASON.to_string(),
+        }
     }
 }
 
@@ -195,10 +194,7 @@ pub enum Divergence {
     None,
     /// One group does: `group` names it and `members` names what was asked for, in the order
     /// the request listed them.
-    Divergent {
-        group: String,
-        members: Vec<String>,
-    },
+    Divergent { group: String, members: Vec<String> },
 }
 
 impl Divergence {
@@ -237,7 +233,10 @@ impl Divergence {
 /// Groups are visited in ascending name order (`BTreeMap`), so which group is reported when
 /// more than one diverges is a function of the topology, not of the order the user wrote
 /// their selectors in.
-pub fn validate_no_divergent_clones(requested: &[String], topology: &dyn OutputTopology) -> Divergence {
+pub fn validate_no_divergent_clones(
+    requested: &[String],
+    topology: &dyn OutputTopology,
+) -> Divergence {
     let mut by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in requested {
         if let Some(group) = topology.clone_group(name) {
@@ -297,39 +296,36 @@ struct RawMonitor {
 /// send the user to fix different things.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopologyError {
-    NotFound {
-        program: String,
-    },
-    Spawn {
-        program: String,
-        detail: String,
-    },
-    NonZeroExit {
-        program: String,
-        detail: String,
-    },
-    NonUtf8 {
-        program: String,
-        detail: String,
-    },
-    InvalidJson {
-        program: String,
-        detail: String,
-    },
+    NotFound { program: String },
+    Spawn { program: String, detail: String },
+    NonZeroExit { program: String, detail: String },
+    NonUtf8 { program: String, detail: String },
+    InvalidJson { program: String, detail: String },
 }
 
 impl fmt::Display for TopologyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound { program } => {
-                write!(f, "`{program}` is not installed or not on PATH, so mirroring is unknown")
+                write!(
+                    f,
+                    "`{program}` is not installed or not on PATH, so mirroring is unknown"
+                )
             }
-            Self::Spawn { program, detail } => write!(f, "`{program}` could not be started: {detail}"),
+            Self::Spawn { program, detail } => {
+                write!(f, "`{program}` could not be started: {detail}")
+            }
             Self::NonZeroExit { program, detail } => {
-                write!(f, "`{program}` failed while reading the monitor list: {detail}")
+                write!(
+                    f,
+                    "`{program}` failed while reading the monitor list: {detail}"
+                )
             }
             Self::NonUtf8 { program, detail } => {
-                write!(f, "`{program}` produced output that is not valid UTF-8: {detail}")
+                write!(
+                    f,
+                    "`{program}` produced output that is not valid UTF-8: {detail}"
+                )
             }
             Self::InvalidJson { program, detail } => write!(
                 f,
@@ -345,11 +341,15 @@ impl std::error::Error for TopologyError {}
 ///
 /// Public so a test can drive the *real* parser over a canned payload rather than
 /// hand-building a group map and asserting on a value the parser could never produce.
-pub fn parse_monitor_mirrors(program: &str, stdout: &str) -> Result<Vec<(String, Option<String>)>, TopologyError> {
-    let raw: Vec<RawMonitor> = serde_json::from_str(stdout).map_err(|e| TopologyError::InvalidJson {
-        program: program.to_string(),
-        detail: e.to_string(),
-    })?;
+pub fn parse_monitor_mirrors(
+    program: &str,
+    stdout: &str,
+) -> Result<Vec<(String, Option<String>)>, TopologyError> {
+    let raw: Vec<RawMonitor> =
+        serde_json::from_str(stdout).map_err(|e| TopologyError::InvalidJson {
+            program: program.to_string(),
+            detail: e.to_string(),
+        })?;
     Ok(raw.into_iter().map(|m| (m.name, m.mirror_of)).collect())
 }
 
@@ -486,7 +486,12 @@ fn run_capture(program: &OsStr, args: &[&str]) -> Result<String, TopologyError> 
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(TopologyError::NotFound { program: shown });
             }
-            Err(e) => return Err(TopologyError::Spawn { program: shown, detail: e.to_string() }),
+            Err(e) => {
+                return Err(TopologyError::Spawn {
+                    program: shown,
+                    detail: e.to_string(),
+                });
+            }
         }
     }
 }
@@ -545,13 +550,17 @@ impl HyprctlTopology {
             Err(e) => Self {
                 program: program.to_os_string(),
                 groups: BTreeMap::new(),
-                availability: Availability::Absent { reason: e.to_string() },
+                availability: Availability::Absent {
+                    reason: e.to_string(),
+                },
             },
             Ok(stdout) => match parse_monitor_mirrors(&shown, &stdout) {
                 Err(e) => Self {
                     program: program.to_os_string(),
                     groups: BTreeMap::new(),
-                    availability: Availability::Absent { reason: e.to_string() },
+                    availability: Availability::Absent {
+                        reason: e.to_string(),
+                    },
                 },
                 Ok(monitors) => Self {
                     program: program.to_os_string(),
@@ -627,7 +636,11 @@ mod tests {
     fn no_topology_answers_none_for_every_name_and_says_it_could_not_look() {
         let none = NoTopology;
         for name in ["DP-1", "HDMI-A-1", "eDP-1", "", "a name that is not real"] {
-            assert_eq!(none.clone_group(name), None, "{name} must not be placed in a group");
+            assert_eq!(
+                none.clone_group(name),
+                None,
+                "{name} must not be placed in a group"
+            );
         }
         assert!(
             !none.availability().reported(),
@@ -669,7 +682,11 @@ mod tests {
     #[test]
     fn the_shipped_fixture_parses_into_the_group_the_repo_already_ships() {
         let topology = HyprctlTopology::from_captured(identity_fixture());
-        assert!(topology.availability().reported(), "{:?}", topology.availability());
+        assert!(
+            topology.availability().reported(),
+            "{:?}",
+            topology.availability()
+        );
         // The fixture's two active monitors, `DP-1` and `HDMI-A-1`, with
         // `"mirrorOf": "DP-1"` on the second.
         assert_eq!(topology.clone_group("DP-1").as_deref(), Some("DP-1"));
@@ -679,7 +696,10 @@ mod tests {
     #[test]
     fn an_empty_monitor_list_is_a_reported_source_with_no_groups() {
         let topology = HyprctlTopology::from_captured("[]");
-        assert!(topology.availability().reported(), "an empty list is a valid answer");
+        assert!(
+            topology.availability().reported(),
+            "an empty list is a valid answer"
+        );
         assert!(topology.groups().is_empty());
         assert_eq!(topology.clone_group("anything"), None);
     }
@@ -726,7 +746,10 @@ mod tests {
             {"name": "D", "mirrorOf": "none"}
         ]"#;
         let topology = HyprctlTopology::from_captured(json);
-        assert!(topology.groups().is_empty(), "none of these four is a mirror");
+        assert!(
+            topology.groups().is_empty(),
+            "none of these four is a mirror"
+        );
         for name in ["A", "B", "C", "D"] {
             assert_eq!(topology.clone_group(name), None, "{name}");
         }
@@ -783,7 +806,11 @@ mod tests {
         // turn into "meredian cannot read its compositor".
         let json = r#"[{"name": "DP-1", "mirrorOf": "none", "aFutureHyprlandKey": {"a": [1, 2]}}]"#;
         let topology = HyprctlTopology::from_captured(json);
-        assert!(topology.availability().reported(), "{:?}", topology.availability());
+        assert!(
+            topology.availability().reported(),
+            "{:?}",
+            topology.availability()
+        );
         assert_eq!(topology.clone_group("DP-1"), None);
     }
 
@@ -816,13 +843,22 @@ mod tests {
 
     #[test]
     fn two_members_of_one_group_named_separately_is_divergence() {
-        let verdict = validate_no_divergent_clones(&names(&["DP-1", "DP-2"]), &FakeGroups::mirrored("DP-1", "DP-2"));
+        let verdict = validate_no_divergent_clones(
+            &names(&["DP-1", "DP-2"]),
+            &FakeGroups::mirrored("DP-1", "DP-2"),
+        );
         assert_eq!(
             verdict,
-            Divergence::Divergent { group: "DP-1".to_string(), members: names(&["DP-1", "DP-2"]) },
+            Divergence::Divergent {
+                group: "DP-1".to_string(),
+                members: names(&["DP-1", "DP-2"])
+            },
             "naming both halves of a mirror separately claims they are independently addressable"
         );
-        assert_eq!(verdict.divergent(), Some(("DP-1", &names(&["DP-1", "DP-2"])[..])));
+        assert_eq!(
+            verdict.divergent(),
+            Some(("DP-1", &names(&["DP-1", "DP-2"])[..]))
+        );
     }
 
     #[test]
@@ -840,9 +876,15 @@ mod tests {
 
     #[test]
     fn the_same_member_named_twice_is_one_request_not_two() {
-        let verdict =
-            validate_no_divergent_clones(&names(&["DP-1", "DP-1"]), &FakeGroups::mirrored("DP-1", "DP-2"));
-        assert_eq!(verdict, Divergence::None, "a repeated name is not a second member");
+        let verdict = validate_no_divergent_clones(
+            &names(&["DP-1", "DP-1"]),
+            &FakeGroups::mirrored("DP-1", "DP-2"),
+        );
+        assert_eq!(
+            verdict,
+            Divergence::None,
+            "a repeated name is not a second member"
+        );
     }
 
     #[test]
@@ -894,6 +936,9 @@ mod tests {
         // written; sorting them would make the printout disagree with what the user typed.
         assert_eq!(forward.divergent().map(|(g, _)| g), Some("A"));
         assert_eq!(reversed.divergent().map(|(g, _)| g), Some("A"));
-        assert_ne!(forward, reversed, "the member list follows the REQUEST, so the two differ");
+        assert_ne!(
+            forward, reversed,
+            "the member list follows the REQUEST, so the two differ"
+        );
     }
 }

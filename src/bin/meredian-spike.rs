@@ -185,7 +185,6 @@ mod probe {
         }
     }
 
-
     pub fn env_value<'a>(env: &'a [(&'a str, Option<String>)], key: &str) -> Option<&'a str> {
         env.iter()
             .find(|(k, _)| *k == key)
@@ -238,8 +237,10 @@ mod probe {
     }
 
     pub fn run() -> ExitCode {
-        let env: Vec<(&'static str, Option<String>)> =
-            ENV_KEYS.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let env: Vec<(&'static str, Option<String>)> = ENV_KEYS
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
 
         println!("== session environment ==");
         for (k, v) in &env {
@@ -307,9 +308,7 @@ mod probe {
                          colour-transform protocol, so {TARGET_INTERFACE} can never appear \
                          in its wl_registry."
                     );
-                    println!(
-                        "  this result is NOT evidence for or against the milestone premise."
-                    );
+                    println!("  this result is NOT evidence for or against the milestone premise.");
                     println!("  re-run on a Hyprland session to close BACKEND-15.");
                 }
                 ExitCode::from(2)

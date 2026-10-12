@@ -123,7 +123,11 @@ fn reine_noon() -> DateTime<Utc> {
 }
 
 fn at(base: DateTime<Utc>, elapsed: Duration, offset: FixedOffset) -> TimeSample {
-    TimeSample { utc_now: base + elapsed, offset, monotonic_elapsed: Some(elapsed) }
+    TimeSample {
+        utc_now: base + elapsed,
+        offset,
+        monotonic_elapsed: Some(elapsed),
+    }
 }
 
 /// The engine harness `tests/location_recompute.rs` uses. AUTO, which is what makes solar times
@@ -137,7 +141,10 @@ fn state() -> AppState {
             multipliers: None,
             preserve_luminance: false,
         },
-        fade: FadeConfig { duration_secs: 1800, curve: CurveKind::Smoothstep },
+        fade: FadeConfig {
+            duration_secs: 1800,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig::default(),
     };
     AppState::new(
@@ -181,8 +188,9 @@ fn seeded_at(
     now: DateTime<Utc>,
     offset: FixedOffset,
 ) -> AppState {
-    let CoreMsg::LocationAccepted { location, quality, .. } =
-        msgs.into_iter().next().expect("one seed")
+    let CoreMsg::LocationAccepted {
+        location, quality, ..
+    } = msgs.into_iter().next().expect("one seed")
     else {
         unreachable!("asserted one LocationAccepted above");
     };
@@ -219,21 +227,22 @@ fn polar_night_tromso_dec_no_timer_and_named() {
         "polar night is the whole day on the warm side"
     );
     assert_eq!(
-        snap.schedule.armed_at_utc,
-        None,
+        snap.schedule.armed_at_utc, None,
         "🔴 and NO transition is armed: a deadline for an instant that does not exist is the failure \
          this policy exists to prevent"
     );
     assert_eq!(
-        snap.schedule.solar_today,
-        None,
+        snap.schedule.solar_today, None,
         "no window was recorded, because no crossing happened"
     );
     // …and the location actually reached the engine, so the idle state above is the POLAR answer
     // rather than "no location yet" — the distinction CORE-10 exists to make.
     assert_eq!(
         snap.location,
-        Some(Location { lat: TROMSO.0, lon: TROMSO.1 }),
+        Some(Location {
+            lat: TROMSO.0,
+            lon: TROMSO.1
+        }),
         "the coordinates arrived, so `Night` is a polar verdict and not an absence"
     );
 
@@ -280,18 +289,16 @@ fn polar_day_reine_jun_mirror() {
         "polar day is the whole day on the cool side"
     );
     assert_eq!(
-        snap.schedule.armed_at_utc,
-        None,
+        snap.schedule.armed_at_utc, None,
         "🔴 and NO transition is armed"
     );
-    assert_eq!(
-        snap.schedule.solar_today,
-        None,
-        "no window was recorded"
-    );
+    assert_eq!(snap.schedule.solar_today, None, "no window was recorded");
     assert_eq!(
         snap.location,
-        Some(Location { lat: REINE.0, lon: REINE.1 }),
+        Some(Location {
+            lat: REINE.0,
+            lon: REINE.1
+        }),
         "the coordinates arrived, so `Day` is a polar verdict"
     );
 
@@ -444,16 +451,12 @@ fn status_cli_prints_no_solar_note_for_london_today() {
     let xdg_state = dir.path().join("state");
     let xdg_config = dir.path().join("config");
     std::fs::create_dir_all(&xdg_state).expect("create the state dir");
-    std::fs::create_dir_all(xdg_config.join("meredian"))
-        .expect("create the config dir");
+    std::fs::create_dir_all(xdg_config.join("meredian")).expect("create the config dir");
 
     // London — a site that crosses the horizon on every date, so the note must be absent.
     let config = xdg_config.join("meredian/config.toml");
-    std::fs::write(
-        &config,
-        "[location]\nlat = 51.5074\nlon = -0.1278\n",
-    )
-    .expect("write a London config");
+    std::fs::write(&config, "[location]\nlat = 51.5074\nlon = -0.1278\n")
+        .expect("write a London config");
 
     let out = run_status(&config, &xdg_state);
     let stdout = stdout_of(&out);
@@ -465,7 +468,9 @@ fn status_cli_prints_no_solar_note_for_london_today() {
          branch. Got:\n{stdout}"
     );
     assert!(
-        stdout.lines().any(|l| l.starts_with("location lat: 51.5074")),
+        stdout
+            .lines()
+            .any(|l| l.starts_with("location lat: 51.5074")),
         "and the coordinates must be printed:\n{stdout}"
     );
 
@@ -488,8 +493,7 @@ fn status_cli_prints_no_solar_note_for_london_today() {
         );
     }
     assert!(
-        stdout.contains("location accuracy_m: n/a")
-            && stdout.contains("location age_s: n/a"),
+        stdout.contains("location accuracy_m: n/a") && stdout.contains("location age_s: n/a"),
         "a typed coordinate has no measurement and no age, and both must read `n/a`: {stdout}"
     );
 }
@@ -507,8 +511,7 @@ fn status_cli_solar_note_when_present_is_the_documented_policy() {
     let xdg_state = dir.path().join("state");
     let xdg_config = dir.path().join("config");
     std::fs::create_dir_all(&xdg_state).expect("create the state dir");
-    std::fs::create_dir_all(xdg_config.join("meredian"))
-        .expect("create the config dir");
+    std::fs::create_dir_all(xdg_config.join("meredian")).expect("create the config dir");
 
     // Tromsø — polar on one half of the year, fully lit on the other.
     let config = xdg_config.join("meredian/config.toml");
@@ -565,10 +568,7 @@ fn the_policy_doc_and_the_status_line_agree() {
         doc.contains(NIGHT_NOTE),
         "🔴 the `status` sentence must be the sentence the DOC promises:\n{NIGHT_NOTE}"
     );
-    assert!(
-        doc.contains(DAY_NOTE),
-        "🔴 and its mirror:\n{DAY_NOTE}"
-    );
+    assert!(doc.contains(DAY_NOTE), "🔴 and its mirror:\n{DAY_NOTE}");
 
     // Both canonical sites, at both golden fixtures' coordinates and their own dates.
     for (site, lat, lon, month) in [

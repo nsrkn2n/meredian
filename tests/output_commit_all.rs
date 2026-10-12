@@ -40,7 +40,8 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 
 use meredian::backend::{
-    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, SelectorQuality, S24_8,
+    AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
+    SelectorQuality,
 };
 use meredian::config::SelectionSet;
 use meredian::core::engine::{Engine, Frame, Input, TimeSample};
@@ -73,7 +74,9 @@ impl Record {
     }
 
     fn last(&self) -> &Commit {
-        self.commits.last().expect("the test asserted a commit exists before reading one")
+        self.commits
+            .last()
+            .expect("the test asserted a commit exists before reading one")
     }
 
     /// The payload of the most recent commit's first write — the "current frame" a test
@@ -103,7 +106,12 @@ struct WitnessBackend {
 impl WitnessBackend {
     fn new(outputs: Vec<OutputInfo>, record: Arc<Mutex<Record>>) -> Self {
         let (events_tx, events_rx) = channel();
-        Self { outputs, record, events_tx, events_rx: Some(events_rx) }
+        Self {
+            outputs,
+            record,
+            events_tx,
+            events_rx: Some(events_rx),
+        }
     }
 }
 
@@ -129,7 +137,14 @@ impl CtmBackend for WitnessBackend {
             .outputs
             .iter()
             .map(|o| {
-                (o.registry_name, if selected.contains(&o.registry_name) { payload } else { identity })
+                (
+                    o.registry_name,
+                    if selected.contains(&o.registry_name) {
+                        payload
+                    } else {
+                        identity
+                    },
+                )
             })
             .collect();
         self.record
@@ -174,17 +189,31 @@ fn offset() -> FixedOffset {
 /// 2026-10-05T22:00:00Z — 18:00 local, the manual schedule's `on` boundary. The same timeline
 /// `tests/daemon_lifecycle.rs` uses, so a failure here reads against the same clock.
 fn anchor_utc() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0).single().expect("valid UTC instant")
+    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
+        .single()
+        .expect("valid UTC instant")
 }
 
 fn sample(utc: DateTime<Utc>) -> TimeSample {
-    TimeSample { utc_now: utc, offset: offset(), monotonic_elapsed: None }
+    TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
 }
 
 fn core_config() -> CoreConfig {
     CoreConfig {
-        tint: TintConfig { kelvin: 3500.0, intensity: 1.0, multipliers: None, preserve_luminance: false },
-        fade: FadeConfig { duration_secs: FADE_SECS as u32, curve: CurveKind::Smoothstep },
+        tint: TintConfig {
+            kelvin: 3500.0,
+            intensity: 1.0,
+            multipliers: None,
+            preserve_luminance: false,
+        },
+        fade: FadeConfig {
+            duration_secs: FADE_SECS as u32,
+            curve: CurveKind::Smoothstep,
+        },
         schedule: ScheduleConfig {
             mode: ScheduleMode::Manual,
             on: chrono::NaiveTime::from_hms_opt(18, 0, 0).expect("18:00"),
@@ -234,8 +263,12 @@ fn selection(include: &[&str], exclude: &[&str]) -> SelectionSet {
 fn state_with(outputs: Vec<OutputInfo>, selection: SelectionSet) -> (AppState, Arc<Mutex<Record>>) {
     let record = Arc::new(Mutex::new(Record::default()));
     let backend = WitnessBackend::new(outputs, Arc::clone(&record));
-    let state = AppState::new(Engine::new(core_config()), Box::new(backend), fade_duration())
-        .with_output_selection(selection);
+    let state = AppState::new(
+        Engine::new(core_config()),
+        Box::new(backend),
+        fade_duration(),
+    )
+    .with_output_selection(selection);
     (state, record)
 }
 
@@ -258,12 +291,21 @@ fn rewire(state: &mut AppState, outputs: Vec<OutputInfo>, record: &Arc<Mutex<Rec
 fn drive_to_night_rest(state: &mut AppState, anchor: DateTime<Utc>) {
     state.engine.handle(Input::Startup(sample(anchor)));
     let generation = state.engine.snapshot().schedule.generation;
-    state.engine.handle(Input::TransitionTimerFired { generation, observed: sample(anchor) });
+    state.engine.handle(Input::TransitionTimerFired {
+        generation,
+        observed: sample(anchor),
+    });
 
     let out = daemon::tick(state, sample(anchor));
-    assert!(out.committed.is_ok(), "the identity frame must commit: {out:?}");
+    assert!(
+        out.committed.is_ok(),
+        "the identity frame must commit: {out:?}"
+    );
     let out = daemon::tick(state, sample(anchor + Duration::seconds(FADE_SECS + 1)));
-    assert!(out.committed.is_ok(), "the warm target must commit: {out:?}");
+    assert!(
+        out.committed.is_ok(),
+        "the warm target must commit: {out:?}"
+    );
     let out = daemon::tick(state, sample(anchor + Duration::seconds(FADE_SECS + 2)));
     assert_eq!(
         out.committed.expect("no error expected"),
@@ -282,11 +324,17 @@ const IDENTITY_WIRE: [i32; 9] = [256, 0, 0, 0, 256, 0, 0, 0, 256];
 /// invariant under transposition, so a mirrored-pair "identical payloads" assertion built on a
 /// diagonal cannot tell a correct write from a transposed one. `ASYMMETRIC_WIRE` is written as
 /// literals (`0.10 * 256 = 25.6 -> 25`, `0.30 * 256 = 76.8 -> 76`, …), not recomputed.
-const ASYMMETRIC: Mat3 = Mat3 { c: [1.0, 0.10, 0.20, 0.05, 0.90, 0.30, 0.15, 0.25, 0.80] };
+const ASYMMETRIC: Mat3 = Mat3 {
+    c: [1.0, 0.10, 0.20, 0.05, 0.90, 0.30, 0.15, 0.25, 0.80],
+};
 const ASYMMETRIC_WIRE: [i32; 9] = [256, 25, 51, 12, 230, 76, 38, 64, 204];
 
 fn linear(matrix: Mat3) -> Frame {
-    Frame { matrix, domain: ColorDomain::LinearLight, progress: 1.0 }
+    Frame {
+        matrix,
+        domain: ColorDomain::LinearLight,
+        progress: 1.0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +372,10 @@ fn a_hotplugged_output_is_framed_by_the_very_next_commit() {
     );
 
     // CONTROL: one more tick with the SAME live set commits nothing.
-    let out = daemon::tick(&mut state, sample(anchor + Duration::seconds(FADE_SECS + 3)));
+    let out = daemon::tick(
+        &mut state,
+        sample(anchor + Duration::seconds(FADE_SECS + 3)),
+    );
     assert_eq!(out.committed.expect("no error"), 0);
     assert_eq!(
         record.lock().expect("unpoisoned").count(),
@@ -334,11 +385,28 @@ fn a_hotplugged_output_is_framed_by_the_very_next_commit() {
     );
 
     // THE HOTPLUG: DP-2 arrives, named by no selector, while nothing is moving.
-    rewire(&mut state, vec![output(10, "DP-1", None), output(11, "HDMI-A-1", None), output(12, "DP-2", None)], &record);
-    assert!(state.outputs_changed(), "precondition: the live set really did change");
+    rewire(
+        &mut state,
+        vec![
+            output(10, "DP-1", None),
+            output(11, "HDMI-A-1", None),
+            output(12, "DP-2", None),
+        ],
+        &record,
+    );
+    assert!(
+        state.outputs_changed(),
+        "precondition: the live set really did change"
+    );
 
-    let out = daemon::tick(&mut state, sample(anchor + Duration::seconds(FADE_SECS + 4)));
-    assert!(out.committed.is_ok(), "the hotplug tick must not error: {out:?}");
+    let out = daemon::tick(
+        &mut state,
+        sample(anchor + Duration::seconds(FADE_SECS + 4)),
+    );
+    assert!(
+        out.committed.is_ok(),
+        "the hotplug tick must not error: {out:?}"
+    );
     assert_eq!(
         out.committed.clone().expect("no error"),
         3,
@@ -360,23 +428,30 @@ fn a_hotplugged_output_is_framed_by_the_very_next_commit() {
         "the commit enumerates ALL live outputs — the newcomer included"
     );
     assert_eq!(
-        commit.writes[0], (10, warm),
+        commit.writes[0],
+        (10, warm),
         "the SELECTED output (DP-1) carries the CURRENT frame — the hotplug tick is what carried \
          it, and the selection is what keeps it the tint target"
     );
     assert_eq!(
-        commit.writes[1], (11, IDENTITY_WIRE),
+        commit.writes[1],
+        (11, IDENTITY_WIRE),
         "the unselected existing output (HDMI-A-1) carries IDENTITY, written inside the same commit"
     );
     assert_eq!(
-        commit.writes[2], (12, IDENTITY_WIRE),
+        commit.writes[2],
+        (12, IDENTITY_WIRE),
         "and the newcomer is WRITTEN — never omitted: omission is the compositor's reset, which \
          reaches the same pixels by a route P-6 forbids. The SELECTION, not the hotplug, is what \
          keeps it neutral here; under the all-selection \
          (`a_returning_monitor_...`) a newcomer receives the current frame."
     );
     assert!(
-        !state.resolved_outputs.outputs.iter().any(|o| o.registry_name == 12),
+        !state
+            .resolved_outputs
+            .outputs
+            .iter()
+            .any(|o| o.registry_name == 12),
         "the newcomer was named by nobody, so the RESOLVED SET does not contain it — it is \
          written IDENTITY as the selection's complement: {:?}",
         state.resolved_outputs.outputs
@@ -394,12 +469,18 @@ fn a_hotplug_mid_fade_joins_the_engine_frame_without_a_second_commit() {
     let (mut state, record) = state_with(two_outputs(), selection(&[], &[]));
     state.engine.handle(Input::Startup(sample(anchor)));
     let generation = state.engine.snapshot().schedule.generation;
-    state.engine.handle(Input::TransitionTimerFired { generation, observed: sample(anchor) });
+    state.engine.handle(Input::TransitionTimerFired {
+        generation,
+        observed: sample(anchor),
+    });
 
     // Mid-fade (half the fade in): the engine is publishing frames.
     let mid = anchor + Duration::seconds(FADE_SECS / 2);
     let out = daemon::tick(&mut state, sample(mid));
-    assert!(out.committed.expect("no error") > 0, "precondition: the fade is committing");
+    assert!(
+        out.committed.expect("no error") > 0,
+        "precondition: the fade is committing"
+    );
 
     rewire(&mut state, mirrored_trio(), &record);
     let before = { record.lock().expect("unpoisoned").count() };
@@ -422,7 +503,11 @@ fn a_hotplug_mid_fade_joins_the_engine_frame_without_a_second_commit() {
         "a hotplug mid-fade is ONE commit — the engine's frame, which the enumeration extends to \
          the newcomer; a second commit for the same tick would be a double write"
     );
-    assert_eq!(recorded.last().writes.len(), 3, "and it covers all three live outputs");
+    assert_eq!(
+        recorded.last().writes.len(),
+        3,
+        "and it covers all three live outputs"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -444,9 +529,21 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
 
     // The fixture expresses what it claims: DP-1 and DP-2 share the group, and the selection is
     // clone-complete over them — 2 resolved of 3 live.
-    let resolved: Vec<u32> = state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
-    assert_eq!(resolved, vec![10, 12], "DP-1's request pulls DP-2 in by clone group");
-    assert_eq!(state.resolved_outputs.clone_expanded, vec!["DP-2".to_string()]);
+    let resolved: Vec<u32> = state
+        .resolved_outputs
+        .outputs
+        .iter()
+        .map(|o| o.registry_name)
+        .collect();
+    assert_eq!(
+        resolved,
+        vec![10, 12],
+        "DP-1's request pulls DP-2 in by clone group"
+    );
+    assert_eq!(
+        state.resolved_outputs.clone_expanded,
+        vec!["DP-2".to_string()]
+    );
 
     // Two frames through the daemon's commit path, so the count is not a one-shot accident.
     let mut r = daemon::commit_all(&mut state, &linear(Mat3::IDENTITY)).expect("first frame");
@@ -474,11 +571,13 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
     // SELECTION's: the pair carries the tint, the complement carries identity.
     let second = &record.commits[1];
     assert_eq!(
-        second.writes[0], (10, ASYMMETRIC_WIRE),
+        second.writes[0],
+        (10, ASYMMETRIC_WIRE),
         "output 10 (DP-1, selected) carries the quantised frame"
     );
     assert_eq!(
-        second.writes[2], (12, ASYMMETRIC_WIRE),
+        second.writes[2],
+        (12, ASYMMETRIC_WIRE),
         "output 12 (DP-2, pulled in by clone group) carries it too — the pair is never half-tinted"
     );
     assert_eq!(
@@ -486,7 +585,8 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
         "the mirrored pair MUST receive identical matrices — one CRTC, one picture"
     );
     assert_eq!(
-        second.writes[1], (11, IDENTITY_WIRE),
+        second.writes[1],
+        (11, IDENTITY_WIRE),
         "the complement (HDMI-A-1) carries IDENTITY — written inside the same commit, never omitted"
     );
 
@@ -494,9 +594,15 @@ fn one_commit_writes_one_payload_per_live_output_including_the_mirrored_pair() {
     // equality above is a fact about the write and not an artefact of a symmetric matrix.
     let transposed = Mat3 {
         c: [
-            ASYMMETRIC.c[0], ASYMMETRIC.c[3], ASYMMETRIC.c[6],
-            ASYMMETRIC.c[1], ASYMMETRIC.c[4], ASYMMETRIC.c[7],
-            ASYMMETRIC.c[2], ASYMMETRIC.c[5], ASYMMETRIC.c[8],
+            ASYMMETRIC.c[0],
+            ASYMMETRIC.c[3],
+            ASYMMETRIC.c[6],
+            ASYMMETRIC.c[1],
+            ASYMMETRIC.c[4],
+            ASYMMETRIC.c[7],
+            ASYMMETRIC.c[2],
+            ASYMMETRIC.c[5],
+            ASYMMETRIC.c[8],
         ],
     };
     assert_ne!(
@@ -526,30 +632,51 @@ fn the_same_frame_writes_different_payloads_under_a_different_selection() {
 
     // Selection A: DP-1 — clone-expands to {10, 12}, complement {11}.
     let (mut state_a, record_a) = state_with(mirrored_trio(), selection(&["DP-1"], &[]));
-    assert_eq!(daemon::commit_all(&mut state_a, &frame).expect("commit A"), 3);
+    assert_eq!(
+        daemon::commit_all(&mut state_a, &frame).expect("commit A"),
+        3
+    );
     {
         let a = record_a.lock().expect("unpoisoned");
         assert_eq!(a.count(), 1, "one commit per commit_all call");
-        assert_eq!(a.last().writes[0], (10, ASYMMETRIC_WIRE), "DP-1 carries the tint under A");
-        assert_eq!(a.last().writes[1], (11, IDENTITY_WIRE), "HDMI-A-1 is the complement under A");
-        assert_eq!(a.last().writes[2], (12, ASYMMETRIC_WIRE), "the clone group carries it too");
+        assert_eq!(
+            a.last().writes[0],
+            (10, ASYMMETRIC_WIRE),
+            "DP-1 carries the tint under A"
+        );
+        assert_eq!(
+            a.last().writes[1],
+            (11, IDENTITY_WIRE),
+            "HDMI-A-1 is the complement under A"
+        );
+        assert_eq!(
+            a.last().writes[2],
+            (12, ASYMMETRIC_WIRE),
+            "the clone group carries it too"
+        );
     }
 
     // Selection B: HDMI-A-1 — {11}, complement {10, 12}. The SAME frame.
     let (mut state_b, record_b) = state_with(mirrored_trio(), selection(&["HDMI-A-1"], &[]));
-    assert_eq!(daemon::commit_all(&mut state_b, &frame).expect("commit B"), 3);
+    assert_eq!(
+        daemon::commit_all(&mut state_b, &frame).expect("commit B"),
+        3
+    );
     let b = record_b.lock().expect("unpoisoned");
     assert_eq!(b.count(), 1, "one commit per commit_all call");
     assert_eq!(
-        b.last().writes[1], (11, ASYMMETRIC_WIRE),
+        b.last().writes[1],
+        (11, ASYMMETRIC_WIRE),
         "HDMI-A-1 carries the SAME frame's tint under B — the positive control: the frame did not change"
     );
     assert_eq!(
-        b.last().writes[0], (10, IDENTITY_WIRE),
+        b.last().writes[0],
+        (10, IDENTITY_WIRE),
         "DP-1's payload FLIPS from tint to identity with the selection — the frame is identical"
     );
     assert_eq!(
-        b.last().writes[2], (12, IDENTITY_WIRE),
+        b.last().writes[2],
+        (12, IDENTITY_WIRE),
         "and so does the clone group's: the selection, not the frame, decides"
     );
     // The same frame's payload, one output over — asserted directly, so the two halves are known
@@ -582,14 +709,30 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
     let warm = { record.lock().expect("unpoisoned").last_payload() };
 
     // The unplug: DP-2 (registry name 12) goes away.
-    rewire(&mut state, vec![output(10, "DP-1", Some("DP-1")), output(11, "HDMI-A-1", None)], &record);
+    rewire(
+        &mut state,
+        vec![
+            output(10, "DP-1", Some("DP-1")),
+            output(11, "HDMI-A-1", None),
+        ],
+        &record,
+    );
     let removed_at = anchor + Duration::seconds(FADE_SECS + 3);
     let out = daemon::tick(&mut state, sample(removed_at));
     assert!(out.committed.is_ok(), "{out:?}");
 
     {
-        let resolved: Vec<u32> = state.resolved_outputs.outputs.iter().map(|o| o.registry_name).collect();
-        assert_eq!(resolved, vec![10], "the resolved set now holds only the survivor");
+        let resolved: Vec<u32> = state
+            .resolved_outputs
+            .outputs
+            .iter()
+            .map(|o| o.registry_name)
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![10],
+            "the resolved set now holds only the survivor"
+        );
         assert_eq!(
             state.outputs_snapshot,
             vec![10, 11],
@@ -607,12 +750,18 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
             "the topology change must re-assert the current frame to the live outputs"
         );
         assert_eq!(
-            record.last().writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            record
+                .last()
+                .writes
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
             vec![10, 11],
             "and exactly the survivors — the removed registry name is not written"
         );
         assert_eq!(
-            record.last().writes[0].1, warm,
+            record.last().writes[0].1,
+            warm,
             "with the CURRENT frame, unchanged: a topology change re-asserts, it does not retint"
         );
     }
@@ -634,13 +783,25 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
     assert!(out.committed.is_ok(), "{out:?}");
 
     let record = record.lock().expect("unpoisoned");
-    assert!(record.count() > after_rest + 1, "the fading override must commit something");
+    assert!(
+        record.count() > after_rest + 1,
+        "the fading override must commit something"
+    );
     assert_eq!(
-        record.last().writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        record
+            .last()
+            .writes
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
         vec![10, 11],
         "the later frame writes exactly the survivors"
     );
-    assert_eq!(record.last().writes.len(), 2, "one payload per live output, and no third");
+    assert_eq!(
+        record.last().writes.len(),
+        2,
+        "one payload per live output, and no third"
+    );
     assert!(
         !record.ids_written_since(after_rest).contains(&12),
         "registry name 12 must appear in NO commit after the removal: {:?}",
@@ -666,12 +827,19 @@ fn a_removed_output_leaves_the_enumeration_and_no_later_commit_writes_it() {
 fn a_returning_monitor_is_framed_immediately_even_when_its_registry_name_is_reused() {
     let anchor = anchor_utc();
     let (mut state, record) = state_with(
-        vec![output(10, "DP-1", None), output(11, "HDMI-A-1", None), output(12, "DP-2", None)],
+        vec![
+            output(10, "DP-1", None),
+            output(11, "HDMI-A-1", None),
+            output(12, "DP-2", None),
+        ],
         selection(&[], &[]),
     );
     drive_to_night_rest(&mut state, anchor);
     let warm = { record.lock().expect("unpoisoned").last_payload() };
-    assert_ne!(warm, IDENTITY_WIRE, "positive control: the current frame is the warm target");
+    assert_ne!(
+        warm, IDENTITY_WIRE,
+        "positive control: the current frame is the warm target"
+    );
 
     // Unplug DP-2 — registry name 12 goes away having been APPLIED, which is what makes its
     // entry stale when the name comes back.
@@ -683,13 +851,21 @@ fn a_returning_monitor_is_framed_immediately_even_when_its_registry_name_is_reus
     // ...and plug it back in under the SAME registry name 12.
     rewire(
         &mut state,
-        vec![output(10, "DP-1", None), output(11, "HDMI-A-1", None), output(12, "DP-2", None)],
+        vec![
+            output(10, "DP-1", None),
+            output(11, "HDMI-A-1", None),
+            output(12, "DP-2", None),
+        ],
         &record,
     );
     let before = { record.lock().expect("unpoisoned").count() };
     let out = daemon::tick(&mut state, sample(removed_at + Duration::seconds(1)));
     assert!(out.committed.is_ok(), "{out:?}");
-    assert_eq!(out.committed.clone().expect("no error"), 3, "all three live outputs are written");
+    assert_eq!(
+        out.committed.clone().expect("no error"),
+        3,
+        "all three live outputs are written"
+    );
 
     let record = record.lock().expect("unpoisoned");
     assert_eq!(
@@ -700,12 +876,18 @@ fn a_returning_monitor_is_framed_immediately_even_when_its_registry_name_is_reus
          applied'"
     );
     assert_eq!(
-        record.last().writes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        record
+            .last()
+            .writes
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
         vec![10, 11, 12],
         "the re-added registry name is in the commit"
     );
     assert_eq!(
-        record.last().writes[2], (12, warm),
+        record.last().writes[2],
+        (12, warm),
         "and it carries the CURRENT frame, not its predecessor's stale value and not identity"
     );
 }

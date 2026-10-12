@@ -53,8 +53,12 @@ fn packaged_desktop_files() -> Vec<String> {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            (p.extension().is_some_and(|x| x == "desktop"))
-                .then(|| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            (p.extension().is_some_and(|x| x == "desktop")).then(|| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
         })
         .collect();
     out.sort();
@@ -85,7 +89,10 @@ fn desktop_basename_equals_the_sent_desktop_id() {
     // its own suffix would make it true of garbage on either side — so the input is checked before
     // it is trusted.
     let id = meredian::location::DESKTOP_ID;
-    assert!(!id.is_empty(), "the DesktopId the client sends must not be empty");
+    assert!(
+        !id.is_empty(),
+        "the DesktopId the client sends must not be empty"
+    );
     assert!(
         !id.contains('/') && !id.contains(std::path::MAIN_SEPARATOR),
         "the DesktopId is a BASENAME, not a path: {id:?}"
@@ -150,10 +157,7 @@ fn the_installed_path_list_names_that_same_file() {
 #[test]
 fn the_file_still_ships_a_non_daemon_exec() {
     let text = read("packaging/org.meredian.Meredian.desktop");
-    let execs: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("Exec="))
-        .collect();
+    let execs: Vec<&str> = text.lines().filter(|l| l.starts_with("Exec=")).collect();
     assert_eq!(
         execs,
         vec!["Exec=meredian status"],
@@ -163,8 +167,11 @@ fn the_file_still_ships_a_non_daemon_exec() {
     );
     // And the id recorded INSIDE the file agrees with the filename — the two halves of the same fact.
     assert!(
-        text.lines()
-            .any(|l| l == format!("X-Meridian-DesktopId={}.desktop", meredian::location::DESKTOP_ID)),
+        text.lines().any(|l| l
+            == format!(
+                "X-Meridian-DesktopId={}.desktop",
+                meredian::location::DESKTOP_ID
+            )),
         "the id written inside the file must match the filename, so a reader of the file alone sees \
          the same equality the test above asserts"
     );
@@ -275,7 +282,10 @@ fn the_authorization_doc_names_all_three_routes() {
 
     // PLANTED POSITIVE FIRST — a missing file would satisfy none of the assertions below, and a
     // test suite that cannot tell a missing file from a correct one is not a witness.
-    assert!(!doc.is_empty(), "the authorisation document must exist and have content");
+    assert!(
+        !doc.is_empty(),
+        "the authorisation document must exist and have content"
+    );
 
     // Route 1 — agent-mediated, the normal desktop route.
     assert!(
@@ -317,7 +327,10 @@ fn the_authorization_doc_names_all_three_routes() {
 #[test]
 fn the_doc_sends_nobody_to_user_config_geoclue() {
     let doc = read("docs/geoclue-authorization.md");
-    assert!(!doc.is_empty(), "the authorisation document must exist and have content");
+    assert!(
+        !doc.is_empty(),
+        "the authorisation document must exist and have content"
+    );
 
     // The real, system-wide locations are named.
     assert!(
@@ -346,5 +359,3 @@ fn the_doc_is_linked_from_the_readme() {
          reads, and this one carries the correction that stops users editing the wrong stanza"
     );
 }
-
-

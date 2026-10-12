@@ -85,7 +85,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("meredian-daemon-cli-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("meredian-daemon-cli-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         Self(dir)
     }
@@ -165,7 +166,10 @@ fn usage_lists_run_reset_and_check_session() {
     // And the three PRE-EXISTING subcommands stay, byte-identical: `tests/probe_cli.rs` and
     // `tests/status_cli.rs` assert on them.
     for name in ["check-config", "probe", "status"] {
-        assert!(text.contains(name), "`--help` must still name `{name}`:\n{text}");
+        assert!(
+            text.contains(name),
+            "`--help` must still name `{name}`:\n{text}"
+        );
     }
 }
 
@@ -237,7 +241,12 @@ fn run_accepts_a_valid_config_and_reports_no_capability_here() {
 #[test]
 fn run_rejects_an_unknown_flag_with_two() {
     let out = run_in_ambient_env(&["run", "--bogus"]);
-    assert_eq!(code(&out), Some(2), "an unknown flag is usage -> 2.\nstderr:\n{}", stderr_of(&out));
+    assert_eq!(
+        code(&out),
+        Some(2),
+        "an unknown flag is usage -> 2.\nstderr:\n{}",
+        stderr_of(&out)
+    );
     assert!(
         stderr_of(&out).contains("--bogus"),
         "the message must name the offending flag; stderr:\n{}",
@@ -261,7 +270,11 @@ fn run_treats_the_config_value_as_a_value_and_not_as_a_flag() {
         !err.contains("unknown flag"),
         "the VALUE of --config was read as a flag:\n{err}"
     );
-    assert_eq!(code(&out), Some(4), "and the config error must still be 4.\nstderr:\n{err}");
+    assert_eq!(
+        code(&out),
+        Some(4),
+        "and the config error must still be 4.\nstderr:\n{err}"
+    );
 }
 
 /// THE FAIL-FAST ORDERING PROOF — the falsifiable half of LIFECYCLE-2.
@@ -279,7 +292,9 @@ fn run_loads_config_before_the_nesting_check_before_connect() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
 
     // Slice out `fn load_and_run` .. the next top-level `fn `.
-    let start = src.find("fn load_and_run(").expect("`fn load_and_run` must exist");
+    let start = src
+        .find("fn load_and_run(")
+        .expect("`fn load_and_run` must exist");
     let rest = &src[start..];
     let end = rest[1..].find("\nfn ").map(|i| i + 1).unwrap_or(rest.len());
     let body = &rest[..end];
@@ -311,7 +326,10 @@ fn run_loads_config_before_the_nesting_check_before_connect() {
         // `run_loop(` rather than `run_loop(cfg`: 05-04 gives the loop TWO arguments (the validated
         // `CoreConfig` and the resolved `[location]` tier inputs), and the closing-paren form of
         // the old needle cannot match a two-argument call.
-        ("run_loop(", "the loop, i.e. the first thing that can touch the compositor"),
+        (
+            "run_loop(",
+            "the loop, i.e. the first thing that can touch the compositor",
+        ),
     ];
     let mut lines = Vec::new();
     for (needle, what) in sites {
@@ -474,7 +492,9 @@ fn reset_does_not_perform_the_nesting_refusal() {
 
     // The property, scoped to the function it is about: `run_reset`'s OWN byte range must contain no
     // refusal call site. Scoping is what makes this a claim about `reset` rather than a global count.
-    let start = src.find("fn run_reset(").expect("`fn run_reset` must exist");
+    let start = src
+        .find("fn run_reset(")
+        .expect("`fn run_reset` must exist");
     let rest = &src[start..];
     let end = rest[1..].find("\nfn ").map(|i| i + 1).unwrap_or(rest.len());
     let body = &rest[..end];
@@ -563,8 +583,7 @@ fn an_absent_default_config_is_not_an_error() {
     );
     // And the contrast, so the row above is not satisfied by "run always exits 2".
     let named = s.path("nope.toml");
-    let named_out =
-        run_in_ambient_env(&["run", "--config", named.to_str().expect("utf-8 path")]);
+    let named_out = run_in_ambient_env(&["run", "--config", named.to_str().expect("utf-8 path")]);
     assert_eq!(
         code(&named_out),
         Some(4),

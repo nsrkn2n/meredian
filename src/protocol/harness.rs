@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch as CliDispatch, Proxy, QueueHandle};
 use wayland_server::backend::GlobalId;
@@ -77,15 +77,22 @@ use super::hyprland_ctm_control_v1::server::hyprland_ctm_control_manager_v1 as s
 #[derive(Clone, Debug, PartialEq)]
 pub enum Recorded {
     /// A `wl_registry.bind` of the CTM manager happened. `ordinal` counts manager binds from 1.
-    ManagerBound { ordinal: u32 },
+    ManagerBound {
+        ordinal: u32,
+    },
     /// `set_ctm_for_output` decoded. `output` is the server-side object id of the `wl_output`
     /// that was addressed — deliberately an object id rather than an "index", because the
     /// server cannot know any client-side ordering, and pretending otherwise would be a lie.
-    Set { output: u32, coeffs: [f64; 9] },
+    Set {
+        output: u32,
+        coeffs: [f64; 9],
+    },
     Commit,
     Destroy,
     /// The server sent the v2 `blocked` event to the manager of this ordinal.
-    BlockedSent { ordinal: u32 },
+    BlockedSent {
+        ordinal: u32,
+    },
 }
 
 impl Recorded {
@@ -117,7 +124,10 @@ pub struct SrvState {
 
 impl SrvState {
     fn push(&self, entry: Recorded) {
-        self.recorded.lock().expect("recorded log poisoned").push(entry);
+        self.recorded
+            .lock()
+            .expect("recorded log poisoned")
+            .push(entry);
     }
 }
 
@@ -164,7 +174,18 @@ impl wayland_server::Dispatch<srv::HyprlandCtmControlManagerV1, (), SrvState> fo
         _data_init: &mut DataInit<'_, SrvState>,
     ) {
         match request {
-            srv::Request::SetCtmForOutput { output, mat0, mat1, mat2, mat3, mat4, mat5, mat6, mat7, mat8 } => {
+            srv::Request::SetCtmForOutput {
+                output,
+                mat0,
+                mat1,
+                mat2,
+                mat3,
+                mat4,
+                mat5,
+                mat6,
+                mat7,
+                mat8,
+            } => {
                 state.push(Recorded::Set {
                     // The generated server code hands an `object` arg over as the
                     // RESOURCE type itself, so the id comes from `Resource::id`.
@@ -342,13 +363,17 @@ impl FakeCompositor {
     /// Panics rather than returning a `Result`: every failure here is a bug in the fixture
     /// itself, never a condition a test should have to handle.
     pub fn start(ctm_version: u32, advertised_version: u32, output_names: &[&str]) -> Self {
-        assert!(output_names.len() <= 8, "the fake compositor advertises at most 8 outputs");
+        assert!(
+            output_names.len() <= 8,
+            "the fake compositor advertises at most 8 outputs"
+        );
         assert!(
             (1..=4).contains(&advertised_version),
             "wl_output only exists at versions 1..=4; {advertised_version} is not a version"
         );
 
-        let mut display: Display<SrvState> = Display::new().expect("Display::new (no compositor needed)");
+        let mut display: Display<SrvState> =
+            Display::new().expect("Display::new (no compositor needed)");
         let mut handle = display.handle();
         let manager_global =
             handle.create_global::<SrvState, srv::HyprlandCtmControlManagerV1, ()>(ctm_version, ());
@@ -457,7 +482,12 @@ impl FakeCompositor {
     /// otherwise leave `dispatch_clients` parked in poll and `join` would never return.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(stream) = self.client_halt.lock().expect("client_halt poisoned").take() {
+        if let Some(stream) = self
+            .client_halt
+            .lock()
+            .expect("client_halt poisoned")
+            .take()
+        {
             // The dup and the fd inside `Connection` share one socket, so this closes the peer.
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
@@ -515,12 +545,19 @@ fn q17_harness_client_speaks_the_real_protocol() {
     // interface, so the name is not needed to bind. Its presence in the return value is what
     // makes the presence-check explicit and reusable.
     let (_manager_name, manager_version) = find_manager(&conn);
-    assert_eq!(manager_version, 2, "the manager must be advertised at v2 so `blocked` exists");
+    assert_eq!(
+        manager_version, 2,
+        "the manager must be advertised at v2 so `blocked` exists"
+    );
 
     let (globals, mut queue) =
         registry_queue_init::<CliState>(&conn).expect("registry_queue_init (second queue)");
     let outputs = wl_output_globals(&globals);
-    assert_eq!(outputs.len(), 1, "the fixture advertises exactly one wl_output");
+    assert_eq!(
+        outputs.len(),
+        1,
+        "the fixture advertises exactly one wl_output"
+    );
 
     // Bind the OUTPUT via the low-level registry, whose `bind` returns the proxy directly and
     // whose generics are `<I, U, D>`. The user data is the registry global name, which is how
@@ -528,7 +565,11 @@ fn q17_harness_client_speaks_the_real_protocol() {
     let output = globals
         .registry()
         .bind::<wl_output::WlOutput, u32, CliState>(outputs[0], 4, &queue.handle(), outputs[0]);
-    assert_eq!(output.version(), 4, "wl_output must be bound at v4 for name/description to exist");
+    assert_eq!(
+        output.version(),
+        4,
+        "wl_output must be bound at v4 for name/description to exist"
+    );
 
     // Bind the MANAGER via `GlobalList::bind`, whose generics are `<I, State, U>`.
     //
@@ -542,7 +583,9 @@ fn q17_harness_client_speaks_the_real_protocol() {
     manager.set_ctm_for_output(&output, 1.0, 0.0, 0.0, 0.0, 0.7, 0.0, 0.0, 0.0, 0.45);
     manager.commit();
 
-    queue.roundtrip(&mut CliState::default()).expect("client roundtrip");
+    queue
+        .roundtrip(&mut CliState::default())
+        .expect("client roundtrip");
 
     let recorded = fake.recorded();
 
@@ -562,11 +605,27 @@ fn q17_harness_client_speaks_the_real_protocol() {
 
     // Spelled out separately as well, because these two facts are the ones 02-03 and 02-04
     // will lean on and a reader should not have to infer them from a Vec comparison.
-    let set = recorded.iter().find_map(Recorded::coeffs).expect("a Set was recorded");
-    assert_eq!(set[0], 1.0, "mat0 is the row-major diagonal, so the red gain lands on index 0");
-    assert_eq!(set[4], 0.69921875, "0.7 truncates to wire code 179, which decodes to 0.69921875");
-    assert_eq!(set[8], 0.44921875, "0.45 truncates to wire code 115, which decodes to 0.44921875");
-    assert_eq!([set[1], set[2], set[3], set[5], set[6], set[7]], [0.0; 6], "off-diagonal stays 0");
+    let set = recorded
+        .iter()
+        .find_map(Recorded::coeffs)
+        .expect("a Set was recorded");
+    assert_eq!(
+        set[0], 1.0,
+        "mat0 is the row-major diagonal, so the red gain lands on index 0"
+    );
+    assert_eq!(
+        set[4], 0.69921875,
+        "0.7 truncates to wire code 179, which decodes to 0.69921875"
+    );
+    assert_eq!(
+        set[8], 0.44921875,
+        "0.45 truncates to wire code 115, which decodes to 0.44921875"
+    );
+    assert_eq!(
+        [set[1], set[2], set[3], set[5], set[6], set[7]],
+        [0.0; 6],
+        "off-diagonal stays 0"
+    );
     assert_eq!(
         recorded.iter().filter(|r| **r == Recorded::Commit).count(),
         1,
@@ -613,13 +672,17 @@ fn q17_harness_blocked_reaches_the_second_binder() {
         .bind::<cli::HyprlandCtmControlManagerV1, CliState, u32>(&queue.handle(), 2..=2, 1)
         .expect("bind the first manager at v2");
     let mut state = CliState::default();
-    queue.roundtrip(&mut state).expect("roundtrip after the first bind");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after the first bind");
 
     // Second binder: user data 2. The server counts ordinal 2 and blocks exactly this one.
     let second = globals
         .bind::<cli::HyprlandCtmControlManagerV1, CliState, u32>(&queue.handle(), 2..=2, 2)
         .expect("bind the second manager at v2");
-    queue.roundtrip(&mut state).expect("roundtrip after the second bind");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after the second bind");
 
     assert_eq!(
         state.blocked_on,
@@ -668,7 +731,9 @@ fn q17_harness_advertises_wl_output_v4_identity_events() {
     let _output = globals
         .registry()
         .bind::<wl_output::WlOutput, u32, CliState>(outputs[0], 4, &queue.handle(), outputs[0]);
-    queue.roundtrip(&mut state).expect("roundtrip for the v4 identity events");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip for the v4 identity events");
 
     assert_eq!(
         state.output_names,
@@ -716,7 +781,9 @@ fn q17_harness_below_v4_delivers_neither_identity_event() {
         3,
         "a composite advertising v3 must hand back a v3 proxy, and no higher"
     );
-    queue.roundtrip(&mut state).expect("roundtrip on the below-v4 session");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip on the below-v4 session");
 
     assert!(
         state.output_names.is_empty(),
@@ -742,7 +809,10 @@ fn q17_harness_rejects_a_wl_output_version_outside_one_to_four() {
     let caught = std::panic::catch_unwind(|| {
         FakeCompositor::start(2, 5, &["NEVER"]);
     });
-    assert!(caught.is_err(), "advertising wl_output at 5 must panic, not clamp");
+    assert!(
+        caught.is_err(),
+        "advertising wl_output at 5 must panic, not clamp"
+    );
 }
 
 /// A v1 bind must be REJECTED by the fixture's own admission logic, because a manager bound

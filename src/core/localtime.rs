@@ -30,7 +30,10 @@
 //! v0.1's seam, not a modelling choice, and `fixed_offset_always_resolves_exact`
 //! documents it by asserting the behaviour rather than leaving it implicit.
 
-use chrono::{DateTime, NaiveDateTime, NaiveTime, TimeDelta, Utc, offset::{LocalResult, TimeZone}};
+use chrono::{
+    DateTime, NaiveDateTime, NaiveTime, TimeDelta, Utc,
+    offset::{LocalResult, TimeZone},
+};
 
 use crate::core::engine::Notice;
 
@@ -71,8 +74,14 @@ pub enum DstResolutionPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalTimeResolution {
     Exact(DateTime<Utc>),
-    Ambiguous { earlier: DateTime<Utc>, later: DateTime<Utc> },
-    Nonexistent { before_gap: DateTime<Utc>, after_gap: DateTime<Utc> },
+    Ambiguous {
+        earlier: DateTime<Utc>,
+        later: DateTime<Utc>,
+    },
+    Nonexistent {
+        before_gap: DateTime<Utc>,
+        after_gap: DateTime<Utc>,
+    },
 }
 
 impl LocalTimeResolution {
@@ -96,7 +105,10 @@ impl LocalTimeResolution {
                 DstResolutionPolicy::EarlierOnAmbiguous => earlier,
                 _ => later,
             },
-            LocalTimeResolution::Nonexistent { before_gap, after_gap } => match policy {
+            LocalTimeResolution::Nonexistent {
+                before_gap,
+                after_gap,
+            } => match policy {
                 DstResolutionPolicy::FirstValidAfterGap => after_gap,
                 _ => before_gap,
             },
@@ -158,7 +170,10 @@ pub fn resolve_local<Tz: TimeZone>(
         // derived from the OFFSETS below, which are pure and always unambiguous.
         LocalResult::None => {
             let (before_gap, after_gap) = gap_bracket(local, tz);
-            LocalTimeResolution::Nonexistent { before_gap, after_gap }
+            LocalTimeResolution::Nonexistent {
+                before_gap,
+                after_gap,
+            }
         }
     }
 }
@@ -176,7 +191,9 @@ pub fn resolve_local<Tz: TimeZone>(
 /// returns a single offset — which is exactly the property `LocalResult::None` lacks.
 fn offset_secs<Tz: TimeZone>(tz: &Tz, d: DateTime<Utc>) -> i32 {
     use chrono::offset::Offset;
-    tz.offset_from_utc_datetime(&d.naive_utc()).fix().local_minus_utc()
+    tz.offset_from_utc_datetime(&d.naive_utc())
+        .fix()
+        .local_minus_utc()
 }
 
 /// Find the UTC instant at which `tz`'s offset changes, searching in BOTH directions
@@ -230,12 +247,21 @@ fn find_transition<Tz: TimeZone>(
                 let lo = prev.min(c);
                 let hi = prev.max(c);
                 let lo_off = offset_secs(tz, lo);
-                debug_assert_ne!(lo_off, offset_secs(tz, hi), "the two ends of the bracket must differ");
+                debug_assert_ne!(
+                    lo_off,
+                    offset_secs(tz, hi),
+                    "the two ends of the bracket must differ"
+                );
                 let mut lo = lo;
                 let mut hi = hi;
                 while hi - lo > TimeDelta::milliseconds(1) {
-                    let mid = lo + TimeDelta::nanoseconds((hi - lo).num_nanoseconds().unwrap_or(0) / 2);
-                    if offset_secs(tz, mid) == lo_off { lo = mid } else { hi = mid }
+                    let mid =
+                        lo + TimeDelta::nanoseconds((hi - lo).num_nanoseconds().unwrap_or(0) / 2);
+                    if offset_secs(tz, mid) == lo_off {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
                 }
                 return Some(hi);
             }
@@ -312,12 +338,18 @@ mod tests {
 
     /// `2025-03-30 01:30` Europe/London: inside the spring-forward gap (the clock
     /// jumps 01:00Z -> 02:00 BST).
-    fn london_gap_local() -> NaiveDateTime { naive(2025, 3, 30, 1, 30) }
+    fn london_gap_local() -> NaiveDateTime {
+        naive(2025, 3, 30, 1, 30)
+    }
     /// `2025-03-09 02:30` America/New_York: inside that zone's spring-forward gap.
-    fn new_york_gap_local() -> NaiveDateTime { naive(2025, 3, 9, 2, 30) }
+    fn new_york_gap_local() -> NaiveDateTime {
+        naive(2025, 3, 9, 2, 30)
+    }
     /// `2025-10-26 01:30` Europe/London: inside the autumn fall-back hour, which
     /// happens twice.
-    fn london_ambiguous_local() -> NaiveDateTime { naive(2025, 10, 26, 1, 30) }
+    fn london_ambiguous_local() -> NaiveDateTime {
+        naive(2025, 10, 26, 1, 30)
+    }
 
     /// ⚠️ **THE PRODUCTION PATH, and the v0.1 limitation it encodes.** With a
     /// `FixedOffset` — which is what the outer layer actually supplies — there are no
@@ -335,13 +367,19 @@ mod tests {
         // Inside London's spring-forward gap.
         let gap = london_gap_local();
         assert!(
-            matches!(resolve_local(gap, &tz, policy), LocalTimeResolution::Exact(_)),
+            matches!(
+                resolve_local(gap, &tz, policy),
+                LocalTimeResolution::Exact(_)
+            ),
             "a FixedOffset has no transitions, so the gap wall time is NOT detected"
         );
         // ...and inside its ambiguous autumn hour.
         let ambiguous = london_ambiguous_local();
         assert!(
-            matches!(resolve_local(ambiguous, &tz, policy), LocalTimeResolution::Exact(_)),
+            matches!(
+                resolve_local(ambiguous, &tz, policy),
+                LocalTimeResolution::Exact(_)
+            ),
             "and the fold wall time is not detected either"
         );
     }
@@ -359,7 +397,11 @@ mod tests {
         let local = london_gap_local();
 
         let r = resolve_local(local, &London, DstResolutionPolicy::FirstValidAfterGap);
-        let LocalTimeResolution::Nonexistent { before_gap, after_gap } = r else {
+        let LocalTimeResolution::Nonexistent {
+            before_gap,
+            after_gap,
+        } = r
+        else {
             panic!("2025-03-30 01:30 does not exist in Europe/London; got {r:?}");
         };
 
@@ -388,7 +430,13 @@ mod tests {
         assert_eq!(chosen, expected);
         let local_after = chosen.with_timezone(&London);
         assert_eq!(
-            (local_after.year(), local_after.month(), local_after.day(), local_after.hour(), local_after.minute()),
+            (
+                local_after.year(),
+                local_after.month(),
+                local_after.day(),
+                local_after.hour(),
+                local_after.minute()
+            ),
             (2025, 3, 30, 2, 0),
             "must render to 02:00 local, the first valid instant after the gap; got {local_after}"
         );
@@ -408,7 +456,11 @@ mod tests {
         let local = new_york_gap_local();
 
         let r = resolve_local(local, &New_York, DstResolutionPolicy::FirstValidAfterGap);
-        let LocalTimeResolution::Nonexistent { before_gap, after_gap } = r else {
+        let LocalTimeResolution::Nonexistent {
+            before_gap,
+            after_gap,
+        } = r
+        else {
             panic!("2025-03-09 02:30 does not exist in America/New_York; got {r:?}");
         };
 
@@ -431,7 +483,13 @@ mod tests {
         let chosen = r.choose(DstResolutionPolicy::FirstValidAfterGap);
         let local_after = chosen.with_timezone(&New_York);
         assert_eq!(
-            (local_after.year(), local_after.month(), local_after.day(), local_after.hour(), local_after.minute()),
+            (
+                local_after.year(),
+                local_after.month(),
+                local_after.day(),
+                local_after.hour(),
+                local_after.minute()
+            ),
             (2025, 3, 9, 3, 0),
             "must render to 03:00 local, the first valid instant after the gap; got {local_after}"
         );
@@ -456,8 +514,15 @@ mod tests {
             panic!("2025-10-26 01:30 is ambiguous in Europe/London; got {r:?}");
         };
 
-        assert!(earlier < later, "the pair is SORTED, not trusted in chrono's order");
-        assert_eq!(later - earlier, TimeDelta::hours(1), "a one-hour DST shift, two instants an hour apart");
+        assert!(
+            earlier < later,
+            "the pair is SORTED, not trusted in chrono's order"
+        );
+        assert_eq!(
+            later - earlier,
+            TimeDelta::hours(1),
+            "a one-hour DST shift, two instants an hour apart"
+        );
 
         assert_eq!(r.choose(DstResolutionPolicy::EarlierOnAmbiguous), earlier);
         assert_eq!(r.choose(DstResolutionPolicy::LaterOnAmbiguous), later);
@@ -468,8 +533,16 @@ mod tests {
         // And the sort is the chronological one: earlier is BST, later is GMT. This is
         // also why the plan cannot simply trust chrono's `(earliest, latest)` claim —
         // the assertion documents what the values actually are in this zone.
-        assert_eq!(offset_secs(&London, earlier), 3600, "the earlier instant is BST (+3600 s)");
-        assert_eq!(offset_secs(&London, later), 0, "the later instant is GMT (+0 s)");
+        assert_eq!(
+            offset_secs(&London, earlier),
+            3600,
+            "the earlier instant is BST (+3600 s)"
+        );
+        assert_eq!(
+            offset_secs(&London, later),
+            0,
+            "the later instant is GMT (+0 s)"
+        );
     }
 
     /// `Exact` is the boring arm and must still be reachable under EVERY policy — a
@@ -490,8 +563,16 @@ mod tests {
             DstResolutionPolicy::FirstValidAfterGap,
         ] {
             let r = resolve_local(local, &tz, policy);
-            assert_eq!(r.choose(policy), u, "policy {policy:?} must not move an exact time");
-            assert_eq!(r.notices(local.time(), policy), Vec::new(), "an exact time has nothing to report");
+            assert_eq!(
+                r.choose(policy),
+                u,
+                "policy {policy:?} must not move an exact time"
+            );
+            assert_eq!(
+                r.notices(local.time(), policy),
+                Vec::new(),
+                "an exact time has nothing to report"
+            );
         }
     }
 
@@ -502,7 +583,11 @@ mod tests {
         let gap_time = london_gap_local().time();
         let ambiguous_time = london_ambiguous_local().time();
 
-        let gap = resolve_local(london_gap_local(), &London, DstResolutionPolicy::FirstValidAfterGap);
+        let gap = resolve_local(
+            london_gap_local(),
+            &London,
+            DstResolutionPolicy::FirstValidAfterGap,
+        );
         assert_eq!(
             gap.notices(gap_time, DstResolutionPolicy::FirstValidAfterGap),
             vec![Notice::LocalTimeNonexistent {
@@ -527,7 +612,10 @@ mod tests {
         );
 
         // And the default policy is the one CONTEXT names.
-        assert_eq!(DstResolutionPolicy::default(), DstResolutionPolicy::FirstValidAfterGap);
+        assert_eq!(
+            DstResolutionPolicy::default(),
+            DstResolutionPolicy::FirstValidAfterGap
+        );
     }
 
     /// A `FixedOffset` has no transitions, so `find_transition` finds nothing and
@@ -543,7 +631,11 @@ mod tests {
             "a FixedOffset genuinely has no transition to find"
         );
         let (before, after) = gap_bracket(local, &tz);
-        assert_eq!(before, local.and_utc(), "no transition means no bracket to report");
+        assert_eq!(
+            before,
+            local.and_utc(),
+            "no transition means no bracket to report"
+        );
         assert_eq!(after, before);
     }
 }

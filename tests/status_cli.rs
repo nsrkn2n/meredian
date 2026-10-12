@@ -31,7 +31,10 @@ fn bin() -> &'static str {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(bin()).args(args).output().expect("spawn meredian")
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("spawn meredian")
 }
 
 /// `DISPLAY` goes too, so a future heuristic cannot accidentally find a "session" through XWayland.
@@ -63,7 +66,9 @@ fn run_with_runtime_dir_only(args: &[&str]) -> Output {
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("the binary exited via a code, not a signal")
+    out.status
+        .code()
+        .expect("the binary exited via a code, not a signal")
 }
 
 fn stdout(out: &Output) -> String {
@@ -89,9 +94,18 @@ fn status_is_a_dispatched_subcommand_not_a_usage_error() {
     let out = run(&["status"]);
     let text = stdout(&out);
     let err = stderr(&out);
-    assert!(text.contains("compositor:"), "status must report on stdout, not be a usage error: {text:?}");
-    assert!(text.contains("capability:"), "status must report a capability: {text:?}");
-    assert!(!err.contains("usage:"), "a dispatched subcommand must not print usage on stderr: {err}");
+    assert!(
+        text.contains("compositor:"),
+        "status must report on stdout, not be a usage error: {text:?}"
+    );
+    assert!(
+        text.contains("capability:"),
+        "status must report a capability: {text:?}"
+    );
+    assert!(
+        !err.contains("usage:"),
+        "a dispatched subcommand must not print usage on stderr: {err}"
+    );
 }
 
 fn capability_line(text: &str) -> String {
@@ -194,7 +208,10 @@ fn status_reports_the_compositor_and_a_write_path_reason() {
         .find(|l| l.starts_with("write path:"))
         .unwrap_or_else(|| panic!("no `write path:` line in {text:?}"));
     let reason = line.trim_start_matches("write path:").trim();
-    assert!(!reason.is_empty(), "the write-path line must say something: {line:?}");
+    assert!(
+        !reason.is_empty(),
+        "the write-path line must say something: {line:?}"
+    );
     assert!(
         reason.len() > "probe only".len(),
         "a probe-only path must carry its reason, not just the word; got {line:?}"
@@ -247,7 +264,10 @@ fn status_without_a_wayland_environment_exits_four() {
 fn usage_lists_the_status_subcommand() {
     let out = run(&["--help"]);
     let text = stdout(&out);
-    assert!(text.contains("meredian status"), "BACKEND-2 names a `status` surface; {text}");
+    assert!(
+        text.contains("meredian status"),
+        "BACKEND-2 names a `status` surface; {text}"
+    );
     assert_eq!(code(&out), 0, "--help is a success: {}", stderr(&out));
 }
 
@@ -273,7 +293,10 @@ fn the_text_form_of_status_names_the_daemon_keys_it_does_not_report() {
     );
     let out = run(&["status"]);
     let text = stdout(&out);
-    assert!(text.contains("compositor:"), "the report must still be the report: {text}");
+    assert!(
+        text.contains("compositor:"),
+        "the report must still be the report: {text}"
+    );
 
     // The sentence, from the shipped constant — not a copy in this file.
     assert!(
@@ -288,10 +311,17 @@ fn the_text_form_of_status_names_the_daemon_keys_it_does_not_report() {
             "this surface has no daemon to read, so it must not render a `{label}` value line"
         );
     }
-    assert!(text.contains("--json"), "and it must name the reader that answers: {text}");
+    assert!(
+        text.contains("--json"),
+        "and it must name the reader that answers: {text}"
+    );
 
     // The exit code is unchanged: adding a line to a report is not a change to the verdict.
-    assert_eq!(code(&out), code(&run(&["probe"])), "status and probe share ONE exit mapping");
+    assert_eq!(
+        code(&out),
+        code(&run(&["probe"])),
+        "status and probe share ONE exit mapping"
+    );
 }
 
 /// Two runs of the same session must produce byte-identical stdout.

@@ -100,7 +100,10 @@ impl std::fmt::Display for ZoneError {
                  is what a naive split would do"
             ),
             Self::NoOffsetAt { zone, at } => {
-                write!(f, "no offset exists for zone {zone} at {at} — that local time is in a DST gap")
+                write!(
+                    f,
+                    "no offset exists for zone {zone} at {at} — that local time is in a DST gap"
+                )
             }
         }
     }
@@ -139,8 +142,9 @@ pub fn zone_from_link(link: &Path) -> Result<String, ZoneError> {
     let display = link.display().to_string();
     // `symlink_metadata` does NOT follow the link, which is exactly what distinguishes "absent" from
     // "present but not a symlink". `metadata` would follow it and report both as a plain file.
-    let meta = std::fs::symlink_metadata(link)
-        .map_err(|_| ZoneError::LocaltimeAbsent { path: display.clone() })?;
+    let meta = std::fs::symlink_metadata(link).map_err(|_| ZoneError::LocaltimeAbsent {
+        path: display.clone(),
+    })?;
     if !meta.file_type().is_symlink() {
         return Err(ZoneError::NotASymlink { path: display });
     }
@@ -160,7 +164,11 @@ pub fn zone_from_link(link: &Path) -> Result<String, ZoneError> {
         let target = std::fs::read_link(&current).map_err(|_| ZoneError::NotASymlink {
             path: current.display().to_string(),
         })?;
-        let resolved = if target.is_absolute() { target } else { current.parent().unwrap_or(Path::new("/")).join(target) };
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            current.parent().unwrap_or(Path::new("/")).join(target)
+        };
 
         // ⚠️ THE REQUIRED MATCH. `rsplit_once` yields `None` when the marker is absent, and that `None`
         // is turned into an error — NOT into a fallback and NOT into the whole path. This one expression
@@ -177,7 +185,9 @@ pub fn zone_from_link(link: &Path) -> Result<String, ZoneError> {
             Ok(real) => {
                 // A real FILE with no marker anywhere: the chain is done and the answer is "no name".
                 if real.is_file() {
-                    return Err(ZoneError::NoZoneInfoComponent { resolved: real.display().to_string() });
+                    return Err(ZoneError::NoZoneInfoComponent {
+                        resolved: real.display().to_string(),
+                    });
                 }
                 current = real;
             }
@@ -231,8 +241,11 @@ pub fn local_to_utc(zone: &str, local: NaiveDateTime) -> Result<DateTime<Utc>, Z
     let tz: Tz = zone.parse().map_err(|_| ZoneError::NoZoneInfoComponent {
         resolved: zone.to_string(),
     })?;
-    let resolution =
-        crate::core::localtime::resolve_local(local, &tz, crate::core::localtime::DstResolutionPolicy::default());
+    let resolution = crate::core::localtime::resolve_local(
+        local,
+        &tz,
+        crate::core::localtime::DstResolutionPolicy::default(),
+    );
     Ok(resolution.choose(crate::core::localtime::DstResolutionPolicy::default()))
 }
 
@@ -304,7 +317,8 @@ mod tests {
         let root = temp();
 
         let store_zoneinfo = root.path().join("store/tzdata/share/zoneinfo");
-        std::fs::create_dir_all(store_zoneinfo.join("America")).expect("create the store zone tree");
+        std::fs::create_dir_all(store_zoneinfo.join("America"))
+            .expect("create the store zone tree");
         std::fs::write(store_zoneinfo.join("America/Detroit"), b"TZif2").expect("a stand-in TZif");
 
         let real_static = root.path().join("real-static");
@@ -354,7 +368,9 @@ mod tests {
         let missing = dir.path().join("nowhere/localtime");
         assert_eq!(
             zone_from_link(&missing),
-            Err(ZoneError::LocaltimeAbsent { path: missing.display().to_string() }),
+            Err(ZoneError::LocaltimeAbsent {
+                path: missing.display().to_string()
+            }),
             "a missing link is its own row and must NOT be reported as a non-symlink"
         );
     }
@@ -368,7 +384,9 @@ mod tests {
         std::fs::write(&file, b"TZif2\0\0\0\0").expect("a stand-in TZif");
         assert_eq!(
             zone_from_link(&file),
-            Err(ZoneError::NotASymlink { path: file.display().to_string() }),
+            Err(ZoneError::NotASymlink {
+                path: file.display().to_string()
+            }),
             "a regular file is its own row: a TZif carries no IANA zone name, so there is nothing to \
              resolve and hand-parsing the format is Don't-Hand-Roll"
         );
@@ -387,14 +405,29 @@ mod tests {
 
         assert_eq!(
             zone_from_link(&link_path),
-            Err(ZoneError::NoZoneInfoComponent { resolved: real.canonicalize().expect("canonical").display().to_string() }),
+            Err(ZoneError::NoZoneInfoComponent {
+                resolved: real
+                    .canonicalize()
+                    .expect("canonical")
+                    .display()
+                    .to_string()
+            }),
             "a bundled-tzdata layout resolves to a real file with no marker — and it must be an ERROR, \\
              not the whole path treated as a zone name"
         );
         // And the trap it replaces, stated as an executable fact: the naive split returns the WHOLE path.
         assert_eq!(
-            real.canonicalize().expect("canonical").to_string_lossy().split("zoneinfo/").last(),
-            Some(real.canonicalize().expect("canonical").to_string_lossy().as_ref()),
+            real.canonicalize()
+                .expect("canonical")
+                .to_string_lossy()
+                .split("zoneinfo/")
+                .last(),
+            Some(
+                real.canonicalize()
+                    .expect("canonical")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
             "MEASURED: on no match, `split(..).last()` returns the entire path — which is why the \\
              resolver REQUIRES the match instead of defaulting"
         );
@@ -526,7 +559,10 @@ mod tests {
             results.push((tz.unwrap_or_else(|| "<unset>".into()), Some(zone)));
         }
 
-        let zones: Vec<&str> = results.iter().map(|(_, z)| z.as_deref().unwrap_or("")).collect();
+        let zones: Vec<&str> = results
+            .iter()
+            .map(|(_, z)| z.as_deref().unwrap_or(""))
+            .collect();
         assert!(
             zones.windows(2).all(|w| w[0] == w[1]),
             "the resolver MUST return the same zone for every TZ — {results:?}"
@@ -542,10 +578,19 @@ mod tests {
     #[test]
     fn every_zone_error_maps_to_exit_four() {
         let rows = [
-            ZoneError::LocaltimeAbsent { path: "/etc/localtime".into() },
-            ZoneError::NotASymlink { path: "/etc/localtime".into() },
-            ZoneError::NoZoneInfoComponent { resolved: "/opt/bundle/UTC".into() },
-            ZoneError::NoOffsetAt { zone: "America/Detroit".into(), at: "2026-03-08T02:30:00".into() },
+            ZoneError::LocaltimeAbsent {
+                path: "/etc/localtime".into(),
+            },
+            ZoneError::NotASymlink {
+                path: "/etc/localtime".into(),
+            },
+            ZoneError::NoZoneInfoComponent {
+                resolved: "/opt/bundle/UTC".into(),
+            },
+            ZoneError::NoOffsetAt {
+                zone: "America/Detroit".into(),
+                at: "2026-03-08T02:30:00".into(),
+            },
         ];
         for row in &rows {
             assert_eq!(
@@ -559,7 +604,10 @@ mod tests {
         // machine's answer is the same.
         let mut seen = std::collections::BTreeSet::new();
         for row in &rows {
-            assert!(seen.insert(format!("{row:?}")), "the four rows must not collapse: {row:?}");
+            assert!(
+                seen.insert(format!("{row:?}")),
+                "the four rows must not collapse: {row:?}"
+            );
         }
         assert_eq!(seen.len(), 4, "four rows, four distinct messages");
     }
