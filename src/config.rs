@@ -75,6 +75,62 @@ pub struct ConfigFile {
     /// that reach the gate are sampled ONCE at startup and never re-read.
     #[serde(default)]
     pub location: LocationSection,
+    /// 🔴 **RESILIENCE-2: THE PERIODIC RE-ASSERT'S INTERVAL, IN SECONDS.** A per-concern section
+    /// rather than a `[fade]` field or a CLI-only flag — that is this schema's established shape,
+    /// and the decision is recorded in `07-CONTEXT.md`. See [`ResilienceSection`] for the `0`
+    /// semantics and the floor.
+    #[serde(default)]
+    pub resilience: ResilienceSection,
+}
+
+/// 🔴 **RESILIENCE-2's PERIODIC RE-ASSERT — THE WHOLE CONFIG SURFACE.**
+///
+/// The daemon arms ONE self-rearming calloop timer at this interval and, on each fire, performs a
+/// re-resolution + re-enumeration + reconcile pass. The pass exists for the events the daemon
+/// cannot observe: DPMS off→on, a modeset, a compositor restart, or a CTM manager that was
+/// silently dropped — on those, the CTM is reset by the compositor and only a fresh write puts the
+/// tint back.
+///
+/// 🔴 **`0` DISABLES THE BACKSTOP, AND THAT IS A FIRST-CLASS VALUE RATHER THAN AN ABSENT ONE.** A
+/// user who does not want a periodic pass says so explicitly; absence is a different statement and
+/// resolves to [`DEFAULT_REASSERT_SECS`]. The two are deliberately not conflated: a missing key
+/// must not read as "off", because a backstop nobody asked about disappearing silently is exactly
+/// the failure the backstop exists to prevent.
+///
+/// Every field is an `Option`, and `None` means "absent". Absence resolves at the HAND-OFF rather
+/// than in the TOML layer — the [`LocationSection`] convention — through
+/// [`ResilienceSection::reassert_secs`], so changing the default is one constant and not a silent
+/// redefinition of what an omitted key parses as.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResilienceSection {
+    /// SECONDS between re-assert passes. `None` ⇒ [`DEFAULT_REASSERT_SECS`]; `Some(0)` ⇒ disabled.
+    #[serde(default)]
+    pub reassert_secs: Option<u64>,
+}
+
+/// RESILIENCE-2's default re-assert interval, in seconds. The roadmap's "default 300 s".
+pub const DEFAULT_REASSERT_SECS: u64 = 300;
+
+/// 🔴 **THE FAIL-FAST FLOOR FOR A NON-ZERO INTERVAL.** A 1-second re-assert is a re-enumeration
+/// and a reconcile per second — a hot loop dressed as a backstop, and the shape this constant
+/// exists to reject. It is a *validation* rule and not a clamp: the file is refused with a message
+/// naming the key, the value and the floor, so the user learns the rule instead of quietly getting
+/// a different cadence than the one they wrote.
+///
+/// `0` is deliberately NOT below this floor: it is the documented disable value, checked before
+/// the floor in [`validate_resilience`].
+pub const MIN_REASSERT_SECS: u64 = 10;
+
+impl ResilienceSection {
+    /// The interval the daemon arms, resolved against [`DEFAULT_REASSERT_SECS`] at the hand-off.
+    ///
+    /// A METHOD rather than a bare field read for the same reason [`LocationSection::gate_config`]
+    /// is one: every caller gets the same resolution rule, and absence can never be mistaken for
+    /// `0` by a caller that forgot to `unwrap_or`.
+    pub fn reassert_secs(&self) -> u64 {
+        self.reassert_secs.unwrap_or(DEFAULT_REASSERT_SECS)
+    }
 }
 
 /// 🔴 **LOCATION-4's THRESHOLDS *AND* LOCATION-6's TIER-1 COORDINATES, IN ONE `[location]` TABLE.**
@@ -616,6 +672,13 @@ pub enum ConfigError {
         /// What an empty LIST for this key means, carried so the contrast is in the message.
         empty_list_means: &'static str,
     },
+    /// 🔴 RESILIENCE-2's one rejection: a `resilience.reassert_secs` that is neither `0` (the
+    /// documented disable value) nor at least [`MIN_REASSERT_SECS`]. The message names the key, the
+    /// value, the floor and the `0` rule — CORE-14's "rejected with a specific message".
+    BadReassertSecs {
+        got: u64,
+        min: u64,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -701,6 +764,18 @@ impl std::fmt::Display for ConfigError {
                  inside the list is a name that matches no output, and the daemon would then fall \
                  back to tinting everything with a warning about a typo you cannot see. Delete the \
                  empty entry"
+            ),
+            // 🔴 Both legal values are stated, in the order the reader will try them: `0` is the
+            // explicit disable, and the floor is what a non-zero value must clear. Naming the
+            // "0 disables" rule here is what makes the rejection actionable rather than merely
+            // fatal — a user who wrote 5 to mean "often" needs to know 0 is how you say "off".
+            Self::BadReassertSecs { got, min } => write!(
+                f,
+                "resilience.reassert_secs = {got} is not a usable interval: a non-zero value must \
+                 be at least {min} s, because a re-assert is a re-enumeration and a reconcile, and a \
+                 sub-{min} s interval is a hot loop rather than a backstop. Set `0` to DISABLE the \
+                 periodic re-assert entirely — that is the documented way to say off, and it is \
+                 deliberately not what an absent key means"
             ),
         }
     }
@@ -788,6 +863,38 @@ fn validate_coordinates(location: &LocationSection) -> Result<(), ConfigError> {
 // starting the transition while the sun is still a degree up, `18.0` is astronomical twilight, past
 // which there is no usable darkness to fade toward — not a library limit.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// RESILIENCE-2 — the periodic re-assert's interval rule.
+//
+// 🔴 **WHY A FREE FUNCTION BESIDE THE OTHER CROSS-FIELD RULES, AND NOT A `deserialize_with`.**
+// The rule is about the VALUE's RANGE, and the message has to name the SECTION — both of which
+// `validate`'s other rules already do, and both of which a field-level deserialiser makes awkward
+// (`de_hhmm` is the precedent for what a `deserialize_with` message can and cannot say: toml 1.1
+// renders no dotted path, so the message text is the field's only identifier). Keeping it here
+// means the section-naming wording is the SAME shape as `BadElevation`'s, which a reader who
+// learns one has already found the other.
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE TWO LEGAL SHAPES, IN THE ORDER A USER WOULD TRY THEM.**
+///
+/// 1. **`0` — DISABLED.** Checked FIRST, because it is a documented value rather than a failure of
+///    the floor. A validator that compared it against the floor would reject the one way to say
+///    "off", and the user would have no legal way to decline the backstop.
+/// 2. **`>= MIN_REASSERT_SECS` — a real interval.** Below the floor (and non-zero) is the hot-loop
+///    shape [`MIN_REASSERT_SECS`] exists to reject.
+///
+/// Absent is `None` and is NOT this function's business: it resolves at the hand-off through
+/// [`ResilienceSection::reassert_secs`], so the default lives in one constant.
+fn validate_resilience(resilience: &ResilienceSection) -> Result<(), ConfigError> {
+    let Some(got) = resilience.reassert_secs else {
+        return Ok(());
+    };
+    if got != 0 && got < MIN_REASSERT_SECS {
+        return Err(ConfigError::BadReassertSecs { got, min: MIN_REASSERT_SECS });
+    }
+    Ok(())
+}
 
 /// Reject a non-finite or out-of-bound elevation figure, naming the key, the value, the range, the
 /// default and the sign convention.
@@ -884,6 +991,12 @@ impl ConfigFile {
         //    bound is shared with `core::solar::solar_angle_from_degrees` through
         //    `validate_elevations`'s own use of it.
         validate_elevations(&self.location)?;
+
+        // 7b. RESILIENCE-2: `resilience.reassert_secs` is `0` (disabled) or `>= MIN_REASSERT_SECS`.
+        //     Absent passes and resolves at the hand-off, so the default is one constant. Beside
+        //     the other range rules because it IS one — and because the message can name the
+        //     section here, which a field-level deserialiser could not.
+        validate_resilience(&self.resilience)?;
 
         // 8. OUTPUTS-1: the `[outputs]` entry rules (trim, dedup, reject an empty string). The
         //    result is DISCARDED here and rebuilt by `parse_str_full`, which is deliberate: the
@@ -994,6 +1107,10 @@ pub struct Loaded {
     /// has no `[outputs]` section, and `meredian run` needs the selection to decide which outputs
     /// the daemon tints.
     pub outputs: SelectionSet,
+    /// 🔴 RESILIENCE-2's `[resilience]` section, validated. `reassert_secs()` is its resolved
+    /// interval; it travels beside `config` for the same reason as `location` and `outputs` —
+    /// `CoreConfig` is frozen, and `meredian run` needs the value to arm the re-assert timer.
+    pub resilience: ResilienceSection,
 }
 
 /// Parse a TOML document from memory and validate it, keeping the `[location]` section.
@@ -1011,7 +1128,10 @@ pub fn parse_str_full(text: &str, origin: &Path) -> Result<Loaded, ConfigError> 
     // OUTPUTS-1's vocabulary. `validate` already rejected the shapes this can reject, so this
     // call rebuilds the value rather than re-checking it — one rule, one function, two callers.
     let outputs = raw.outputs.selection()?;
-    Ok(Loaded { config, location, outputs })
+    // RESILIENCE-2's interval. `validate` already ran `validate_resilience`, so the section handed
+    // out is total over the two legal shapes; the caller resolves absence at the hand-off.
+    let resilience = raw.resilience;
+    Ok(Loaded { config, location, outputs, resilience })
 }
 
 /// Parse a TOML document from memory and validate it.
@@ -1286,6 +1406,10 @@ mod tests {
                     empty_list_means: "every output is selected",
                 },
                 "[outputs] include",
+            ),
+            (
+                ConfigError::BadReassertSecs { got: 5, min: MIN_REASSERT_SECS },
+                "reassert_secs = 5",
             ),
         ];
         for (err, must_contain) in cases {
@@ -1736,6 +1860,114 @@ mod tests {
     #[test]
     fn an_absent_outputs_section_leaves_every_other_default_alone() {
         let cfg = parse_str("", Path::new("<test>")).expect("an empty document is valid");
+        assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN);
+        assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);
+    }
+
+    // ---- RESILIENCE-2: the `[resilience]` interval.
+
+    /// 🔴 **THE THREE STATES OF THE KEY, IN ONE TABLE: ABSENT ⇒ THE DEFAULT, `0` ⇒ DISABLED, A
+    /// REAL VALUE ⇒ ITSELF.** The absent/`0` distinction is the whole point of the section — an
+    /// implementation that folded absence into `0` would silently disable the backstop for every
+    /// user who never wrote the table, which is exactly the failure RESILIENCE-2 exists to prevent.
+    #[test]
+    fn the_resilience_interval_resolves_absence_to_the_default_and_zero_to_disabled() {
+        for (doc, want) in [
+            ("", DEFAULT_REASSERT_SECS),
+            ("[resilience]\n", DEFAULT_REASSERT_SECS),
+            ("[resilience]\nreassert_secs = 0\n", 0),
+            ("[resilience]\nreassert_secs = 300\n", 300),
+            ("[resilience]\nreassert_secs = 10\n", MIN_REASSERT_SECS),
+        ] {
+            let loaded = parse_str_full(doc, Path::new("<test>"))
+                .unwrap_or_else(|e| panic!("{doc:?} must load: {e}"));
+            assert_eq!(
+                loaded.resilience.reassert_secs(),
+                want,
+                "{doc:?} must resolve to {want}"
+            );
+        }
+        // The raw field keeps absence distinguishable from an explicit zero, so no reader of the
+        // section can conflate them by forgetting the resolver.
+        let absent = parse_str_full("", Path::new("<test>")).expect("empty doc");
+        assert_eq!(absent.resilience.reassert_secs, None, "absent is None, not Some(0)");
+        let zero = parse_str_full("[resilience]\nreassert_secs = 0\n", Path::new("<test>"))
+            .expect("explicit zero");
+        assert_eq!(zero.resilience.reassert_secs, Some(0), "explicit zero is Some(0)");
+    }
+
+    /// 🔴 **THE FLOOR, AND IT NAMES EVERYTHING A USER NEEDS.** `1..MIN_REASSERT_SECS` is refused
+    /// with the key, the value, the floor and the `0` rule in the message; `MIN_REASSERT_SECS`
+    /// itself is legal, so the boundary is inclusive and the planted positive is the same table.
+    #[test]
+    fn a_sub_floor_non_zero_interval_is_rejected_and_names_the_key_value_and_floor() {
+        for got in 1..MIN_REASSERT_SECS {
+            let err = parse_str(
+                &format!("[resilience]\nreassert_secs = {got}\n"),
+                Path::new("<test>"),
+            )
+            .expect_err("a sub-floor non-zero interval must be refused");
+            assert!(
+                matches!(err, ConfigError::BadReassertSecs { .. }),
+                "reassert_secs = {got} gave the wrong variant: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("resilience.reassert_secs"),
+                "the message must name the key: {msg}"
+            );
+            assert!(msg.contains(&got.to_string()), "the message must name the value: {msg}");
+            assert!(
+                msg.contains(&MIN_REASSERT_SECS.to_string()),
+                "the message must name the floor: {msg}"
+            );
+            assert!(
+                msg.contains("DISABLE") || msg.contains("disable"),
+                "the message must state the `0` rule, or the user cannot legally say off: {msg}"
+            );
+        }
+        // The floor itself is legal — the rule is `>=`, not `>`.
+        parse_str(
+            &format!("[resilience]\nreassert_secs = {MIN_REASSERT_SECS}\n"),
+            Path::new("<test>"),
+        )
+        .expect("exactly the floor is legal");
+    }
+
+    /// An unknown key in the resilience table is rejected like every other section's — adding the
+    /// table did not quietly turn off `deny_unknown_fields` for it.
+    #[test]
+    fn an_unknown_resilience_key_is_rejected() {
+        let err = parse_str("[resilience]\nreassert_interval = 300\n", Path::new("<test>"))
+            .expect_err("a misspelled key must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("unknown field"), "the message must classify the failure: {msg}");
+        assert!(msg.contains("`reassert_interval`"), "the message must name the key: {msg}");
+    }
+
+    /// A quoted number is a TYPE error, not a silent stringly-typed accept: `"300"` must be the
+    /// existing `Parse` class, so the value's type is enforced by serde before any range rule runs.
+    #[test]
+    fn a_quoted_resilience_interval_is_a_type_error() {
+        let err = parse_str("[resilience]\nreassert_secs = \"300\"\n", Path::new("<test>"))
+            .expect_err("a string is not an integer number of seconds");
+        assert!(
+            matches!(err, ConfigError::Parse { .. }),
+            "a quoted number must be the existing Parse class, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("invalid type: string"),
+            "the message must say the type is wrong: {err}"
+        );
+    }
+
+    /// The new section disturbs nothing else: a file that carries `[resilience]` alone still
+    /// produces the built-in defaults for every other section.
+    #[test]
+    fn a_resilience_table_leaves_every_other_default_alone() {
+        let cfg = parse_str("[resilience]\nreassert_secs = 60\n", Path::new("<test>"))
+            .expect("a lone [resilience] table is valid");
         assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
         assert_eq!(cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN);
         assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);

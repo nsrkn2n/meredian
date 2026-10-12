@@ -179,6 +179,11 @@ fn load_and_run(path: &std::path::Path) -> ExitCode {
         loaded.config,
         meredian::location::StartupInputs::from_loaded(&loaded.config, &loaded.location),
         loaded.outputs,
+        // 🔴 RESILIENCE-2: the interval resolved at the HAND-OFF (`ResilienceSection`'s own
+        // convention — absence resolves through the section's method, so the default is one
+        // constant). It travels as a plain `u64` beside the selection, never as a second read of
+        // the file and never as a channel.
+        loaded.resilience.reassert_secs(),
     )
 }
 
@@ -371,10 +376,15 @@ fn load_and_run_from_defaults() -> ExitCode {
     //
     // 🔴 06-02: and no `[outputs]` table either, so the DEFAULT selection — an empty include,
     // which selects every output. Same value an empty table produces, for the same reason.
+    //
+    // 🔴 RESILIENCE-2: and no `[resilience]` table either, so the DEFAULT interval — resolved
+    // through the section's own method, never a copied literal, so this path and a file with an
+    // empty `[resilience]` table cannot disagree.
     run_loop(
         cfg,
         meredian::location::StartupInputs::from_core_config(&cfg),
         meredian::config::SelectionSet::all(),
+        meredian::config::ResilienceSection::default().reassert_secs(),
     )
 }
 
@@ -609,6 +619,10 @@ fn run_loop(
     // PLAIN VALUE through `with_output_selection` — no second channel, no shared state — and the
     // daemon re-resolves it against the live output list rather than trusting a snapshot.
     selection: meredian::config::SelectionSet,
+    // 🔴 RESILIENCE-2: the config's `[resilience] reassert_secs`, resolved at the hand-off in
+    // `load_and_run` and carried the same way the selection is — a plain value, no channel, no
+    // lock. `daemon::run_code` reads it once to arm the loop's re-assert timer; `0` disables it.
+    reassert_secs: u64,
 ) -> ExitCode {
     // ---- P-18: the GeoClue2 `.desktop` discoverability advisory, FIRST on this path.
     //
@@ -770,7 +784,11 @@ fn run_loop(
     // the DEFAULT (an empty include, every output), so this is the one place the user's
     // `[outputs]` table reaches the daemon — and it is not a new channel, not shared state and
     // not a lock. The ONE inward `calloop` channel is untouched.
-    .with_output_selection(selection);
+    .with_output_selection(selection)
+    // 🔴 RESILIENCE-2 — the re-assert interval enters the same way: one plain value, beside the
+    // selection, read once by the loop when it arms the timer. `AppState::new` seeded the config
+    // default, so a file with no `[resilience]` table needs no special case here.
+    .with_reassert_secs(reassert_secs);
     state.reconciler = hydrated.reconciler;
 
     // ---- ROADMAP CRITERION 5: reconstruct the in-fade state a RESTARTED daemon must resume from,
@@ -1622,6 +1640,10 @@ fn built_in_loaded() -> meredian::config::Loaded {
         // No file, so no `[outputs]` table, so the DEFAULT — an empty include, which selects
         // every output. Same value an empty table produces, for the same reason.
         outputs: meredian::config::SelectionSet::all(),
+        // No file, so no `[resilience]` table, so the DEFAULT interval — which is exactly what
+        // `ResilienceSection::reassert_secs()` resolves absence to, so the two paths agree by
+        // construction rather than by a copied literal.
+        resilience: meredian::config::ResilienceSection::default(),
     }
 }
 

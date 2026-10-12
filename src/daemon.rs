@@ -317,6 +317,21 @@ pub struct AppState {
     /// `OutputInfo`s would duplicate the adapter's data on the loop's own heap for a question one
     /// `u32` per output answers.
     pub outputs_snapshot: Vec<u32>,
+
+    /// 🔴 **RESILIENCE-2: THE PERIODIC RE-ASSERT'S INTERVAL, IN SECONDS — AND IT IS NOT A TIMER
+    /// SLOT.**
+    ///
+    /// It is a plain `u64` read ONCE by [`run_code`] when it arms the loop's re-assert source; the
+    /// TIMER itself lives in the loop, not on this struct. That is deliberate and it is the
+    /// distinction the field docs above exist to keep legible: `transition_timer`, `fade_tick` and
+    /// `watchdog` are `Ping`-shaped SLOTS the daemon owns and re-pings, whereas this is the
+    /// configuration the loop's own `calloop::timer::Timer` is built from. Adding a fourth
+    /// `Ping`-shaped field here would be a second wakeup mechanism for one cadence, and CORE-11's
+    /// "exactly one timer turns into two" is the shape that mistake wears.
+    ///
+    /// `0` means the backstop is DISABLED BY CONFIGURATION — a first-class choice, not an absent
+    /// one; see `config::ResilienceSection`. The default is `config::DEFAULT_REASSERT_SECS`.
+    pub reassert_secs: u64,
 }
 
 impl AppState {
@@ -381,6 +396,9 @@ impl AppState {
             resolved_outputs,
             output_warning,
             outputs_snapshot,
+            // ⚠️ APPENDED, same reason. RESILIENCE-2's interval defaults to the config default so a
+            // state built without a file behaves exactly like a file with no `[resilience]` table.
+            reassert_secs: crate::config::DEFAULT_REASSERT_SECS,
         }
     }
 
@@ -399,6 +417,24 @@ impl AppState {
     pub fn with_output_selection(mut self, selection: SelectionSet) -> Self {
         self.output_selection = selection;
         self.reselect(WarningTarget::Startup);
+        self
+    }
+
+    /// 🔴 **RESILIENCE-2: SUPPLY THE CONFIGURED RE-ASSERT INTERVAL, AS A PLAIN VALUE.**
+    ///
+    /// A builder for the same reason [`AppState::with_output_selection`] is one: `meredian run`
+    /// builds the state during hydration — before the loop exists — and the value arrives from the
+    /// file it already read (`config::Loaded::resilience`), not from a second parse. It is not a
+    /// channel, not shared state and not a lock; the ONE inward `calloop` channel is untouched, and
+    /// the loop reads this field once when it arms the re-assert source.
+    ///
+    /// ⚠️ **NO VALIDATION HERE, AND THAT IS DELIBERATE.** The two legal shapes (`0`, or
+    /// `>= MIN_REASSERT_SECS`) were enforced by `ConfigFile::validate` before the file was handed
+    /// out, so a second check here would be a second spelling of one rule — and the state is also
+    /// constructed directly by tests, where the raw mapping (see `reassert_interval`) is what is
+    /// under test.
+    pub fn with_reassert_secs(mut self, secs: u64) -> Self {
+        self.reassert_secs = secs;
         self
     }
 
