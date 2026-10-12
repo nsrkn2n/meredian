@@ -243,6 +243,20 @@ impl std::error::Error for AdapterError {}
 /// Not gated on any feature: BACKEND-11 requires the trait itself to compile in **every**
 /// combination, including the zero-feature build, or the reconciler in `src/reconcile.rs`
 /// could not be compiled or tested at all without a backend.
+///
+/// # Throttle policy for future D-Bus-backed capabilities (RESILIENCE-9)
+///
+/// Any adapter that drives a per-output property over D-Bus MUST throttle to at most
+/// **10 Hz** when **two or more outputs** are active. Six outputs at the 20 Hz fade
+/// rate would be **120 D-Bus calls per second** — the flagged bottleneck — and a
+/// round trip per tick per output is a hot loop wearing a protocol. A D-Bus-backed
+/// adapter therefore writes the TARGET ONCE and lets the compositor animate
+/// (`FadeDriving::CompositorAnimatesTheTarget` + `Reconciler::assume_applied`), or
+/// coalesces frames itself; either way the sustained call rate stays ≤ 10 Hz per
+/// output.
+///
+/// **No D-Bus backend ships in v0.1, so this is POLICY, not enforcement.** It lives on
+/// the contract so the next adapter inherits it rather than re-deriving it.
 pub trait CtmBackend {
     /// Whether tinting is available right now.
     ///

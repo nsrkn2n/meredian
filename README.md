@@ -53,6 +53,13 @@ supported.
 > curve like a real temperature ramp. Curve-based tools target gamma LUT
 > interfaces instead; Meredian focuses on the color-matrix surface.
 
+**Throttle discipline for future backends.** A future D-Bus-backed tint surface
+writes one property per output per update, so it throttles to at most 10 Hz when
+two or more outputs are active: six outputs at the fade rate of 20 Hz would be 120
+D-Bus calls per second. No D-Bus backend ships in v0.1 — the policy is stated here
+and on the backend contract (`CtmBackend` in `src/backend.rs`) so the next adapter
+inherits it.
+
 ## Output Selection
 
 A selector (an output name you wrote, e.g. `DP-1`) is resolved against the live
