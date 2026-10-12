@@ -66,6 +66,16 @@ compile_error!(
 /// rather than a `vec![…]` literal — `vec!` has no per-element attribute syntax, so the
 /// cfg-per-backend shape is not expressible any other way. The capacity is the number of
 /// declared backend features, an upper bound fixed by the `cfg` keys rather than a guess.
+///
+/// 🔴 MEASURED — why the `#[allow]` below is load-bearing, and why no earlier phase saw the lint.
+/// `clippy::vec_init_then_push` fires only when TWO OR MORE pushes survive, so every clippy run in
+/// this project's history used the DEFAULT feature set (`backend-hyprland` + `dbus`), compiled
+/// exactly ONE push, and stayed green. `cargo clippy --all-features --all-targets -- -D warnings`
+/// — the command CI's `test` job runs — enables all four backends at once and fails with
+/// `error: calls to push immediately after creation`. The fix the lint wants (a `vec![…]`
+/// literal) is precisely the one the paragraph above rules out, so the allowance records a
+/// false positive rather than a preference.
+#[allow(clippy::vec_init_then_push)]
 pub fn compiled_backends() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::with_capacity(4);
     #[cfg(feature = "backend-hyprland")]
