@@ -1,0 +1,23 @@
+# Formatting-only commits, ignored by `git blame` (GitHub reads this file automatically).
+#
+# Local git needs: git config --local blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# One FULL 40-hex commit id per line. `#` comment lines are allowed; `git blame` skips them.
+#
+# A shortened SHA is silently IGNORED by `git blame` and by GitHub's ignoreRevsFile support, so
+# every line here is the full object id, never an abbreviation.
+#
+# ⚠️ This file is deliberately a SEPARATE commit from the commit it names: a commit cannot contain
+# its own SHA, so the ordering is (1) the mechanical formatting commit, then (2) this file.
+#
+# ↔ Resolves: RESILIENCE-7/RESILIENCE-8's fmt adoption. 07-06 adopted rustfmt across the tree in
+# ONE mechanical `cargo fmt --all` commit; `.git-blame-ignore-revs` is what keeps that 79-file
+# reformat out of every later `git blame`, which is the whole reason the adoption is one commit
+# rather than being smeared across the work that produced it.
+#
+# That commit is `style(07-06): mechanical cargo fmt --all (rustfmt.toml, style_edition 2024)` —
+# formatting only: line splitting, trailing-comma normalisation, and rustfmt's default
+# `use`/`mod` declaration reordering, with no logic change (proven by the full suite and the
+# core-boundary gate re-run after it, and by the repo containing no `macro_rules` / `#[macro_use]`
+# so declaration order cannot affect macro resolution).
+a529867390ae70f3c338d0b1b8c52f7780597910
