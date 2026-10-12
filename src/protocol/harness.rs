@@ -50,13 +50,14 @@
 //! a v1 bind yields a manager that is silently blocked forever with no way to notice.
 
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch as CliDispatch, Proxy, QueueHandle};
+use wayland_server::backend::GlobalId;
 use wayland_server::protocol::wl_output as swl_output;
 // `Resource` is declared in `wayland_server`'s own lib.rs — it is NOT re-exported from
 // `wayland_backend`, and `wayland_server::backend` does not carry it either.
@@ -103,6 +104,15 @@ pub struct SrvState {
     recorded: Arc<Mutex<Vec<Recorded>>>,
     /// How many managers have been bound so far. Every bind after the first is a conflict.
     manager_binds: u32,
+    /// 🔴 **RESILIENCE-3: HOW MANY MANAGERS ARE CURRENTLY ACTIVE, WHICH IS WHAT THE `blocked`
+    /// DECISION READS.**
+    ///
+    /// Deliberately NOT the same counter as `manager_binds`: `ordinal` is a monotonic record of
+    /// how many binds a session has seen, while "is this bind blocked" is about whether ANOTHER
+    /// manager is alive right now. `FakeCompositor::withdraw_manager` resets this to zero — the
+    /// compositor dropped the protocol, so the next bind is the first binder again — while the
+    /// ordinal keeps counting, so the recorded sequence stays unambiguous.
+    manager_active: Arc<AtomicU32>,
 }
 
 impl SrvState {
@@ -130,7 +140,12 @@ impl GlobalDispatch<srv::HyprlandCtmControlManagerV1, (), SrvState> for SrvState
         let ordinal = state.manager_binds;
         state.push(Recorded::ManagerBound { ordinal });
 
-        if ordinal > 1 {
+        // 🔴 RESILIENCE-3: THE `blocked` DECISION READS THE ACTIVE COUNT, NOT THE ORDINAL. A bind
+        // is blocked only while ANOTHER manager is alive; after `withdraw_manager` released the
+        // previous one, the next bind is the first binder again. The ordinal above keeps counting
+        // either way, so the record can never be ambiguous about which bind it was.
+        let active = state.manager_active.fetch_add(1, Ordering::Relaxed) + 1;
+        if active > 1 {
             // The method name is the EVENT name. There is no `send_` prefix.
             manager.blocked();
             state.push(Recorded::BlockedSent { ordinal });
@@ -302,6 +317,17 @@ pub struct FakeCompositor {
     /// alive. Without this, `stop()` would deadlock any test that still held its `Connection`.
     client_halt: Mutex<Option<UnixStream>>,
     server: Option<JoinHandle<()>>,
+    /// 🔴 RESILIENCE-3: the display handle, kept so a test can withdraw and re-advertise the
+    /// manager global — the one compositor action the fixture could not previously express, and
+    /// the action the adapter's `manager_lost` path exists for.
+    ///
+    /// `DisplayHandle` is `Clone` and its `create_global`/`remove_global` take `&self`, so this
+    /// needs no access to the server thread's `Display`.
+    handle: DisplayHandle,
+    /// The manager global's id while one is advertised. `None` after a withdrawal.
+    manager_global: Mutex<Option<GlobalId>>,
+    /// Shared with the server thread: the active-manager count the `blocked` decision reads.
+    manager_active: Arc<AtomicU32>,
 }
 
 impl FakeCompositor {
@@ -324,7 +350,8 @@ impl FakeCompositor {
 
         let mut display: Display<SrvState> = Display::new().expect("Display::new (no compositor needed)");
         let mut handle = display.handle();
-        handle.create_global::<SrvState, srv::HyprlandCtmControlManagerV1, ()>(ctm_version, ());
+        let manager_global =
+            handle.create_global::<SrvState, srv::HyprlandCtmControlManagerV1, ()>(ctm_version, ());
         for _ in output_names {
             // The advertised version is the GLOBAL DATA too, so the bind above knows which events
             // it may legally send to the resource the client is about to make.
@@ -341,9 +368,14 @@ impl FakeCompositor {
 
         let recorded: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let manager_active: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
 
         // TRAP 1: the server gets its OWN thread. See the module doc.
-        let thread_state = SrvState { recorded: Arc::clone(&recorded), manager_binds: 0 };
+        let thread_state = SrvState {
+            recorded: Arc::clone(&recorded),
+            manager_binds: 0,
+            manager_active: Arc::clone(&manager_active),
+        };
         let thread_stop = Arc::clone(&stop);
         let server = std::thread::Builder::new()
             .name("meredian-fake-compositor".to_string())
@@ -367,7 +399,40 @@ impl FakeCompositor {
             stop,
             client_halt: Mutex::new(Some(client_end.try_clone().expect("dup the client socket"))),
             server: Some(server),
+            handle,
+            manager_global: Mutex::new(Some(manager_global)),
+            manager_active,
         }
+    }
+
+    /// 🔴 **RESILIENCE-3: WITHDRAW THE MANAGER GLOBAL — the one compositor action the fixture
+    /// could not previously express, and the action the adapter's `manager_lost` path exists
+    /// for.**
+    ///
+    /// This is a plain `wl_registry` `global_remove` from the compositor's side: the next client
+    /// dispatch that round-trips the queue will see it. The active-manager count resets to zero
+    /// — the compositor dropped the protocol, so the next bind is the first binder again — while
+    /// the bind ordinal keeps counting, so the recorded sequence stays unambiguous.
+    pub fn withdraw_manager(&self) {
+        let mut guard = self.manager_global.lock().expect("manager_global poisoned");
+        if let Some(id) = guard.take() {
+            // ⚠️ The type parameter is the DISPATCH DATA type (`State`), NOT the interface:
+            // `DisplayHandle::remove_global::<State>` forwards to `Handle::remove_global::<D>`,
+            // which downcasts the erased state to `State<D>`. Passing the interface here panics
+            // with "Wrong type parameter passed to Handle::remove_global()." — measured.
+            self.handle.remove_global::<SrvState>(id);
+            self.manager_active.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Re-advertise the manager global at `ctm_version` — what a restarted compositor does. The
+    /// fresh `GlobalId` replaces the withdrawn one, so a second withdrawal removes the second
+    /// advertisement.
+    pub fn readvertise_manager(&self, ctm_version: u32) {
+        let id = self
+            .handle
+            .create_global::<SrvState, srv::HyprlandCtmControlManagerV1, ()>(ctm_version, ());
+        *self.manager_global.lock().expect("manager_global poisoned") = Some(id);
     }
 
     /// The client end of the socket pair. Feed it to `Connection::from_socket`.

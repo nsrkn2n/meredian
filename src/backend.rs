@@ -295,6 +295,28 @@ pub trait CtmBackend {
     /// that returns `true` without having observed the compositor is lying, and no adapter in
     /// this crate does that.
     fn verify(&mut self, probe: &Frame) -> bool;
+
+    /// 🔴 **RESILIENCE-2/3: DISPATCH WHAT THE COMPOSITOR HAS ALREADY SENT AND RE-BIND A LOST CTM
+    /// MANAGER.**
+    ///
+    /// Returns `true` when the manager was LOST AND SUCCESSFULLY RE-BOUND since the last call —
+    /// which means every output's applied state is gone and the caller must forget its applied map
+    /// and rewrite every live output in full. `false` covers "nothing to do", "nothing to
+    /// dispatch", and "the rebind failed" — a failed rebind keeps the loss recorded for the next
+    /// call rather than pretending it is fixed.
+    ///
+    /// The default is `false`: a backend with no manager (`FakeBackend`) has nothing to re-bind.
+    /// Callers may call this at a low cadence (the re-assert), **never per tick** — the dispatch
+    /// half is a round trip, and `apply` deliberately performs no round trip for exactly that
+    /// reason.
+    ///
+    /// ⚠️ **THIS IS THE RECORDED `destroy_ctm_manager` BLOCKER'S SHAPE, MADE A METHOD.** The
+    /// daemon holds a `Box<dyn CtmBackend>` and cannot downcast to the concrete adapter, so the
+    /// manager-lifecycle seam has to live ON the trait — and a provided body is what lets every
+    /// existing impl compile unchanged.
+    fn resync(&mut self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------

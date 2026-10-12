@@ -159,12 +159,39 @@ pub struct State {
     /// Set once, from the v2 `blocked` event. Never cleared: a blocked manager stays blocked,
     /// so the adapter must stop writing rather than start again on a later frame.
     conflict: Option<String>,
+    /// 🔴 **RESILIENCE-3: THE REGISTRY NAME OF THE MANAGER GLOBAL THE CURRENT `HyprlandBackend::mgr`
+    /// WAS BOUND FROM.**
+    ///
+    /// A manager is identified in `wl_registry` by this name and by nothing else — the bound proxy
+    /// cannot tell you which global it came from — so this is the ONLY way to notice that the
+    /// compositor withdrew the very global our manager depends on. `None` means "no manager was
+    /// ever bound through this state": `enumerate_outputs` (the CTM-free report path) never binds
+    /// one, and a state whose manager was withdrawn has this cleared.
+    manager_global: Option<u32>,
+    /// 🔴 **RESILIENCE-3: SET WHEN THE MANAGER GLOBAL IS REMOVED, CLEARED ONLY BY A SUCCESSFUL
+    /// REBIND.**
+    ///
+    /// The registry's `GlobalRemove` arm is the only writer of `true`; `HyprlandBackend::resync` is
+    /// the only writer of `false`. While it is `true`, `apply_selection` REFUSES — a write to the
+    /// old manager would be a request to a dead object, and Hyprland's own handler opens with
+    /// `if (m_blocked) return;`, so the failure would be silent.
+    manager_lost: bool,
     events_tx: Sender<BackendEvent>,
 }
 
 impl State {
     fn new(events_tx: Sender<BackendEvent>) -> Self {
-        Self { outputs: BTreeMap::new(), meta: BTreeMap::new(), conflict: None, events_tx }
+        Self {
+            outputs: BTreeMap::new(),
+            meta: BTreeMap::new(),
+            conflict: None,
+            // No manager has been bound through this state yet. `from_connection` sets it when its
+            // bind succeeds; `enumerate_outputs` deliberately leaves it `None`, because it binds no
+            // manager and a name it never bound would be a lie about what this state depends on.
+            manager_global: None,
+            manager_lost: false,
+            events_tx,
+        }
     }
 
     /// Bind one `wl_output` global and record the version actually bound.
@@ -259,7 +286,24 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents, State> for State {
             }
             // The field is `name`, NOT `remove`: the scanner names the binding after the
             // argument, and `wl_registry`'s `ObjectData` impl destructures it as `{ name: remove }`.
-            wl_registry::Event::GlobalRemove { name } => state.remove_output(name),
+            wl_registry::Event::GlobalRemove { name } => {
+                // 🔴 RESILIENCE-3: THE MANAGER'S OWN GLOBAL, CHECKED FIRST. A CTM manager that
+                // disappears means every output's applied state is gone with it, so the loss is
+                // recorded here and the next `resync` re-binds. The check is by REGISTRY NAME and
+                // not by interface, because only the name identifies the global this state's `mgr`
+                // was actually bound from.
+                if state.manager_global == Some(name) {
+                    state.manager_lost = true;
+                    // Cleared together with the loss: the name is no longer ours, and leaving it
+                    // would make a later `GlobalRemove` for the SAME name (a registry name is
+                    // never reused in a session, but the invariant should not rest on that) a
+                    // second false positive.
+                    state.manager_global = None;
+                }
+                // A non-output name is harmless here, which is why this call stays unconditional:
+                // the arm must keep handling `wl_output` withdrawal exactly as it did.
+                state.remove_output(name);
+            }
             _ => {}
         }
     }
@@ -433,6 +477,12 @@ impl HyprlandBackend {
                     ),
                 }
             })?;
+
+        // 🔴 RESILIENCE-3: RECORD WHICH GLOBAL THE MANAGER CAME FROM, ONLY AFTER THE BIND SUCCEEDS.
+        // A failed bind must leave this `None`, because the state depends on no manager in that
+        // case — and a name recorded before the bind could make a later `GlobalRemove` report a
+        // loss for a manager this state never held.
+        state.manager_global = Some(manager_global.name);
 
         // Enumerate the outputs through the registry proxy, in ascending registry-name order.
         // The loop itself lives in `bind_advertised_outputs` because the CTM-free report path
@@ -705,28 +755,60 @@ impl CtmBackend for HyprlandBackend {
     /// because `render:non_shader_cm` is 3 — is **not** decided here: that needs
     /// `hyprctl getoption`, and a subprocess per probe is plan 02-04's to own, never this file's.
     fn probe(&mut self) -> ProbeResult {
-        // Re-read the live registry rather than trusting the bind from construction time. A
-        // compositor restart removes and re-adds globals, and a manager whose global has gone
-        // is a dead object — so the PRESENCE rule is applied here too, not just once in
-        // `from_connection`. It costs one small clone and it is the only read of `globals`.
+        // 🔴 RESILIENCE-3: DISPATCH FIRST, THEN JUDGE — the same order `resync` takes, and for the
+        // same reason. `manager_lost` and the registry list are both updated BY THE DISPATCH, so a
+        // presence check placed before the pump reads the pre-removal view and can report
+        // `Present` for a manager whose global the compositor just withdrew. The pump is one round
+        // trip and probing is an explicit, rare act (see `pump`'s doc), so it is the right place
+        // for it.
+        let _ = self.pump();
+        self.refresh();
+
+        // The CURRENT registry view, read after the pump. This is the same `GlobalListContents`
+        // the registry's own `Event::Global`/`GlobalRemove` arms maintain.
         let still_advertised = self
             .globals
             .contents()
             .clone_list()
             .iter()
             .any(|g| g.interface == MANAGER_INTERFACE);
+
+        // 🔴 RESILIENCE-3: A LOST MANAGER IS NOT "PRESENT". The message covers both cases
+        // honestly: the global is still gone (a compositor restart or a dropped protocol) or it is
+        // advertised again and the re-assert has not re-bound it yet.
+        if self.state.manager_lost {
+            return ProbeResult::PresentButDisabled {
+                reason: format!(
+                    "{MANAGER_INTERFACE} was removed from wl_registry and has not been re-bound \
+                     yet{}",
+                    if still_advertised {
+                        " (the compositor is advertising it again; the re-assert will bind it)"
+                    } else {
+                        ": the compositor restarted or dropped the protocol"
+                    }
+                ),
+                remediation: "wait for the periodic re-assert (resilience.reassert_secs, default \
+                              300 s), which re-binds the manager and rewrites every output — no \
+                              restart needed"
+                    .into(),
+            };
+        }
+
         if !still_advertised {
             return ProbeResult::PresentButDisabled {
                 reason: format!(
                     "{MANAGER_INTERFACE} has disappeared from wl_registry: the compositor \
                      restarted or dropped the protocol"
                 ),
-                remediation: "restart meredian after the compositor is back".into(),
+                // ⚠️ NO LONGER "restart meredian": the daemon re-binds a re-advertised manager
+                // itself on the re-assert, so telling the user to restart would be a lie about
+                // what the daemon can do — and would name the one action that is NOT required.
+                remediation: "wait for the periodic re-assert (resilience.reassert_secs, default \
+                              300 s), which re-binds the manager once the compositor advertises it \
+                              again — no restart needed"
+                    .into(),
             };
         }
-
-        let _ = self.pump();
-        self.refresh();
 
         if let Some(holder) = self.state.conflict.clone() {
             return ProbeResult::PresentButDisabled {
@@ -795,6 +877,20 @@ impl CtmBackend for HyprlandBackend {
             return Err(AdapterError::Unavailable { detail: "this manager is blocked".into() });
         }
 
+        // 🔴 RESILIENCE-3: A LOST MANAGER IS NEVER WRITTEN TO. Between the compositor's removal of
+        // the manager global and the next resync, `self.mgr` is a proxy of a manager that no longer
+        // exists — a write would be a request to a dead object, and the failure would be silent.
+        // Refuse with a named error; the re-assert pass re-binds the manager and rewrites every
+        // live output in full, so the refusal is bounded rather than permanent.
+        if self.state.manager_lost {
+            return Err(AdapterError::Unavailable {
+                detail: "the CTM manager was lost and has not been re-bound yet; the re-assert \
+                         pass re-binds it — writing to a dead manager would be a protocol error on \
+                         a dead object"
+                    .into(),
+            });
+        }
+
         self.refresh();
 
         // Clamp HERE, in the adapter, before the codec — Hyprland answers `invalid_matrix` to a
@@ -853,6 +949,76 @@ impl CtmBackend for HyprlandBackend {
     /// state BACKEND-9's "applied, not verifiable" wording exists to describe.
     fn verify(&mut self, _probe: &Frame) -> bool {
         false
+    }
+
+    /// 🔴 **RESILIENCE-3: DISPATCH FIRST, THEN RE-BIND A LOST MANAGER.**
+    ///
+    /// # WHY DISPATCH COMES FIRST, ALWAYS
+    ///
+    /// `manager_lost` can only be SET by a dispatch — the registry's `GlobalRemove` arm is its
+    /// only writer of `true`. So a "return early when not lost" check placed before the pump would
+    /// mean the flag is never observed: the round trip that delivers the removal is the very thing
+    /// a pre-check would skip. `apply_selection` deliberately performs no round trip (it is the
+    /// 20 Hz path), which is why this method — called at the re-assert's low cadence — is where the
+    /// pending registry events are actually dispatched.
+    ///
+    /// # THE THREE ANSWERS
+    ///
+    /// * the queue was moved out by `take_queue()` ⇒ `false`. The queue belongs to the loop now and
+    ///   there is nothing here to dispatch with; `pump()` would panic on that state (its `expect`
+    ///   names the invariant), so this is the non-panicking answer and the loss — if any — stays
+    ///   recorded.
+    /// * a pump error (a dead connection) ⇒ `false`, the flag kept for the next call.
+    /// * `manager_lost` and the interface advertised again ⇒ bind `2..=2` exactly as
+    ///   `from_connection` does, replace `self.mgr`, clear the flag, `refresh()` the published
+    ///   list, and return `true` ONCE. Every later call finds the flag clear and answers `false`,
+    ///   which is what makes "the caller forgets its applied map exactly once" true.
+    fn resync(&mut self) -> bool {
+        if self.queue.is_none() {
+            return false;
+        }
+        // ALWAYS dispatch, before the flag is read. See the doc above — a pre-check here would be
+        // the check that prevents the flag from ever being set.
+        if self.pump().is_err() {
+            return false;
+        }
+        if !self.state.manager_lost {
+            return false;
+        }
+        // The manager global must be advertised AGAIN before a rebind is possible. A compositor
+        // that has not brought the protocol back yet keeps the flag set — "still gone" is a real
+        // answer, not a failure, and it is exactly what the next re-assert is for.
+        let Some(global) = self
+            .globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .find(|g| g.interface == MANAGER_INTERFACE)
+        else {
+            return false;
+        };
+        let Some(qh) = self.queue_handle_opt() else {
+            return false;
+        };
+        // `2..=2` for the same reason `from_connection` uses it: `blocked` is a v2-only event, so
+        // a v1 manager would be silently blocked forever with no way to notice.
+        match self
+            .globals
+            .bind::<cli::HyprlandCtmControlManagerV1, State, ()>(&qh, 2..=2, ())
+        {
+            Ok(mgr) => {
+                self.mgr = mgr;
+                self.state.manager_global = Some(global.name);
+                self.state.manager_lost = false;
+                // Rebuild the published output list, so a caller reading `outputs()` after this
+                // call sees the post-rebind state rather than the pre-loss cache.
+                self.refresh();
+                true
+            }
+            // A refused bind keeps the loss recorded: the next resync tries again rather than
+            // pretending the manager is back.
+            Err(_) => false,
+        }
     }
 
     /// Hand the caller the event stream.
@@ -1808,6 +1974,123 @@ mod tests {
              old compositor from a broken one: {detail}"
         );
 
+        fx.stop();
+    }
+
+    // -- RESILIENCE-3: the manager-loss path -----------------------------------------------
+
+    /// 🔴 **RESILIENCE-3: A WITHDRAWN MANAGER GLOBAL IS NOTICED, EVERY WRITE IS REFUSED, AND THE
+    /// RE-BIND HAPPENS EXACTLY ONCE.**
+    ///
+    /// The whole path in one witness: the compositor withdraws the manager global (the wire-level
+    /// shape of a compositor restart), the adapter's next dispatch records the loss, every write
+    /// is refused with a named error rather than sent to a dead proxy, and after the compositor
+    /// re-advertises, `resync()` re-binds a v2 manager and reports the reset ONCE — the second
+    /// call is a quiet `false`, which is what makes "the caller forgets its applied map exactly
+    /// once" true.
+    #[test]
+    fn hyland_a_withdrawn_manager_is_refused_then_rebound_by_resync() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        // Baseline: a healthy manager writes.
+        be.apply(&warm()).expect("apply over the healthy manager");
+        be.pump().expect("pump the baseline frame");
+        let baseline = fx.recorded().len();
+        assert_eq!(sets(&fx.recorded()).len(), 1, "one output, one write");
+
+        // The compositor withdraws the manager global — what a restart looks like on the wire.
+        fx.withdraw_manager();
+        be.pump().expect("pump delivers the GlobalRemove");
+        assert!(
+            be.state.manager_lost,
+            "the adapter must NOTICE the manager's removal on its next dispatch"
+        );
+
+        // …and every write is REFUSED, loudly, rather than sent to a dead object.
+        match be.apply(&warm()) {
+            Err(AdapterError::Unavailable { ref detail }) => {
+                assert!(
+                    detail.contains("the CTM manager was lost"),
+                    "the refusal must name the loss: {detail}"
+                );
+            }
+            other => panic!("a lost manager must refuse every write, got {other:?}"),
+        }
+        assert_eq!(
+            fx.recorded().len(),
+            baseline,
+            "a refused write must reach the wire NOWHERE — not even a commit"
+        );
+
+        // `probe` says the same thing, with a remediation that is TRUE of this daemon.
+        match be.probe() {
+            ProbeResult::PresentButDisabled { ref reason, ref remediation } => {
+                assert!(reason.contains("removed from wl_registry"), "reason: {reason}");
+                assert!(
+                    remediation.contains("re-assert"),
+                    "the remediation must name the mechanism that fixes it: {remediation}"
+                );
+            }
+            other => panic!("a lost manager must probe as PresentButDisabled, got {other:?}"),
+        }
+
+        // While the global is still gone, resync keeps the loss recorded — "still gone" is an
+        // honest answer, not a failure, and it is exactly what the next re-assert is for.
+        assert!(
+            !be.resync(),
+            "resync must not pretend to re-bind a manager the compositor has not re-advertised"
+        );
+        assert!(be.state.manager_lost, "the loss stays recorded");
+
+        // The compositor comes back. resync re-binds ONCE and says so.
+        fx.readvertise_manager(2);
+        assert!(
+            be.resync(),
+            "resync must re-bind the re-advertised manager and report the reset"
+        );
+        assert_eq!(be.manager_version(), 2, "the re-bound manager is a v2 manager");
+        assert!(
+            !be.state.manager_lost,
+            "a successful rebind clears the loss — and only a successful one does"
+        );
+        assert!(
+            !be.resync(),
+            "the reset is reported EXACTLY ONCE: the second call has nothing to do"
+        );
+
+        // …and writes flow again, to the NEW manager.
+        be.apply(&warm()).expect("apply after the rebind");
+        be.pump().expect("pump the post-rebind frame");
+        assert_eq!(
+            sets(&fx.recorded()).len(),
+            2,
+            "the post-rebind frame reached the wire — the refusal was bounded, not permanent"
+        );
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// `resync` on a HEALTHY manager is a quiet no-op: it dispatches, finds nothing lost, and
+    /// reports no reset — so the caller's applied map survives a re-assert that changed nothing.
+    #[test]
+    fn hyland_resync_is_a_quiet_no_op_while_the_manager_is_healthy() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        assert!(
+            !be.resync(),
+            "nothing was lost, so there is nothing to rebind and no reset to report"
+        );
+        assert!(!be.state.manager_lost);
+        // The healthy manager is untouched: writes still flow, and the version is unchanged.
+        be.apply(&warm()).expect("apply over the healthy manager");
+        be.pump().expect("pump");
+        assert_eq!(be.manager_version(), 2);
+        assert_eq!(sets(&fx.recorded()).len(), 1, "the no-op resync wrote nothing itself");
+
+        drop(be);
         fx.stop();
     }
 
