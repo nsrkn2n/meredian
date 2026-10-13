@@ -290,6 +290,19 @@ pub struct TintSection {
 pub struct FadeSection {
     #[serde(default = "d_fade")]
     pub duration_secs: u32,
+    /// 🔴 **THE WARMING DURATION — the fade TOWARD the tint target.** `None` means
+    /// "absent", which resolves to [`Self::duration_secs`] at the hand-off
+    /// ([`FadeConfig::duration_for`]) rather than in the TOML layer, so an omitted
+    /// key is not a second default that could drift from `d_fade`.
+    ///
+    /// The floor rule is `duration_secs`'s: a present value below
+    /// [`MIN_FADE_SECS`] is [`ConfigError::FadeTooShort`] naming `warm_secs`.
+    #[serde(default)]
+    pub warm_secs: Option<u32>,
+    /// 🔴 **THE COOLING DURATION — the fade TOWARD the identity.** Same convention
+    /// and the same floor as [`Self::warm_secs`].
+    #[serde(default)]
+    pub cool_secs: Option<u32>,
     #[serde(default = "d_curve")]
     pub curve: CurveSection,
 }
@@ -532,6 +545,9 @@ impl Default for FadeSection {
     fn default() -> Self {
         Self {
             duration_secs: d_fade(),
+            // Absence, resolved at the hand-off — never a second default here.
+            warm_secs: None,
+            cool_secs: None,
             curve: d_curve(),
         }
     }
@@ -656,7 +672,13 @@ pub enum ConfigError {
     },
     OnMissing,
     OffMissing,
+    /// 🔴 **A `[fade]` DURATION BELOW [`MIN_FADE_SECS`], NAMED BY ITS KEY.**
+    ///
+    /// `key` is `"duration_secs"`, `"warm_secs"` or `"cool_secs"` — the three keys
+    /// share one rule, and the message must identify WHICH key broke it; the fix for
+    /// a too-short `cool_secs` is not the fix for a too-short `duration_secs`.
     FadeTooShort {
+        key: &'static str,
         requested_s: u32,
         minimum_s: u32,
     },
@@ -756,11 +778,12 @@ impl std::fmt::Display for ConfigError {
                  strings"
             ),
             Self::FadeTooShort {
+                key,
                 requested_s,
                 minimum_s,
             } => write!(
                 f,
-                "fade.duration_secs = {requested_s} is below the {minimum_s} s minimum: \
+                "fade.{key} = {requested_s} is below the {minimum_s} s minimum: \
                  wl s24.8 quantisation makes fades shorter than {minimum_s} s visibly step"
             ),
             Self::IntensityOutOfRange { got } => write!(
@@ -1047,12 +1070,22 @@ impl ConfigFile {
             }
         }
 
-        // 4. Fade floor (CORE-14). Core clamps anyway; this is the rejection.
-        if self.fade.duration_secs < MIN_FADE_SECS {
-            return Err(ConfigError::FadeTooShort {
-                requested_s: self.fade.duration_secs,
-                minimum_s: MIN_FADE_SECS,
-            });
+        // 4. Fade floor (CORE-14), for the base duration AND for each directional
+        //    override. Core clamps anyway; this is the rejection — and each key names
+        //    itself, because the message has to say which of the three to fix.
+        for (key, got) in [
+            ("duration_secs", Some(self.fade.duration_secs)),
+            ("warm_secs", self.fade.warm_secs),
+            ("cool_secs", self.fade.cool_secs),
+        ] {
+            let Some(got) = got else { continue };
+            if got < MIN_FADE_SECS {
+                return Err(ConfigError::FadeTooShort {
+                    key,
+                    requested_s: got,
+                    minimum_s: MIN_FADE_SECS,
+                });
+            }
         }
 
         // 5. Manual schedule requires both sides, and they must differ.
@@ -1176,6 +1209,11 @@ impl ConfigFile {
             },
             fade: FadeConfig {
                 duration_secs: self.fade.duration_secs,
+                // The two directional overrides travel as `Option`s: `None` is the
+                // absent key, and `duration_for` resolves it against the base at the
+                // read, so the fallback exists in exactly one place.
+                warm_secs: self.fade.warm_secs,
+                cool_secs: self.fade.cool_secs,
                 curve,
             },
             schedule,
@@ -1417,6 +1455,120 @@ mod tests {
         .expect("exactly MIN_FADE_SECS is legal");
     }
 
+    /// 🔴 **THE TWO DIRECTIONAL KEYS: EACH ALONE, BOTH, AND NEITHER.**
+    ///
+    /// The four shapes must all parse, each landing in its own `Option` on the core
+    /// `FadeConfig` — an `Some`/`None` pair per key, never a resolution that has
+    /// already happened in the parse layer. The `duration_for` assertions are the
+    /// DEFAULT half: an absent key resolves to `duration_secs` at the read, so a file
+    /// that sets only `duration_secs` (or neither directional key) keeps the single
+    /// fade length it has always had.
+    #[test]
+    fn fade_direction_keys_parse_and_resolve_against_the_base() {
+        // NEITHER: the historical shape — both directional fades are the base.
+        let base_only =
+            parse_str("[fade]\nduration_secs = 60\n", Path::new("<test>")).expect("base only");
+        assert_eq!(base_only.fade.warm_secs, None, "an absent key is None");
+        assert_eq!(base_only.fade.cool_secs, None, "an absent key is None");
+        assert_eq!(
+            base_only.fade.duration_for(true),
+            chrono::Duration::seconds(60),
+            "a warming fade with no warm_secs takes duration_secs"
+        );
+        assert_eq!(
+            base_only.fade.duration_for(false),
+            chrono::Duration::seconds(60),
+            "and a cooling fade with no cool_secs does too"
+        );
+
+        // WARM ALONE: the warming fade retimes, the cooling fade does not.
+        let warm = parse_str(
+            "[fade]\nduration_secs = 60\nwarm_secs = 600\n",
+            Path::new("<test>"),
+        )
+        .expect("warm_secs alone");
+        assert_eq!(warm.fade.warm_secs, Some(600));
+        assert_eq!(warm.fade.cool_secs, None);
+        assert_eq!(warm.fade.duration_for(true), chrono::Duration::seconds(600));
+        assert_eq!(
+            warm.fade.duration_for(false),
+            chrono::Duration::seconds(60),
+            "the untouched direction keeps the base"
+        );
+
+        // COOL ALONE: the mirror image.
+        let cool = parse_str(
+            "[fade]\nduration_secs = 60\ncool_secs = 300\n",
+            Path::new("<test>"),
+        )
+        .expect("cool_secs alone");
+        assert_eq!(cool.fade.warm_secs, None);
+        assert_eq!(cool.fade.cool_secs, Some(300));
+        assert_eq!(
+            cool.fade.duration_for(false),
+            chrono::Duration::seconds(300)
+        );
+        assert_eq!(
+            cool.fade.duration_for(true),
+            chrono::Duration::seconds(60),
+            "the untouched direction keeps the base"
+        );
+
+        // BOTH: two different durations, and neither is the base.
+        let both = parse_str(
+            "[fade]\nduration_secs = 60\nwarm_secs = 600\ncool_secs = 300\n",
+            Path::new("<test>"),
+        )
+        .expect("both directional keys");
+        assert_eq!(both.fade.warm_secs, Some(600));
+        assert_eq!(both.fade.cool_secs, Some(300));
+        assert_eq!(both.fade.duration_for(true), chrono::Duration::seconds(600));
+        assert_eq!(
+            both.fade.duration_for(false),
+            chrono::Duration::seconds(300)
+        );
+        // Sanity: the two directions really are distinguishable here, or the two
+        // assertions above would both pass on a resolver that ignored the flag.
+        assert_ne!(
+            both.fade.duration_for(true),
+            both.fade.duration_for(false),
+            "a resolver that ignored the direction would fail the assertions above"
+        );
+    }
+
+    /// 🔴 **A DIRECTIONAL KEY BELOW THE FLOOR IS REJECTED UNDER ITS OWN NAME.**
+    ///
+    /// One rule, three keys: the message must name the key THAT BROKE IT and the
+    /// value, so the fix is obvious — and the boundary value itself is legal for
+    /// each key. `duration_secs`'s own rejection is pinned by
+    /// `fade_below_ten_seconds_is_rejected`; this test owns the two new keys.
+    #[test]
+    fn a_directional_fade_below_the_floor_is_rejected_by_key() {
+        for (key, toml) in [
+            ("warm_secs", "[fade]\nwarm_secs = 9\n"),
+            ("cool_secs", "[fade]\ncool_secs = 0\n"),
+        ] {
+            let err = parse_str(toml, Path::new("<test>")).expect_err("below the floor");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("fade.{key} =")),
+                "the message must name {key}: {msg}"
+            );
+            assert!(
+                msg.contains("10 s minimum"),
+                "the message must name the floor: {msg}"
+            );
+        }
+        // The boundary is legal for both keys — exactly MIN_FADE_SECS, not one less.
+        for key in ["warm_secs", "cool_secs"] {
+            parse_str(
+                &format!("[fade]\n{key} = {MIN_FADE_SECS}\n"),
+                Path::new("<test>"),
+            )
+            .unwrap_or_else(|e| panic!("{key} = {MIN_FADE_SECS} must be legal: {e}"));
+        }
+    }
+
     /// A malformed `HH:MM` reports the expected format.
     ///
     /// ⚠️ Do NOT assert `"schedule.on"` or even `"schedule"` appears in the message:
@@ -1480,6 +1632,7 @@ mod tests {
             (ConfigError::OffMissing, "schedule.off is missing"),
             (
                 ConfigError::FadeTooShort {
+                    key: "duration_secs",
                     requested_s: 3,
                     minimum_s: 10,
                 },
@@ -1554,6 +1707,11 @@ mod tests {
             TintConfig::DEFAULT_PRESERVE_LUMINANCE
         );
         assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(
+            cfg.fade.warm_secs, None,
+            "an omitted directional key stays ABSENT; it must not be frozen into Some(duration_secs)"
+        );
+        assert_eq!(cfg.fade.cool_secs, None);
         assert_eq!(cfg.fade.curve, CurveKind::Smoothstep);
         assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);
     }

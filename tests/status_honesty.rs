@@ -150,6 +150,8 @@ fn core_config_at(kelvin: f64) -> CoreConfig {
         },
         fade: FadeConfig {
             duration_secs: FADE_SECS as u32,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         schedule: ScheduleConfig {

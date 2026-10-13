@@ -115,8 +115,19 @@ impl From<CurveKind> for Curve {
 /// `self.duration_secs as i64` trips clippy's checked-conversion lint under
 /// `-D warnings`.
 impl crate::core::FadeConfig {
-    pub(crate) fn duration(&self) -> Duration {
-        TimeDelta::seconds(i64::from(self.duration_secs))
+    /// 🔴 **THE ONE DIRECTION DECISION POINT.** `warm = true` is a fade moving
+    /// TOWARD the tint target; `warm = false` is a fade moving toward the identity.
+    /// Each direction reads its own optional override and falls back to
+    /// [`crate::core::FadeConfig::duration_secs`], so absence means "same as the
+    /// base" at the READ rather than a second default baked into the parse layer.
+    ///
+    /// Every `Fade::begin` / `Fade::retarget` call site that takes its duration from
+    /// configuration goes through this method — the engine's three transition sites
+    /// and the daemon's startup-shadow seed — so the two directions cannot be
+    /// resolved by two different spellings of the same rule.
+    pub(crate) fn duration_for(&self, warm: bool) -> Duration {
+        let secs = if warm { self.warm_secs } else { self.cool_secs }.unwrap_or(self.duration_secs);
+        TimeDelta::seconds(i64::from(secs))
     }
 }
 

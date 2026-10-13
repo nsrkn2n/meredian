@@ -46,6 +46,8 @@ fn auto_config() -> CoreConfig {
         },
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         // Auto, because a location is only meaningful to a schedule that resolves sun times.
@@ -68,6 +70,8 @@ fn manual_config() -> CoreConfig {
         },
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         schedule: ScheduleConfig {

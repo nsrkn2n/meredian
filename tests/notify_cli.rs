@@ -176,6 +176,8 @@ fn manual_cfg() -> CoreConfig {
         tint: TintConfig::default(),
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         schedule: ScheduleConfig {
@@ -504,7 +506,7 @@ fn ready_state() -> meredian::daemon::AppState {
     let duration = chrono::Duration::seconds(1800);
     let mut state = meredian::daemon::AppState::new(hydrated.engine, Box::new(backend), duration);
     state.generation = state.engine.snapshot().schedule.generation;
-    let _ = meredian::daemon::seed_shadow(&mut state, mid_fade_sample().utc_now, duration);
+    let _ = meredian::daemon::seed_shadow(&mut state, mid_fade_sample().utc_now, manual_cfg().fade);
     state
 }
 
@@ -864,7 +866,7 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
         meredian::daemon::AppState::new(fresh.engine, Box::new(fresh_backend), duration);
     state.generation = state.engine.snapshot().schedule.generation;
     assert!(
-        meredian::daemon::seed_shadow(&mut state, sample.utc_now, duration),
+        meredian::daemon::seed_shadow(&mut state, sample.utc_now, manual_cfg().fade),
         "a restarted daemon 15 minutes into its fade MUST seed a shadow — the whole criterion"
     );
     assert!(state.shadow.is_some(), "pre-condition: the shadow is live");
@@ -896,7 +898,7 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     stale.engine.handle(Input::Startup(sample));
     stale.generation = stale.engine.snapshot().schedule.generation;
     assert!(
-        meredian::daemon::seed_shadow(&mut stale, sample.utc_now, duration),
+        meredian::daemon::seed_shadow(&mut stale, sample.utc_now, manual_cfg().fade),
         "pre-condition: a shadow is live for the stale case too"
     );
     daemon::handle_core_msg(

@@ -97,6 +97,8 @@ fn core_config() -> CoreConfig {
         },
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         schedule: ScheduleConfig {

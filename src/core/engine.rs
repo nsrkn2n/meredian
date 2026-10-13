@@ -260,7 +260,12 @@ pub enum Notice {
         requested: f64,
         applied: f64,
     },
+    /// 🔴 **CORE-7's floor, for one of the three `[fade]` durations — and the KEY is
+    /// what tells the three apart.** `key` is `"duration_secs"`, `"warm_secs"` or
+    /// `"cool_secs"`, the spelling of the TOML key whose value was raised, so two
+    /// clamped values can never be confused in a log or a test.
     FadeDurationClamped {
+        key: &'static str,
         requested_s: u32,
         applied_s: u32,
     },
@@ -581,10 +586,18 @@ impl Engine {
         // the caller: CORE-14's rejection lives in `src/config.rs`, but core must not
         // be breakable by a short fade reaching it. Kept as a separate clause from
         // the Kelvin notice because the two are independent.
+        //
+        // 🔴 **THE SAME FLOOR APPLIES TO THE TWO DIRECTIONAL DURATIONS, EACH
+        // ANNOUNCED UNDER ITS OWN KEY.** A `warm_secs = 3` that reached core — only
+        // reachable from a hand-built `CoreConfig`, because `validate()` rejects it —
+        // would step visibly exactly like a short `duration_secs`, and "clamped and a
+        // warning is logged" is the whole requirement for both. `key` is what keeps
+        // two clamped values distinguishable.
         let requested_s = config.fade.duration_secs;
         let applied_s = requested_s.max(MIN_FADE_SECS);
         if applied_s != requested_s {
             notices.push(Notice::FadeDurationClamped {
+                key: "duration_secs",
                 requested_s,
                 applied_s,
             });
@@ -594,13 +607,32 @@ impl Engine {
         // `let mut faded = config.fade; faded.duration_secs = applied_s;` and then
         // storing `config` unmodified mutates a throwaway copy: `CoreConfig` is
         // `Copy`, so `TransitionTimerFired` would later call
-        // `self.fade.begin(…, self.config.fade.duration())` with the **requested**
+        // `self.fade.begin(…, self.config.fade.duration_for(warm))` with the **requested**
         // duration, `Notice::FadeDurationClamped { applied_s: 10 }` would be a lie,
         // and `fade_shorter_than_ten_seconds_is_clamped_and_warns` would fail — after
         // 3 s of ticks `snapshot().progress` would be `1.0`, not `≈ 0.3`. Reassign the
         // whole `CoreConfig`, which is legal precisely because it is `Copy`.
         let mut clamped = config;
         clamped.fade.duration_secs = applied_s;
+        // The two directional durations, clamped and announced the same way. `None`
+        // stays `None` — absence is resolved at the READ (`duration_for`), so it must
+        // not be frozen into a `Some` here, or a later change to the base would not
+        // propagate to the direction that omitted its own key.
+        for (key, slot) in [
+            ("warm_secs", &mut clamped.fade.warm_secs),
+            ("cool_secs", &mut clamped.fade.cool_secs),
+        ] {
+            let Some(requested) = *slot else { continue };
+            let applied = requested.max(MIN_FADE_SECS);
+            if applied != requested {
+                notices.push(Notice::FadeDurationClamped {
+                    key,
+                    requested_s: requested,
+                    applied_s: applied,
+                });
+            }
+            *slot = Some(applied);
+        }
 
         // CORE-8: the curve has to reach the evaluator here, or `smoothstep` from
         // config would be silently evaluated as `linear`. `Fade::idle()` starts at
@@ -754,8 +786,18 @@ impl Engine {
                         (Override::None, true) => self.tint_target,
                         _ => Mat3::IDENTITY,
                     };
-                    self.fade
-                        .begin(target, observed.utc_now, self.config.fade.duration());
+                    // 🔴 **THE DIRECTION PICKS THE DURATION.** A target that IS the
+                    // tint target is a WARMING fade and takes `warm_secs`; the
+                    // identity target is a COOLING fade and takes `cool_secs`. Both
+                    // fall back to `duration_secs` through the one resolver, so a
+                    // config that sets neither behaves exactly as it did before the
+                    // keys existed.
+                    let warm = target == self.tint_target;
+                    self.fade.begin(
+                        target,
+                        observed.utc_now,
+                        self.config.fade.duration_for(warm),
+                    );
                     out_timer = self.schedule.transition();
                     out_frame = Some(self.snap_frame(observed.utc_now));
                 } else {
@@ -884,9 +926,19 @@ impl Engine {
                 // arrives mid-fade turns smoothly from wherever the ramp is instead
                 // of jumping. The frame below still re-asserts the reconcile state
                 // either way, which is the pre-existing behaviour.
+                //
+                // 🔴 The duration follows the DIRECTION, exactly as the transition
+                // arm's does: this retarget's target comes from the same
+                // `(override_state, night)` table, so a fix that re-aims the fade
+                // toward the tint warms at `warm_secs` and one that re-aims it at the
+                // identity cools at `cool_secs`.
+                let warm = target == self.tint_target;
                 if self.fade.target() != target {
-                    self.fade
-                        .retarget(target, observed.utc_now, self.config.fade.duration());
+                    self.fade.retarget(
+                        target,
+                        observed.utc_now,
+                        self.config.fade.duration_for(warm),
+                    );
                 }
                 out_frame = Some(self.snap_frame(observed.utc_now));
             }
@@ -920,8 +972,16 @@ impl Engine {
                 };
                 // CORE-9: `retarget` reads the CURRENT INTERPOLATED MATRIX as `from`,
                 // so a second rapid toggle reverses from wherever `t` is (CONTROL-9).
-                self.fade
-                    .retarget(target, observed.utc_now, self.config.fade.duration());
+                //
+                // 🔴 The duration follows the DIRECTION: `None` (on) heads toward the
+                // tint and warms at `warm_secs`; `OffForNow` / `Disabled` head toward
+                // the identity and cool at `cool_secs`.
+                let warm = target == self.tint_target;
+                self.fade.retarget(
+                    target,
+                    observed.utc_now,
+                    self.config.fade.duration_for(warm),
+                );
                 out_frame = Some(self.snap_frame(observed.utc_now));
                 if new == Override::Disabled {
                     // SUPPRESS. `out_timer` keeps its `None` seed, and `None` is the
@@ -1163,6 +1223,8 @@ mod integration_tests {
             },
             fade: FadeConfig {
                 duration_secs,
+                warm_secs: None,
+                cool_secs: None,
                 curve,
             },
             schedule: ScheduleConfig::default(),
@@ -1610,6 +1672,7 @@ mod integration_tests {
 
         assert!(
             out.notices.contains(&Notice::FadeDurationClamped {
+                key: "duration_secs",
                 requested_s: 3,
                 applied_s: 10
             }),
@@ -1646,6 +1709,116 @@ mod integration_tests {
         });
         assert_eq!(engine.snapshot().progress, 1.0);
         assert_eq!(engine.snapshot().current, engine.snapshot().target);
+    }
+
+    /// 🔴 **THE TWO DIRECTIONAL DURATIONS GET THE SAME ENGINE-LEVEL FLOOR — AND THE
+    /// CLAMPED VALUE IS THE ONE THE FADES RUN ON.**
+    ///
+    /// `src/config.rs` rejects a short `warm_secs`/`cool_secs`, so a below-floor
+    /// directional duration is reachable only from a hand-built `CoreConfig` — exactly
+    /// the case `Engine::new` must defend against, and the directional half of the
+    /// `fade_shorter_than_ten_seconds_is_clamped_and_warns` property directly above. This
+    /// test pins three things at once, because they share one fixture:
+    ///
+    /// 1. Each clamp is ANNOUNCED under its OWN key, so a log line names the key to fix.
+    /// 2. The clamped value is STORED — the warming fade runs 10 s though `warm_secs`
+    ///    said 3, and the cooling fade runs 10 s though `cool_secs` said 4. Mid-ramp
+    ///    probes distinguish the two: 5 s into a clamped 10 s is t = 0.5, while EITHER
+    ///    requested duration would already be terminal (t = 1.0).
+    /// 3. The two directions remain distinguishable after clamping: the cooling leg is
+    ///    driven by an override retarget from the real tint to the identity, so it also
+    ///    crosses the `duration_for(warm = false)` branch the scheduled tests cover from
+    ///    the other end.
+    #[test]
+    fn directional_fades_shorter_than_ten_seconds_are_clamped_stored_and_announced() {
+        let base = testkit::base();
+        let mut cfg = config(4500.0, 100, CurveKind::Smoothstep);
+        cfg.fade.warm_secs = Some(3);
+        cfg.fade.cool_secs = Some(4);
+        let mut engine = Engine::new(cfg);
+        let out = startup(&mut engine, base);
+
+        for (key, requested) in [("warm_secs", 3u32), ("cool_secs", 4u32)] {
+            assert!(
+                out.notices.contains(&Notice::FadeDurationClamped {
+                    key,
+                    requested_s: requested,
+                    applied_s: 10
+                }),
+                "the {key} clamp must be announced under its own key; got {:?}",
+                out.notices
+            );
+        }
+        // The base (100 s) is in-band, so a `duration_secs` notice here would be a bug.
+        assert!(
+            !out.notices.iter().any(|n| matches!(
+                n,
+                Notice::FadeDurationClamped {
+                    key: "duration_secs",
+                    ..
+                }
+            )),
+            "only the two requested keys may be clamped; got {:?}",
+            out.notices
+        );
+
+        // WARMING: a night phase aims the scheduled fade at the tint — the warm leg.
+        seed_night(&mut engine, base);
+        arm(&mut engine, base);
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::seconds(5)),
+        });
+        let p_warm = engine.snapshot().progress;
+        assert!(
+            (p_warm - 0.5).abs() < 1e-12,
+            "5 s into a clamped warm_secs = 10 s is t = 0.5, got {p_warm}; \
+             a terminal 1.0 would mean the requested 3 s was stored"
+        );
+
+        // Arrive first, so the cooling leg starts from the real tint.
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, ten()),
+        });
+        assert_eq!(
+            engine.snapshot().progress,
+            1.0,
+            "precondition: the warm leg reached its endpoint at the clamped 10 s"
+        );
+        assert_ne!(
+            engine.snapshot().current,
+            Mat3::IDENTITY,
+            "sanity: the 4500 K tint is not the identity"
+        );
+
+        // COOLING: `OffForNow` retargets toward the identity — the cool leg.
+        let _ = engine.handle(Input::OverrideChanged {
+            override_state: Override::OffForNow,
+            observed: testkit::sample(base, ten()),
+        });
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::seconds(15)),
+        });
+        let snap = engine.snapshot();
+        assert_eq!(
+            snap.fade,
+            FadeState::FadingOut,
+            "the override put the fade on the cooling leg"
+        );
+        assert!(
+            (snap.progress - 0.5).abs() < 1e-12,
+            "5 s into a clamped cool_secs = 10 s is t = 0.5, got {}; \
+             a terminal 1.0 would mean the requested 4 s was stored",
+            snap.progress
+        );
+
+        // ...and the cooling fade completes, on the clamped pair rather than the
+        // requested one: at 10 s of cooling the screen is neutral and terminal.
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, TimeDelta::seconds(20)),
+        });
+        let done = engine.snapshot();
+        assert_eq!(done.current, Mat3::IDENTITY, "the cool leg reached neutral");
+        assert_eq!(done.fade, FadeState::Idle, "and the fade is terminal");
     }
 
     // -------------------------------------------------------------- the seam --
@@ -1762,6 +1935,8 @@ mod schedule_tests {
             },
             fade: FadeConfig {
                 duration_secs: 10,
+                warm_secs: None,
+                cool_secs: None,
                 curve: CurveKind::Smoothstep,
             },
             schedule: ScheduleConfig::default(),

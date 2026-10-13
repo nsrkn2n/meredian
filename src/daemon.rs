@@ -139,6 +139,7 @@ use chrono::{DateTime, Duration, FixedOffset, Utc};
 use crate::backend::{AdapterError, CtmBackend, OutputInfo};
 use crate::config::SelectionSet;
 use crate::control::{self, Override, Verb};
+use crate::core::FadeConfig;
 use crate::core::engine::{
     Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration, TransitionTimer,
 };
@@ -798,8 +799,18 @@ pub fn service_watchdog(state: &mut AppState, sample: TimeSample) -> bool {
 /// ⚠️ **THE `Auto` CASE IS PHASE 5's.** An automatic schedule's boundary came from solar times, so this
 /// function cannot reconstruct it; geoclue will supply the sunrise instant directly. Criterion 5 is
 /// therefore delivered for the MANUAL path only, and this is the comment that says so.
-pub fn seed_shadow(state: &mut AppState, now: DateTime<Utc>, duration: Duration) -> bool {
-    match startup_fade::reconstruct(&state.engine.snapshot(), now, duration) {
+///
+/// 🔴 **THE DURATION FOLLOWS THE DIRECTION OF THE FADE THE SHADOW MIRRORS.** The shadow is rebuilt
+/// from the snapshot a restart hands over, and the boundary that governs it is named by the STORED
+/// phase — the same read `startup_fade::boundary_for` makes: `Night` ⇒ the `on` boundary ⇒ a WARMING
+/// fade (`warm_secs`), `Day` ⇒ the `off` boundary ⇒ a COOLING fade (`cool_secs`), each falling back
+/// to `duration_secs`. Without this the shadow would reconstruct an override-configured fade on the
+/// base duration and resume at the wrong progress — the one way the resume could disagree with a
+/// daemon that never restarted.
+pub fn seed_shadow(state: &mut AppState, now: DateTime<Utc>, fade: FadeConfig) -> bool {
+    let snapshot = state.engine.snapshot();
+    let warm = snapshot.schedule.phase == crate::core::phase::Phase::Night;
+    match startup_fade::reconstruct(&snapshot, now, fade.duration_for(warm)) {
         Some(shadow) => {
             eprintln!(
                 "meredian: resumed a mid-fade startup window; the first frame will be the \

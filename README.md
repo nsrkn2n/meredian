@@ -31,7 +31,8 @@ environment that supports the feature.
   [docs/polar-policy.md](docs/polar-policy.md).
 - **Manual schedule override** — prefer explicit on/off times? Specify them yourself.
 - **Fade-in / fade-out** — configurable transition duration when the tint engages or
-  releases (interpolates the 3x3 matrix coefficients over time).
+  releases, with a separate time for warming and cooling (interpolates the 3x3 matrix
+  coefficients over time).
 - **Tint specification** — control how warm the screen gets.
 - **Per-output control** — target individual monitors by name; the name-resolution chain is
   documented below, including which step each output resolves by and what happens when a
@@ -118,6 +119,26 @@ matrix = [[0.2126, 0.7152, 0.0722],
 Because the matrix is interpolated coefficient-by-coefficient, a custom matrix
 fades in and out exactly like a temperature tint does. `meredian check-config`
 validates the file before the daemon starts.
+
+## Fade Specification
+
+The `[fade]` table decides how long a transition takes. Every key is optional:
+
+```toml
+[fade]
+duration_secs = 600        # seconds, the fallback for both directions (minimum 10)
+warm_secs = 600            # optional: a fade TOWARD the tint
+cool_secs = 300            # optional: a fade back to neutral
+# curve = "smoothstep"     # "linear" or "smoothstep"
+```
+
+A fade toward the tint WARMS the screen and takes `warm_secs`; a fade back to
+identity COOLS it and takes `cool_secs` — whether it was started by a scheduled
+boundary, a location change that flips the phase, or a manual on/off toggle. Either
+key omitted falls back to `duration_secs`, so a file that sets only the base behaves
+exactly as before the directional keys existed. All three reject a value below 10 s
+with a message naming the key, because wl s24.8 quantisation makes shorter fades
+visibly step.
 
 ## Output Selection
 

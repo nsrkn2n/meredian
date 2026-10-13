@@ -104,6 +104,8 @@ fn state() -> AppState {
         },
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         // AUTO, which is what makes solar times resolve at all — a Manual schedule would resolve

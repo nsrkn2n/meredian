@@ -45,6 +45,8 @@ fn cfg() -> CoreConfig {
         tint: TintConfig::default(),
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         schedule: ScheduleConfig::default(),
@@ -66,6 +68,8 @@ fn manual_cfg() -> CoreConfig {
         tint: TintConfig::default(),
         fade: FadeConfig {
             duration_secs: 1800,
+            warm_secs: None,
+            cool_secs: None,
             curve: CurveKind::Smoothstep,
         },
         schedule: ScheduleConfig {

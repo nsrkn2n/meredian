@@ -89,10 +89,25 @@ impl Default for TintConfig {
 /// COLD fade settings. `duration_secs` is guaranteed `>= 10` by `src/config.rs`
 /// (CORE-14 rejects shorter), but `Engine::new` clamps anyway and emits
 /// `Notice::FadeDurationClamped` — core defends its own invariant rather than
-/// trusting the caller.
+/// trusting the caller. The two DIRECTIONAL durations below are clamped the same
+/// way, each announced under its own key.
+///
+/// 🔴 **THE DIRECTIONAL PAIR: `warm_secs` for a fade toward the tint, `cool_secs`
+/// for a fade toward the identity.** Both are `Option<u32>` and `None` means
+/// "absent", which resolves to [`Self::duration_secs`] at the READ rather than in
+/// the TOML layer — the same convention `[resilience] reassert_secs` uses, so
+/// changing what an omitted key means is one `unwrap_or` and not a silent
+/// redefinition of what it parses as. [`crate::core::fade`] carries the one
+/// resolver, `duration_for(warm)`, and every fade call site goes through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FadeConfig {
     pub duration_secs: u32,
+    /// SECONDS for a WARMING fade (toward the tint target). `None` ⇒
+    /// [`Self::duration_secs`].
+    pub warm_secs: Option<u32>,
+    /// SECONDS for a COOLING fade (toward the identity). `None` ⇒
+    /// [`Self::duration_secs`].
+    pub cool_secs: Option<u32>,
     pub curve: CurveKind,
 }
 

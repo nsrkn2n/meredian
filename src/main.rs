@@ -246,7 +246,7 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
 /// `src/core/mod.rs:100-160` first: `CoreConfig` is NOT `#[derive(Default)]`, and only
 /// `ScheduleConfig` and `TintConfig` have a hand-written `impl Default` — `FadeConfig` does NOT.
 /// So there is no whole-struct default to call, and none may be added (frozen file). Composing the
-/// three explicitly is therefore the only in-scope shape, and `FadeConfig`'s two fields are spelled
+/// three explicitly is therefore the only in-scope shape, and `FadeConfig`'s fields are spelled
 /// out here for that reason. A crate in `[dependencies]` would NOT have helped: `Default` derives are
 /// per-type, not per-table.
 fn built_in_config() -> meredian::core::CoreConfig {
@@ -254,6 +254,10 @@ fn built_in_config() -> meredian::core::CoreConfig {
         tint: meredian::core::TintConfig::default(),
         fade: meredian::core::FadeConfig {
             duration_secs: 1800,
+            // The absent-default file has no directional overrides either: both fades take the
+            // base duration, exactly as a file with no `warm_secs`/`cool_secs` keys does.
+            warm_secs: None,
+            cool_secs: None,
             curve: meredian::core::CurveKind::Smoothstep,
         },
         schedule: meredian::core::ScheduleConfig::default(),
@@ -898,6 +902,10 @@ fn run_loop(
     }
 
     let fade_duration = chrono::Duration::seconds(cfg.fade.duration_secs as i64);
+    // 🔴 The whole `FadeConfig` travels to `seed_shadow`, which resolves the shadow's duration by
+    // the DIRECTION of the fade it reconstructs (`warm_secs` / `cool_secs`, each falling back to
+    // `duration_secs`). Copied out BEFORE `hydrate` consumes `cfg`.
+    let fade_config = cfg.fade;
 
     // HYDRATION, then the loop. The order is `hydrate`'s, not this function's: `hydrate` emits the six
     // steps through its sink and this only supplies the sink, the backend and the ONE clock read.
@@ -960,7 +968,7 @@ fn run_loop(
     // on another local date, or an `Auto` schedule. **The `Auto` half is PHASE 5's** — an automatic
     // schedule's boundary came from solar times and cannot be re-derived here — so criterion 5 is
     // delivered for the MANUAL path only, and this is the comment that says so.
-    meredian::daemon::seed_shadow(&mut state, sample.utc_now, fade_duration);
+    meredian::daemon::seed_shadow(&mut state, sample.utc_now, fade_config);
 
     // ⚠️ **THE NAMED BLOCKER IS CLOSED — LIFECYCLE-4's restore is wired, and the constructor call
     // above is the wiring site.** `CtmBackend` now carries the defaulted `destroy_ctm_manager` and
