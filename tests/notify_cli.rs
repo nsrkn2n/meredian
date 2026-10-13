@@ -124,6 +124,44 @@ fn with_notify_socket<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Point BOTH `NOTIFY_SOCKET` and `WATCHDOG_USEC` at the test's values for the duration of a
+/// closure, then put both back exactly as they were.
+///
+/// ⚠️ **BOTH VARIABLES, because `watchdog_ping` is a no-op unless the PAIR is set** — a test that
+/// set only the socket could not observe a ping at all, and "no datagram" would be
+/// indistinguishable from "no transport". `usec` is `None` to REMOVE the variable.
+fn with_watchdog_env<T>(path: &std::path::Path, usec: Option<&str>, f: impl FnOnce() -> T) -> T {
+    let previous_socket = std::env::var_os("NOTIFY_SOCKET");
+    let previous_usec = std::env::var_os("WATCHDOG_USEC");
+    unsafe {
+        std::env::set_var("NOTIFY_SOCKET", path);
+        match usec {
+            Some(v) => std::env::set_var("WATCHDOG_USEC", v),
+            None => std::env::remove_var("WATCHDOG_USEC"),
+        }
+    }
+    let out = f();
+    unsafe {
+        match previous_socket {
+            Some(v) => std::env::set_var("NOTIFY_SOCKET", v),
+            None => std::env::remove_var("NOTIFY_SOCKET"),
+        }
+        match previous_usec {
+            Some(v) => std::env::set_var("WATCHDOG_USEC", v),
+            None => std::env::remove_var("WATCHDOG_USEC"),
+        }
+    }
+    out
+}
+
+/// The cadence ladder's sample: the fixture's instant plus `delta_ms`, everything else untouched.
+fn sample_at(base: chrono::DateTime<chrono::Utc>, delta_ms: i64) -> TimeSample {
+    TimeSample {
+        utc_now: base + chrono::Duration::milliseconds(delta_ms),
+        ..mid_fade_sample()
+    }
+}
+
 fn two_outputs() -> FakeBackend {
     FakeBackend::mirrored(&[("eDP-1", None), ("HDMI-A-1", None)])
 }
@@ -522,6 +560,157 @@ fn the_watchdog_slot_is_armed_only_when_an_interval_is_configured() {
         interval.map(|d| (d, ())).map(|(d, _)| d),
         None,
         "`None.map(..)` is `None`: the mapping cannot invent a timer from no input"
+    );
+}
+
+/// **AUDIT F4'S DATAGRAM WITNESS: the fade tick serves the watchdog — at most once per interval,
+/// and at least once per interval.**
+///
+/// ⚠️ **THE COUNTS ARE THE CADENCE, MEASURED ON REAL `WATCHDOG=1` DATAGRAMS**, not on the
+/// function's return value: `WATCHDOG_USEC=90000` is `90 ms / 3 == 30 ms` (the one-third rule),
+/// and the slot is armed with exactly that — the same pair `start_after_hydration` installs from
+/// that variable. A daemon under `WatchdogSec=30s` pings every 10 s; this is the same arithmetic
+/// at a scale a test can drive.
+///
+/// ⚠️ **THE LADDER IS LONGER THAN THE PLAN'S, AND THE EXTRA ROW IS LOAD-BEARING.** The plan lists
+/// `{0, 10, 40, 70} ms` and predicts its "never advance the last-ping instant" mutation goes red
+/// at the 70 ms row — measured, it does NOT: with `last` frozen at `base`, 70 ms is still "due",
+/// so the correct code and the mutated code both ping there. The 90 ms row is where they part:
+/// 20 ms after the ping at 70 ms the correct code is NOT due, and the mutated code still is. That
+/// row is what makes "at most once per interval" a measurement rather than a sentence.
+#[test]
+fn the_fade_tick_serves_the_watchdog_at_the_configured_cadence() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sock = NotifySocket::bind();
+    let base = mid_fade_sample().utc_now;
+
+    let counts = with_watchdog_env(&sock.path, Some("90000"), || {
+        // ---- THE PLANTED POSITIVE. If this fails, the socket cannot see a ping at all, and every
+        // count below would be measuring a broken instrument rather than an absent ping.
+        meredian::notify::watchdog_ping()
+            .expect("a ping with both variables set must reach the socket");
+        let planted = sock.drain();
+        assert_eq!(
+            planted.len(),
+            1,
+            "the planted positive must be visible, or the counts below prove nothing: {planted:?}"
+        );
+        assert!(
+            planted[0].contains("WATCHDOG=1"),
+            "and it must be the watchdog datagram, got {:?}",
+            planted[0]
+        );
+
+        // ---- THE CADENCE, through the REAL tick: this measures the tick→service link, not the
+        // service function alone. `ready_state()` is the file's existing manual-schedule fixture.
+        let mut state = ready_state();
+        state.watchdog = Some((Duration::from_millis(30), base));
+
+        let mut counts = Vec::new();
+        for delta_ms in [0_i64, 10, 40, 70, 90] {
+            let _ = daemon::tick(&mut state, sample_at(base, delta_ms));
+            counts.push(
+                sock.drain()
+                    .iter()
+                    .filter(|d| d.contains("WATCHDOG=1"))
+                    .count(),
+            );
+        }
+        counts
+    });
+
+    assert_eq!(
+        counts,
+        vec![0, 0, 1, 1, 0],
+        "the datagram counts ARE the cadence, drained after EACH tick so every row is the pings \
+         since the previous row: nothing at 0/10 ms (the interval has not passed), exactly one at \
+         40 ms (it has), exactly one at 70 ms (exactly one interval past the LAST ping — the `>=` \
+         boundary), and NOTHING at 90 ms (only 20 ms have passed since the ping at 70 ms). \
+         Cumulative, that is 2 datagrams by 70 ms — the plan's number — and the 90 ms row is what \
+         distinguishes 'at most one per interval' from 'one per due tick'"
+    );
+}
+
+/// **THE NEGATIVE CONTROL: no exported interval means no ping, ever — LIFECYCLE-5's "no fabricated
+/// liveness".**
+///
+/// ⚠️ **MEASURED: THE PLAN'S LITERAL FORM OF THIS TEST CANNOT FAIL, so it is strengthened here.**
+/// The plan says "`NOTIFY_SOCKET` set, `WATCHDOG_USEC` REMOVED, drive ticks … `drain()` is
+/// empty" — but with `WATCHDOG_USEC` removed, `watchdog_ping` is a no-op by its own guard
+/// (`src/notify.rs`), so no datagram can arrive whatever the daemon code does: that assertion is
+/// satisfied by a broken implementation exactly as well as by a correct one. The second half
+/// below is the failable form — BOTH variables set, so a fabricated ping WOULD land in the socket,
+/// and the UNARMED SLOT is what must prevent it. The plan's literal half is kept too, because it
+/// measures the arming source: with the variable absent, `watchdog_interval()` is `None` and the
+/// production arming line cannot fill the slot.
+#[test]
+fn no_interval_means_no_ping() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sock = NotifySocket::bind();
+    let base = mid_fade_sample().utc_now;
+
+    // ---- HALF 1: no interval exported -> nothing to arm. The production arming line is run
+    // verbatim; a fabricated default interval would fill the slot here and the assertion reddens.
+    with_watchdog_env(&sock.path, None, || {
+        assert_eq!(
+            meredian::notify::watchdog_interval(),
+            None,
+            "with `WATCHDOG_USEC` absent there is no interval to arm — the arming input is None"
+        );
+        let mut state = ready_state();
+        state.watchdog = meredian::notify::watchdog_interval().map(|interval| (interval, base));
+        assert!(
+            state.watchdog.is_none(),
+            "so the arming line leaves the slot unarmed"
+        );
+        // Drive the tick across several would-be intervals anyway: a ping here would have to be
+        // fabricated out of no interval at all.
+        for delta_ms in [0_i64, 40, 70, 1_000, 60_000] {
+            let _ = daemon::tick(&mut state, sample_at(base, delta_ms));
+        }
+    });
+    assert!(
+        sock.drain().is_empty(),
+        "and nothing may arrive — this half's instrument is blind by construction (the ping's own \
+         guard needs `WATCHDOG_USEC`), which is exactly why the second half exists"
+    );
+
+    // ---- HALF 2: THE FAILABLE FORM. The slot is UNARMED — the state of a daemon started when
+    // systemd exported no interval — and both variables are set, so a fabricated ping WOULD land
+    // in this socket. What must keep it empty is the slot, not the environment.
+    let counts = with_watchdog_env(&sock.path, Some("90000"), || {
+        // Planted positive: the instrument is live for THIS half too.
+        meredian::notify::watchdog_ping()
+            .expect("a ping with both variables set must reach the socket");
+        let planted = sock.drain();
+        assert_eq!(
+            planted.len(),
+            1,
+            "the planted positive must be visible in this half too: {planted:?}"
+        );
+        assert!(planted[0].contains("WATCHDOG=1"));
+
+        let mut state = ready_state();
+        state.watchdog = None;
+        let mut counts = Vec::new();
+        for delta_ms in [0_i64, 40, 70, 1_000, 60_000] {
+            let _ = daemon::tick(&mut state, sample_at(base, delta_ms));
+            counts.push(
+                sock.drain()
+                    .iter()
+                    .filter(|d| d.contains("WATCHDOG=1"))
+                    .count(),
+            );
+        }
+        counts
+    });
+
+    assert_eq!(
+        counts,
+        vec![0, 0, 0, 0, 0],
+        "an unarmed slot must NEVER ping — across 40 ms, 70 ms, a second and a minute, no \
+         datagram may arrive. A fabricated cadence would be a daemon reporting liveness nobody \
+         asked about"
     );
 }
 
