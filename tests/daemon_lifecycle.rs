@@ -5,7 +5,7 @@
 //!
 //! `AppState` holds `Box<dyn CtmBackend>`, `FakeBackend` implements that trait, and
 //! [`meredian::daemon::tick`] is a **plain function**. So every property of the loop's *logic* is
-//! drivable with no compositor at all: the two timer slots, the three signals, the shutdown reset, the
+//! drivable with no compositor at all: the timer slot, the three signals, the shutdown reset, the
 //! shadow hand-off in both directions, the single clock read, and the sub-LSB commit suppression.
 //!
 //! What is **NOT** verifiable here is the Wayland-source path, because niri implements no
@@ -303,41 +303,40 @@ fn daemon_tick_advances_the_engine_and_commits_through_the_reconciler() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. The two timer slots are distinct, and armed from one place each
+// 3. The transition slot is the only Ping slot; the fade tick is a loop Timer
 // ---------------------------------------------------------------------------
 
-/// TWO slots, DIFFERENT TYPES, each written from exactly one place.
+/// THE TRANSITION SLOT IS `Option<Ping>`; THE 20 Hz FADE TICK IS A LOOP-OWNED `Timer`.
 ///
-/// ⚠️ The load-bearing part is the TYPE difference — `Option<Ping>` for the one-shot transition, a bare
-/// `Ping` for the always-present periodic fade tick. That is what makes conflation a compile error
-/// rather than a review item, which is what `Input::FadeTick`'s own doc demands.
+/// ⚠️ **THE LOAD-BEARING PART USED TO BE "TWO SLOTS ON `AppState`, DIFFERENT TYPES", AND THE FADE
+/// TICK IS NO LONGER A SLOT AT ALL.** It was a bare `Ping` that re-pinged itself FIRST in its own
+/// callback ("so a slow tick does not silently become a slower one") — which made the eventfd
+/// permanently readable, so `dispatch(Some(FADE_TICK_PERIOD))` returned immediately every
+/// iteration and the "20 Hz" was an unbounded hot loop. It is now [`daemon::arm_fade_tick`]'s
+/// `calloop::timer::Timer`, re-armed from its own callback, so there is nothing on `AppState` to
+/// keep alive and nothing to self-ping. The transition one-shot stays `Option<Ping>` — a deadline
+/// cannot be handed to a wakeup object, so the tick re-pings this one when the armed instant has
+/// passed. The type difference — `Option<Ping>` on the state versus a `Timer` in the loop — is
+/// what makes conflation a compile error rather than a review item, which is what
+/// `Input::FadeTick`'s own doc demands.
 #[test]
-fn daemon_has_exactly_two_timer_slots_named_apart() {
+fn daemon_has_one_ping_slot_and_a_timer_fade_tick() {
     let daemon_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"));
 
-    // The two fields exist, with the two different types.
+    // The transition slot exists, with its own type — absent between transitions.
     assert!(
         daemon_src.contains("pub transition_timer: Option<Ping>,"),
         "the transition slot must be `Option<Ping>` — absent between transitions"
     );
-    assert!(
-        daemon_src.contains("pub fade_tick: Ping,"),
-        "the fade-tick slot must be a BARE `Ping` — always present"
-    );
-    // Each slot is written in exactly one assignment. `state.transition_timer =` and
-    // `state.fade_tick =`.
-    //
-    // ⚠️ **09-01 MOVED THE TRANSITION HALF OF THIS ASSERTION OUT, AND THAT IS THE FIX.** It used to
-    // demand ZERO assignments of the transition slot — encoding audit F1 (no caller of
-    // `arm_transition`, no production `TransitionFired` producer) as the EXPECTED state. The
-    // inverted count lives in `daemon_writes_the_transition_timer_slot_from_exactly_one_place`
-    // below, so this test keeps only what it is named for: the slot TYPES and NAMES.
+    // The fade tick is NOT a slot any more, and it is counted on the source so a reintroduced
+    // `Ping` field — the self-ping hot loop — fails here.
     assert_eq!(
-        daemon_src.matches("state.fade_tick = ").count(),
-        1,
-        "the fade-tick slot must be written from EXACTLY ONE place — `run`"
+        daemon_src.matches("state.fade_tick").count(),
+        0,
+        "the fade tick must not be a `Ping` slot: a self-re-pinged `Ping` makes the eventfd \
+         permanently readable, which is the hot loop this fix removed"
     );
-    // And the two arming functions are distinct and both exist.
+    // The arming seam exists and builds a real `Timer` — separate from `arm_transition`.
     assert!(
         daemon_src.contains("pub fn arm_transition("),
         "`arm_transition` must exist — CORE-11's single transition timer"
@@ -346,15 +345,30 @@ fn daemon_has_exactly_two_timer_slots_named_apart() {
         daemon_src.contains("pub fn arm_fade_tick("),
         "`arm_fade_tick` must exist, and must be a SEPARATE function from `arm_transition`"
     );
-    // The behavioural half: the slots really are distinct values, and the transition slot really is
-    // absent before anything is armed.
+    assert!(
+        daemon_src.contains("pub fn arm_fade_tick() -> calloop::timer::Timer"),
+        "`arm_fade_tick` must build a real `Timer` — that is what enforces the 20 Hz cadence"
+    );
+    // And the loop inserts that timer and re-arms it through the timer's own action: the
+    // self-ping is gone from the wiring as well as from the slot.
+    assert!(
+        daemon_src.contains("insert_source(fade_timer"),
+        "the loop must insert the fade `Timer`"
+    );
+    assert!(
+        daemon_src.contains("calloop::timer::TimeoutAction::ToDuration(FADE_TICK_PERIOD)"),
+        "the fade callback must re-arm the `Timer` for the next period — a `Timer` that returned \
+         `Drop` would fire once and never again"
+    );
+
+    // The behavioural half: the transition slot really is absent before anything is armed, and
+    // the fade tick's timer really is constructible from the public seam.
     let state = two_output_state();
     assert!(
         state.transition_timer.is_none(),
         "the transition slot must be ABSENT before anything is armed"
     );
-    // The fade tick's ping is always present.
-    let _ = &state.fade_tick;
+    let _fade = daemon::arm_fade_tick();
 }
 
 /// 🔴 **THE INVERTED WITNESS — audit F1's defect, asserted the other way round.**

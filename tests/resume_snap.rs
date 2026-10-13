@@ -441,7 +441,7 @@ fn the_production_callback_wires_the_producer() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"));
 
     let callback_at = src
-        .find("insert_source(fade_source")
+        .find("insert_source(fade_timer")
         .expect("the fade-tick callback is in the source");
     let post_at = src
         .find("post_resume_if_skewed(state")

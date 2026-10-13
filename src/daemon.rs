@@ -79,17 +79,23 @@
 //! `Drop` removes it. **That is the crate's first `Timer` in this codebase, and it is the
 //! re-assert backstop's** (`resilience.reassert_secs`).
 //!
-//! Why a real `Timer` there and `Ping` elsewhere, when both can be periodic:
+//! Why a real `Timer` for the periodic sources and `Ping` for the one-shot transition:
 //! a `Ping` source must be re-pinged by its own callback, so it needs an owned handle kept alive
-//! — which is why `fade_tick` is a SLOT on `AppState` with a field doc explaining why. A `Timer`
-//! re-arms from its own callback with no handle, so it needs nothing on the state at all, and the
-//! configuration (`reassert_secs`) is a bare `u64` rather than a fourth timer slot. **It is still
-//! NOT a channel**: the executable `calloop::channel::channel()` count stays at exactly 1, and
-//! `tests/location_thread.rs` proves it.
+//! — which is why the transition's one-shot is a SLOT on `AppState`. A `Timer` re-arms from its
+//! own callback with no handle, so it needs nothing on the state at all, and the configuration
+//! (`reassert_secs`) is a bare `u64` rather than a timer slot.
 //!
-//! The two timer slots keep DIFFERENT TYPES anyway — `Option<Ping>` for the one-shot transition and a
-//! bare `Ping` for the always-present periodic fade tick — so "conflating them is a compile error"
-//! survives the substitution.
+//! **The 20 Hz fade tick is now a `Timer` too, and that is a defect fix rather than a
+//! substitution**: its `Ping` was re-pinged FIRST by its own callback, which left the eventfd
+//! permanently readable, so `dispatch(Some(FADE_TICK_PERIOD))` returned immediately every
+//! iteration and the "20 Hz" was an unbounded hot loop. `Timer::from_duration(FADE_TICK_PERIOD)`,
+//! re-armed through `TimeoutAction::ToDuration(FADE_TICK_PERIOD)`, is the real cadence. **Neither
+//! periodic source is a channel**: the executable `calloop::channel::channel()` count stays at
+//! exactly 1, and `tests/location_thread.rs` proves it.
+//!
+//! The one-shot transition keeps `Option<Ping>`, and it can never be conflated with the loop's
+//! `Timer`s — different type, different owner — so "conflating them is a compile error" survives
+//! the substitution.
 //!
 //! ## THREADS 2 AND 3, AND WHAT EACH ONE CARRIES
 //!
@@ -214,25 +220,28 @@ pub struct AppState {
     /// The fade length, because [`startup_fade::reconstruct`] takes it as a parameter and
     /// deliberately does not re-derive configuration from a `Snapshot`.
     pub fade_duration: Duration,
-    /// ⚠️ THE TWO TIMER SLOTS, NAMED APART, AND WITH DIFFERENT TYPES ON PURPOSE.
+    /// ⚠️ THE TRANSITION SLOT, AND WHY IT IS STILL A `Ping` WHEN THE PERIODIC SOURCES ARE NOT.
     ///
     /// `transition_timer` is `Option<Ping>` because CORE-11's "exactly one timer" has to be ABSENT
-    /// between transitions. `fade_tick` is a BARE `Ping` because the outer-owned 20 Hz periodic wakeup
-    /// is always present. The differing types are what turn "conflating these two" from a review item
-    /// into a compile error — which is what `Input::FadeTick`'s own doc warns about ("Conflating the
-    /// two is how 'exactly one timer' turns into two").
+    /// between transitions, and because a deadline cannot be handed to a wakeup object: the fade
+    /// tick compares the armed instant against the sample it already read and re-pings this one.
+    /// The 20 Hz periodic wakeup is NOT a slot any more — it is a `calloop::timer::Timer` owned by
+    /// the loop and re-armed from its own callback — so a `Timer` can never be confused with this
+    /// `Option<Ping>`: the types differ and only one of them is on `AppState`, which is what
+    /// `Input::FadeTick`'s own doc demands ("Conflating the two is how 'exactly one timer' turns
+    /// into two").
     pub transition_timer: Option<Ping>,
-    pub fade_tick: Ping,
     /// The generation the daemon believes is current. A callback whose generation differs is stale and
     /// the ENGINE ignores it silently, so the shadow hand-off compares against this explicitly rather
     /// than inferring "a transition happened" from an emitted frame.
     pub generation: TimerGeneration,
     /// LIFECYCLE-5's watchdog: the cadence systemd asked for, and the instant of the last ping.
     ///
-    /// ⚠️ **NOT A THIRD `Ping` SLOT, AND THIS IS NOT CORE-11's violation.** CORE-11's "exactly one
+    /// ⚠️ **NOT A THIRD WAKEUP SLOT, AND THIS IS NOT CORE-11's violation.** CORE-11's "exactly one
     /// timer" is about `Output.transition_timer` — the schedule transition — and that slot is
-    /// `Option<Ping>` because it must be ABSENT between transitions. `fade_tick` is a bare `Ping`
-    /// because the outer-owned 20 Hz wakeup is always present. This one carries no wakeup at all: it
+    /// `Option<Ping>` because it must be ABSENT between transitions. The outer-owned 20 Hz wakeup
+    /// is the loop's `calloop::timer::Timer`, not a slot on this struct. This one carries no wakeup
+    /// at all: it
     /// is an interval and an instant, the notification is `notify::watchdog_ping()` — an sd_notify
     /// datagram, not an eventfd — and the cadence is observed by the 20 Hz fade tick, which hands its
     /// own already-read sample to [`service_watchdog`]. `None` means systemd exported no interval, and
@@ -376,12 +385,13 @@ pub struct AppState {
     ///
     /// It is a plain `u64` read ONCE by [`run_code`] when it arms the loop's re-assert source; the
     /// TIMER itself lives in the loop, not on this struct. That is deliberate and it is the
-    /// distinction the field docs above exist to keep legible: `transition_timer` and `fade_tick`
-    /// are the `Ping`-shaped SLOTS the daemon owns and re-pings, whereas this is the configuration
-    /// the loop's own `calloop::timer::Timer` is built from — and `watchdog` is neither, because it
-    /// carries an interval and an instant and no wakeup at all. Adding a fourth
-    /// `Ping`-shaped field here would be a second wakeup mechanism for one cadence, and CORE-11's
-    /// "exactly one timer turns into two" is the shape that mistake wears.
+    /// distinction the field docs above exist to keep legible: `transition_timer` is the one
+    /// `Ping`-shaped SLOT the daemon owns and re-pings, whereas this is the configuration the
+    /// loop's own `calloop::timer::Timer` is built from — and the 20 Hz fade tick is the loop's
+    /// OTHER `Timer`, armed from [`FADE_TICK_PERIOD`] and re-armed from its own callback.
+    /// `watchdog` is none of these, because it carries an interval and an instant and no wakeup at
+    /// all. Adding another wakeup field here would be a second wakeup mechanism for one cadence,
+    /// and CORE-11's "exactly one timer turns into two" is the shape that mistake wears.
     ///
     /// `0` means the backstop is DISABLED BY CONFIGURATION — a first-class choice, not an absent
     /// one; see `config::ResilienceSection`. The default is `config::DEFAULT_REASSERT_SECS`.
@@ -486,24 +496,18 @@ impl AppState {
             WarningTarget::Startup,
         );
         let outputs_snapshot = backend.outputs().iter().map(|o| o.registry_name).collect();
-        // ⚠️ A `Ping` OVER A SOURCE THAT IS DROPPED RIGHT HERE, and the drop is the point:
-        // `AppState` is built before any loop exists, `make_ping()` is the only constructor for a
-        // `Ping`, and closing the read end means a ping before `run_loop` installs the real handle
-        // finds nobody listening rather than waking a source that is not there. `run_loop` replaces
-        // the slot with the real fade tick's handle; until then it is inert by construction.
-        let (fade_tick, _) =
-            make_ping().expect("make_ping opens an eventfd, which cannot fail here");
+        // ⚠️ NOTHING IS ARMED HERE. `AppState` is built before any loop exists, and the fade tick
+        // is not a slot any more: it is the loop's own `calloop::timer::Timer`, armed ONCE by
+        // `run_code` when the loop exists, so no wakeup can precede a listener.
         AppState {
             engine,
             backend,
             reconciler: Reconciler::s24_8(),
             shadow: None,
             fade_duration,
-            // `fade_tick` starts as a ping over a dropped source (built just above, so no wakeup can
-            // happen before a loop exists); `transition_timer` starts ABSENT and is armed only when
-            // a deadline exists.
+            // `transition_timer` starts ABSENT and is armed only when a deadline exists; the fade
+            // tick is not a slot — it is the loop's own `Timer`, armed once by `run_code`.
             transition_timer: None,
-            fade_tick,
             generation: TimerGeneration(0),
             watchdog: None,
             stopping: false,
@@ -2551,6 +2555,12 @@ pub const REPLY_TIMEOUT: StdDuration = StdDuration::from_millis(250);
 /// `Timeout` and no `TimerHandle`). The returned pair is inserted into the loop by the caller; the
 /// `Ping` is stored in the slot.
 ///
+/// ⚠️ **THE PERIODIC WAKEUP IS NOT THIS PING, AND IT IS NO LONGER A PING AT ALL.** It is
+/// [`arm_fade_tick`]'s `calloop::timer::Timer`, which re-arms itself; this `Ping` is the
+/// ONE-SHOT that the timer's callback re-pings when the armed deadline has passed. The timer is
+/// what enforces the 20 Hz cadence — a `Ping` that re-pinged itself made the eventfd permanently
+/// readable and turned every dispatch into an immediate return.
+///
 /// ## 🔴 THE DEADLINE IS NOT HANDED TO THE PING, AND IT CANNOT BE
 ///
 /// A `Ping` is an eventfd, not a timer: it has no notion of an instant, so there is nothing to
@@ -2573,11 +2583,19 @@ pub fn arm_transition(at: DateTime<Utc>) -> Result<(Ping, PingSource), std::io::
     make_ping()
 }
 
-/// (Re)arm the outer-owned 20 Hz fade tick. DISTINCT from [`arm_transition`] BY DESIGN.
+/// Build the outer-owned 20 Hz fade tick: a self-re-arming `calloop::timer::Timer`.
 ///
-/// This is the ONLY writer of the `fade_tick` slot.
-pub fn arm_fade_tick() -> Result<(Ping, PingSource), std::io::Error> {
-    make_ping()
+/// DISTINCT from [`arm_transition`] BY DESIGN. The difference IS the fix: a `Timer` fires after
+/// [`FADE_TICK_PERIOD`] and re-arms itself from its own callback through
+/// `TimeoutAction::ToDuration(FADE_TICK_PERIOD)`, so nothing needs to keep a handle — whereas a
+/// `Ping` source had to re-ping itself, and that made the eventfd permanently readable, so
+/// `dispatch(Some(FADE_TICK_PERIOD))` returned immediately every iteration instead of sleeping
+/// to the next tick.
+///
+/// This is the ONLY construction site of the fade tick's timer; `run_code` inserts it ONCE and
+/// the callback re-arms it.
+pub fn arm_fade_tick() -> calloop::timer::Timer {
+    calloop::timer::Timer::from_duration(FADE_TICK_PERIOD)
 }
 
 /// 🔴 **09-01 / AUDIT F1 + CORE-11: THE SINGLE WRITER OF THE TRANSITION SLOT, AND THE FIRE PATH.**
@@ -2761,22 +2779,14 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
         }
     };
 
-    // The 20 Hz fade tick. Its source is inserted and re-pinged by the callback, which is how a
-    // `Ping`-based periodic source works when there is no timer object to reschedule.
-    let (fade_ping, fade_source) = match arm_fade_tick() {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("meredian: cannot arm the fade tick ({e})");
-            return 1;
-        }
-    };
-    // `Ping: Clone`, so the stored slot and the callback's copy are two handles on ONE eventfd. A
-    // second ping would be a second eventfd and a second wakeup path — measured, and exactly the
-    // "exactly one timer turns into two" shape CORE-11's doc warns about.
-    state.fade_tick = fade_ping.clone();
-    // Cloned BEFORE the closure takes the original, because `move` would otherwise move it and the
-    // kick below would have nothing to ping with.
-    let kicker = fade_ping.clone();
+    // The 20 Hz fade tick. Its source is a `Timer` that re-arms itself from its own callback
+    // through `TimeoutAction::ToDuration(FADE_TICK_PERIOD)` — the same mechanism the re-assert
+    // backstop below uses, and the fix for the self-ping hot loop: a `Ping` source had to be
+    // re-pinged by its own callback, which left the eventfd permanently readable and made every
+    // `dispatch(Some(FADE_TICK_PERIOD))` return immediately instead of sleeping to the next tick.
+    // There is NO kicker and no state slot: the `Timer` fires `FADE_TICK_PERIOD` after insertion
+    // on its own, and it needs no handle to re-arm itself.
+    let fade_timer = arm_fade_tick();
     // 🔴 09-01 / F1: THE TRANSITION SOURCE'S HANDLES, CLONED BEFORE THE FADE-TICK CLOSURE
     // CAPTURES THEM.
     //
@@ -2800,9 +2810,12 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     let offset_sender = _outward.clone();
     let transition_handle = loop_handle.clone();
     let _fade_token: RegistrationToken =
-        match loop_handle.insert_source(fade_source, move |_, _, state| {
-            // Re-ping FIRST, so a slow tick does not silently become a slower one.
-            fade_ping.ping();
+        match loop_handle.insert_source(fade_timer, move |_, _, state| {
+            // ⚠️ NO RE-PING HERE, AND THAT IS THE FIX. The old first statement was
+            // `fade_ping.ping()`, which made the eventfd permanently readable: every
+            // `dispatch(Some(FADE_TICK_PERIOD))` returned immediately and the "20 Hz" was an
+            // unbounded hot loop. The `Timer` sleeps for the period, and this callback re-arms it
+            // at its tail.
             // ONE sample for both consumers, exactly as `tick`'s own doc requires.
             let sample = sample_now(state.engine.snapshot().offset);
             // 🔴 11-01 / CORE-13: THE RESUME CHECK COMES FIRST, AND THE TICK IS SKIPPED WHEN IT
@@ -2859,7 +2872,11 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
                     ),
                 }
             }
-            // `PingSource`'s `Ret` is `()`.
+            // Re-arm for the NEXT period from NOW, exactly as the re-assert timer below does: a
+            // tick that took longer than the period must not schedule the next one in the past,
+            // which is how a periodic source becomes a busy loop. This return value IS the next
+            // wakeup — there is no handle to ping.
+            calloop::timer::TimeoutAction::ToDuration(FADE_TICK_PERIOD)
         }) {
             Ok(t) => t,
             Err(e) => {
@@ -2867,7 +2884,6 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
                 return 1;
             }
         };
-    kicker.ping();
 
     // 🔴 RESILIENCE-2: ONE SELF-REARMING CALLOOP TIMER, AND IT IS **NOT** A NEW CHANNEL.
     //
@@ -2876,12 +2892,13 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // difference between a timer and a ping-backed periodic source: a `Timer` is armed ONCE and
     // re-arms itself from its own callback through `TimeoutAction::ToDuration`, whereas a `Ping`
     // source must be re-pinged by its own callback and therefore needs an owned handle to do it
-    // (which is why `fade_tick` is a slot and this is not).
+    // (which is why the transition's one-shot is a slot and this is not — and why the fade tick,
+    // once a `Ping` slot, is now a `Timer` in the loop like this one).
     //
     // ⚠️ THE TIMER LIVES IN THE LOOP, NOT ON `AppState`, for the same reason `AppState::reassert_secs`
-    // is a bare `u64`: a `Timer` field would be a FOURTH timer slot on the daemon's state, and
-    // `transition_timer`/`fade_tick`/`watchdog` already carry a three-way explanation that this
-    // field's own doc points at. The configuration travels in; the mechanism stays in the loop.
+    // is a bare `u64`: a `Timer` field would be another timer slot on the daemon's state, and
+    // `transition_timer`/`watchdog` already carry the explanation that this field's own doc points
+    // at. The configuration travels in; the mechanism stays in the loop.
     if let Some(interval) = reassert_interval(state.reassert_secs) {
         let timer = calloop::timer::Timer::from_duration(interval);
         let _reassert_token: RegistrationToken =

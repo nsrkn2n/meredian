@@ -597,7 +597,13 @@ fn a_full_applied_map_does_not_survive_a_manager_reset() {
 // 4. Source-shape witnesses — the backstop's COST, which no behavioural test can observe
 // ---------------------------------------------------------------------------
 
-/// 🔴 **RESILIENCE-2's COST BOUNDARY: ONE TIMER, ONE CHANNEL, NO INTERIOR MUTABILITY.**
+/// 🔴 **RESILIENCE-2's COST BOUNDARY: TIMERS, ONE CHANNEL, NO INTERIOR MUTABILITY.**
+///
+/// ⚠️ **THE TIMER COUNT IS 2, AND THE SECOND ONE IS THE FADE TICK'S.** The 20 Hz fade tick used
+/// to be a self-re-pinged `Ping`; the self-ping made the eventfd permanently readable and turned
+/// every dispatch into an immediate return — a hot loop, not a cadence — so it is now a `Timer`
+/// like this one. The count pins both constructions; a third timer would still be a second cadence
+/// for one job.
 ///
 /// Every assertion above could stay green while the backstop was reimplemented as a second
 /// `calloop` channel — which is exactly the shape `tests/location_thread.rs` exists to forbid and
@@ -627,9 +633,19 @@ fn the_reassert_backstop_costs_no_second_channel_and_no_lock() {
     );
     assert_eq!(
         executable.matches(&timer_ctor).count(),
+        2,
+        "and there are exactly TWO timer constructions — the fade tick and the re-assert \
+         backstop, one cadence each. A third would be a second cadence for one job"
+    );
+    // 🔴 AND EXACTLY ONE `Ping` REMAINS: THE TRANSITION'S ONE-SHOT. The fade tick's old source
+    // was a `Ping` re-pinged by its own callback; a second construction would be that hot loop
+    // returning (or a second wakeup path for one cadence).
+    let ping_ctor = format!("make_{}()", "ping");
+    assert_eq!(
+        executable.matches(&ping_ctor).count(),
         1,
-        "and there is exactly ONE re-assert timer construction — a second one would be a second \
-         cadence for one job"
+        "the transition's one-shot must be the ONLY `Ping` construction — the periodic sources \
+         are `Timer`s, and a self-re-pinged `Ping` is the fade-tick hot loop this fix removed"
     );
 
     // 🔴 PLANTED POSITIVES, against SYNTHETIC strings. A counter that can only ever report `1`
@@ -649,6 +665,12 @@ fn the_reassert_backstop_costs_no_second_channel_and_no_lock() {
             .count(),
         2,
         "🔴 PLANTED POSITIVE: the timer counter must report 2 on a doubled string"
+    );
+    let synthetic_ping = format!("let _a = {ping_ctor};\nlet _b = {ping_ctor};");
+    assert_eq!(
+        strip_comments(&synthetic_ping).matches(&ping_ctor).count(),
+        2,
+        "🔴 PLANTED POSITIVE: the ping counter must report 2 on a doubled string"
     );
     // …and the stripper itself, planted: a doubled needle in a COMMENT must read as zero, which is
     // what makes the count above meaningful rather than merely smaller.
@@ -727,15 +749,29 @@ fn the_reassert_timer_re_arms_itself_rather_than_firing_once() {
 
     assert_eq!(
         executable.matches(&rearm).count(),
+        2,
+        "BOTH periodic timers must return ToDuration — the fade tick and the re-assert backstop. \
+         A Timer that returned Drop would fire exactly once and never again, which is a backstop \
+         that works beautifully until the first hour is over"
+    );
+    // ⚠️ AND EACH TIMER RE-ARMS WITH ITS OWN PERIOD. Counting only the action would accept a fade
+    // tick that re-armed for the re-assert interval, so the two arguments are pinned separately.
+    let fade_rearm = format!("{rearm}({})", "FADE_TICK_PERIOD");
+    let reassert_rearm = format!("{rearm}({})", "interval");
+    assert_eq!(
+        executable.matches(&fade_rearm).count(),
         1,
-        "the timer callback must return ToDuration exactly once — a Timer that returned Drop \
-         would fire exactly once and never again, which is a backstop that works beautifully \
-         until the first hour is over"
+        "the fade tick must re-arm for FADE_TICK_PERIOD — the 20 Hz cadence"
+    );
+    assert_eq!(
+        executable.matches(&reassert_rearm).count(),
+        1,
+        "and the re-assert must re-arm for its configured interval"
     );
     assert_eq!(
         executable.matches(&drop).count(),
         0,
-        "🔴 and it must never return Drop: dropping the timer is a one-shot, not a backstop"
+        "🔴 and neither must return Drop: dropping a timer is a one-shot, not a periodic source"
     );
 
     // 🔴 PLANTED POSITIVE. A needle that cannot be found cannot fail either — this proves the

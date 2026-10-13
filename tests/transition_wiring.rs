@@ -9,8 +9,10 @@
 //! [`meredian::daemon::handle_core_msg`] — with no compositor and no wall clock. Every wakeup is
 //! observed through `dispatch(Some(Duration::ZERO))`; nothing here waits on anything.
 //!
-//! What is NOT proven here: nothing on-pixel, no live compositor, no real suspend, no 20 Hz
-//! cadence. The live halves stay in `.planning/gsd-autonomous-needs-human.md`.
+//! What is NOT proven here: nothing on-pixel, no live compositor, no real suspend, and no
+//! sustained 20 Hz over hours. The fade tick's `Timer` MECHANICS are proven in section 5 — not
+//! readable before its period, fires once the period elapses — while the live halves stay in
+//! `.planning/gsd-autonomous-needs-human.md`.
 //!
 //! # ⚠️ THE CHANNEL CONSTRUCTOR IS SPELLED THROUGH AN ALIAS, DELIBERATELY
 //!
@@ -547,5 +549,62 @@ fn exactly_one_deadline_is_live_across_a_rearm() {
         second_token, first_token,
         "the OLD source was removed (its token is gone) and a fresh one inserted — exactly one \
          live deadline across the re-arm"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. The fade tick is a real Timer — the self-ping hot loop's inverse signature
+// ---------------------------------------------------------------------------
+
+/// 🔴 **A `Timer` IS NOT READABLE UNTIL ITS PERIOD ELAPSES — WHICH IS EXACTLY WHAT THE OLD
+/// SELF-PINGED `Ping` WAS NOT.**
+///
+/// The fade source used to be a `Ping` whose callback's FIRST statement was `ping.ping()`, so the
+/// eventfd was permanently readable: `dispatch(Some(FADE_TICK_PERIOD))` returned immediately every
+/// iteration and the "20 Hz" was an unbounded hot loop (measured on the live daemon at ~100% of a
+/// core from t = 0). This test measures the two halves of the replacement's signature on a real
+/// `EventLoop`, through the PRODUCTION seam [`daemon::arm_fade_tick`] — whose return type is
+/// itself a witness: if it went back to `(Ping, PingSource)`, this file would not compile.
+#[test]
+fn the_fade_tick_timer_is_not_readable_until_its_period_elapses() {
+    let mut event_loop: EventLoop<AppState> =
+        EventLoop::try_new().expect("an event loop over AppState");
+    let handle = event_loop.handle();
+    let fires = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&fires);
+    let timer = daemon::arm_fade_tick();
+    let _token = handle
+        .insert_source(timer, move |_, _, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            calloop::timer::TimeoutAction::ToDuration(daemon::FADE_TICK_PERIOD)
+        })
+        .expect("the fade timer is insertable");
+    let mut state = new_state();
+
+    // 🔴 THE DEFECT'S OWN SIGNATURE, ASSERTED THE OTHER WAY ROUND. With a self-re-pinged `Ping`,
+    // a zero-timeout dispatch fires the source IMMEDIATELY — and every dispatch after it. A
+    // `Timer` cannot fire before its period: nothing is readable yet.
+    event_loop
+        .dispatch(Some(StdDuration::ZERO), &mut state)
+        .expect("a zero-timeout dispatch cannot fail");
+    assert_eq!(
+        fires.load(Ordering::SeqCst),
+        0,
+        "a `Timer` must NOT fire on a zero-timeout dispatch — firing here is exactly the \
+         self-ping hot loop this fix removed"
+    );
+
+    // 🔴 THE POSITIVE CONTROL, AND IT IS NOT OPTIONAL: a source that never fires would satisfy the
+    // assertion above while proving nothing. Wait out the period (with slack) and it must fire.
+    let deadline = std::time::Instant::now() + daemon::FADE_TICK_PERIOD * 3;
+    while std::time::Instant::now() < deadline && fires.load(Ordering::SeqCst) == 0 {
+        event_loop
+            .dispatch(Some(daemon::FADE_TICK_PERIOD), &mut state)
+            .expect("a timed dispatch cannot fail");
+    }
+    assert!(
+        fires.load(Ordering::SeqCst) >= 1,
+        "the timer must actually fire after `FADE_TICK_PERIOD` — otherwise the zero above is \
+         measuring an inert source rather than a correct cadence"
     );
 }

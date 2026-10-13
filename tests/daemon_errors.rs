@@ -306,10 +306,10 @@ fn the_err_arm_is_wired_at_both_call_sites() {
 
     // The fade-tick callback's slice, from its `insert_source` to its tail marker.
     let fade_at = raw
-        .find("insert_source(fade_source")
+        .find("insert_source(fade_timer")
         .expect("the fade-tick callback is in the source");
     let fade_end = raw
-        .find("// `PingSource`'s `Ret` is `()`.")
+        .find("// Re-arm for the NEXT period from NOW")
         .expect("the callback's tail marker");
     assert!(fade_at < fade_end);
     let fade_cb = strip_comments(&raw[fade_at..fade_end]);

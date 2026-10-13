@@ -354,10 +354,10 @@ fn the_production_callback_calls_the_recheck() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"));
 
     let callback_at = src
-        .find("insert_source(fade_source")
+        .find("insert_source(fade_timer")
         .expect("the fade-tick callback is in the source");
     let callback_end = src
-        .find("// `PingSource`'s `Ret` is `()`.")
+        .find("// Re-arm for the NEXT period from NOW")
         .expect("the callback's own tail marker");
     assert!(callback_at < callback_end);
     let callback = &src[callback_at..callback_end];
