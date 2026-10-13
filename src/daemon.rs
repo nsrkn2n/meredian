@@ -2226,33 +2226,23 @@ pub const REPLY_TIMEOUT: StdDuration = StdDuration::from_millis(250);
 /// ## 🔴 THE DEADLINE IS NOT HANDED TO THE PING, AND IT CANNOT BE
 ///
 /// A `Ping` is an eventfd, not a timer: it has no notion of an instant, so there is nothing to
-/// hand a delay TO. The armed instant is therefore kept by the CALLER —
-/// [`AppState::transition_armed`] holds the deadline and its generation — and the loop's 20 Hz
-/// fade tick compares that deadline against its own sample and re-pings when it has passed. That
-/// is the recorded mechanism, and it is why a missed deadline fires on the next tick rather than
-/// being silently dropped.
+/// hand a deadline — or a delay — TO. The armed instant is therefore kept by the CALLER:
+/// [`AppState::transition_armed`] holds the deadline and its generation, and the loop's 20 Hz
+/// fade tick compares that deadline against the sample it already read and re-pings when it has
+/// passed. A missed deadline fires on the next tick rather than being silently dropped, and the
+/// comparison is made in SAMPLES — the same one-clock-read discipline the rest of this file
+/// keeps.
 ///
-/// `at` is still USED here for the one decision this function can make with it: a deadline that
-/// has ALREADY passed is pinged now, so the source's first dispatch delivers it rather than
-/// waiting for the tick that would notice. (The call site's own comparison covers this too, and
-/// the ping is idempotent — an eventfd coalesces repeated writes into one readable event.)
+/// ⚠️ **`at` IS DELIBERATELY NOT USED HERE, AND THAT IS THE MECHANISM RATHER THAN AN OMISSION.**
+/// A delay computed in this function would come from the REAL clock, while the loop works in
+/// samples — so the two could disagree, and a caller could not honour the value. (Measured: an
+/// early draft pinged immediately when the deadline had passed, and every offline fixture whose
+/// instants predate the host's wall clock fired on the first dispatch. The sample-based
+/// comparison in [`apply_transition_timer`] is what makes the tests independent of today's date.)
+/// The parameter stays because the caller arms FOR an instant and the call site should say so.
 pub fn arm_transition(at: DateTime<Utc>) -> Result<(Ping, PingSource), std::io::Error> {
-    let (ping, source) = make_ping()?;
-    // Absolute deadline -> "has it already passed". A deadline already in the past fires on the
-    // next dispatch, which is what a missed transition should do rather than being silently
-    // dropped.
-    //
-    // ⚠️ The clock goes through `now_utc()`, so the raw read appears ONCE in this file. Measured:
-    // with the read spelled out here the count was 2, and a test asserts exactly 1 — which then
-    // failed on THIS COMMENT until it was reworded. That is the trap one level up from the usual:
-    // not only the code, but the sentence explaining the code.
-    let delay = (at - now_utc())
-        .to_std()
-        .unwrap_or(StdDuration::from_millis(0));
-    if delay.is_zero() {
-        ping.ping();
-    }
-    Ok((ping, source))
+    let _ = at;
+    make_ping()
 }
 
 /// (Re)arm the outer-owned 20 Hz fade tick. DISTINCT from [`arm_transition`] BY DESIGN.
