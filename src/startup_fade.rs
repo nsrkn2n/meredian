@@ -540,7 +540,16 @@ mod tests {
     /// |---|---|---|
     /// | `Startup` at 22:15Z, mono `Some(0ms)` | `Idle` | `OffsetChanged`, `ScheduleRecomputed{Startup}` |
     /// | back-dated `TransitionTimerFired` at 22:00Z, mono `Some(0ms)` | `FadingIn`, `progress = 0` | `WakeSkewDetected { wall_minus_mono: −900s }` |
-    /// | truthful `FadeTick` at 22:15Z, mono `Some(0ms)` | **`Idle`, `progress = 0`, `current[4] = 1.0`** | `WakeSkewDetected { +900s }`, `ScheduleRecomputed{WakeSkew}` |
+    /// | truthful `FadeTick` at 22:15Z, mono `Some(0ms)` | **`Night`, `progress = 1.0`, `current = the tint`** | `WakeSkewDetected { +900s }`, `ScheduleRecomputed{WakeSkew}` |
+    ///
+    /// ⚠️ **09-02 CHANGED THE THIRD ROW'S DIRECTION, AND THE CHANGE IS THE FIX.** `snap_after_discontinuity`
+    /// re-snaps to the phase the schedule says at the tick's instant, and since 09-02 the manual phase is
+    /// DERIVED from the wall-clock rules: 18:15 local is inside the 18:00→06:00 Night half, so the snap
+    /// is to the TINT, not to identity. Before 09-02 the stored phase at that instant was the inverted
+    /// `Day` (the seed/flip pair, measured in 09-02's context block), which is why the row used to read
+    /// `Idle` / `current[4] = 1.0` — the assertion below was pinning the INVERSION, not the correct
+    /// direction. The property this test exists for is untouched: the back-dated fade is still gone one
+    /// truthful tick later, and the `WakeSkewDetected` notices are still what removes it.
     ///
     /// ⚠️ **PLAN CORRECTION — plan 03-02's recipe for this test is WRONG, in the direction that
     /// makes the disproof FAIL.** It prescribes `monotonic_elapsed: None` on the synthetic sample and
@@ -598,13 +607,21 @@ mod tests {
         let snap = engine.snapshot();
         assert_eq!(
             snap.fade,
-            FadeState::Idle,
+            FadeState::Night,
             "the back-dated fade survived a truthful tick WITH a monotonic source, so the shadow \
              would not have been needed in the shipped daemon"
         );
         assert_eq!(
-            snap.current.c[4], 1.0,
-            "the re-snap must be to IDENTITY, not to something else"
+            snap.current, snap.target,
+            "the re-snap lands on the phase the schedule DERIVES at this instant: 18:15 local is \
+             Night, so the TINT (09-02). The old assertion pinned IDENTITY, which was the inverted \
+             phase, not the correct direction"
+        );
+        assert_ne!(
+            snap.current,
+            Mat3::IDENTITY,
+            "and in particular the re-snap is NOT identity — this is the contrast that makes the \
+             row above a claim about the DIRECTION rather than about a snap having happened"
         );
         assert!(
             after
@@ -691,12 +708,20 @@ mod tests {
         // arithmetic. For `now`'s local date `D` the candidates are `D` and `D−1`; the later of the
         // two candidate boundaries (`D−1`'s) is at or before ANY `now` whose local date is `D`,
         // because a local date starts at `D 00:00 local` and `(D−1)`'s boundary is inside the
-        // previous 24 h. So `best` is never `None` for a Manual schedule. Every such `now` yields
-        // `CrossesLocalDate` instead — 16:00 local on 2026-10-05 measures as
-        // `CrossesLocalDate { anchor_date: 2026-10-04, now_date: 2026-10-05 }`.
-        let before_tonight = utc_at(2026, 10, 5, 20, 0, 0); // 16:00 local
-        let before_snap = startup_snapshot(off, before_tonight);
-        match shadow_anchor(&before_snap, before_tonight, fade_duration()) {
+        // previous 24 h. So `best` is never `None` for a Manual schedule.
+        //
+        // ⚠️ **09-02 RE-FIXTURED THIS ROW, AND THE OLD INSTANT IS THE MEASUREMENT.** It used
+        // 16:00 local, which measured as `CrossesLocalDate` only because the pre-09-02 manual phase
+        // was INVERTED (`Night` at 16:00, so `boundary_for` named `on` and yesterday's 18:00 won).
+        // Since 09-02 the phase is derived from the wall-clock rules: 16:00 is `Day`, `boundary_for`
+        // names `off` (06:00), and the completion guard answers `NotInAFade` on the SAME local date
+        // — correctly. `CrossesLocalDate` is now reachable where it genuinely holds: in the
+        // [00:00, `off`) stretch of the Night half, whose `on` boundary is YESTERDAY's — 05:00
+        // local on 2026-10-06 measures as
+        // `CrossesLocalDate { anchor_date: 2026-10-05, now_date: 2026-10-06 }`.
+        let before_dawn = utc_at(2026, 10, 6, 9, 0, 0); // 05:00 local on 10-06
+        let before_snap = startup_snapshot(off, before_dawn);
+        match shadow_anchor(&before_snap, before_dawn, fade_duration()) {
             Err(ReconstructError::CrossesLocalDate {
                 anchor_date,
                 now_date,
@@ -706,7 +731,7 @@ mod tests {
             other => panic!("expected CrossesLocalDate, got {other:?}"),
         }
         assert!(
-            reconstruct(&before_snap, before_tonight, fade_duration()).is_none(),
+            reconstruct(&before_snap, before_dawn, fade_duration()).is_none(),
             "a boundary on another local date must yield no shadow, not a guess"
         );
 
@@ -813,22 +838,29 @@ mod tests {
     /// snapshot this module can be handed, and any test asserting the distinction is unfailable.
     ///
     /// What IS reachable, and what this test therefore pins, is the *effect* of reading the stored
-    /// field: `Schedule::advance` FLIPS it, and the flip changes which boundary is the governing one.
-    /// A `boundary_for` hardcoded to `on` fails the Day row; one hardcoded to `off` fails the Night
-    /// row. Those are the mutations with teeth, and both go red here.
+    /// field: a NIGHT instant and a DAY instant name DIFFERENT boundaries. A `boundary_for` hardcoded
+    /// to `on` fails the Day row; one hardcoded to `off` fails the Night row. Those are the mutations
+    /// with teeth, and both go red here.
+    ///
+    /// ⚠️ **09-02 RE-FIXTURED THE DAY ROW, AND THE REASON IS MEASURED.** This row used to reach `Day`
+    /// by FIRING the transition at the anchor: `Schedule::advance` flipped `Night → Day` and nothing
+    /// put it back. Since 09-02 `resolve_next`'s Manual arm DERIVES the phase from the wall-clock
+    /// rules and overwrites `advance`'s flip on the same call — at 18:00 local (the `on` boundary) the
+    /// derived phase is `Night`, which is exactly what the derivation is for — so the fire no longer
+    /// produces a `Day` snapshot at all. The Day row is now a bare `Startup` at 12:00 local, which
+    /// derives `Day` directly. The fire-flip's disappearance is the corrected semantics, not a gap: a
+    /// boundary instant is IN the half it starts.
     #[test]
     fn startup_fade_reads_the_stored_phase_not_the_computed_one() {
         let off = offset();
-        let anchor = anchor_utc();
 
-        // A fresh engine has NOT advanced: `Schedule::unresolved()` starts at `Night`, and `Startup`
-        // recomputes without flipping. So the stored phase is `Night` ⇒ the governing boundary is
-        // `on` (18:00), NOT `off`.
+        // A `Startup` at 18:15 local (22:15Z) DERIVES `Night` from the wall-clock rules — 18:15 is
+        // inside the 18:00→06:00 Night half — so the governing boundary is `on` (18:00), NOT `off`.
         let night_snap = startup_snapshot(off, now_utc());
         assert_eq!(
             night_snap.schedule.phase,
             Phase::Night,
-            "a Manual schedule starts STORED at Night and `Startup` does not flip it"
+            "18:15 local is inside the Night half, and 09-02 derives that at `Startup`"
         );
         assert_eq!(
             boundary_for(&night_snap),
@@ -841,33 +873,25 @@ mod tests {
             "Night must NOT read the `off` boundary"
         );
 
-        // After a REAL transition, `Schedule::advance` has flipped the stored phase to `Day` — and the
-        // governing boundary becomes `off` (06:00). This is the half that proves the field is READ.
-        let mut fired = Engine::new(core_config());
-        fired.handle(Input::Startup(TimeSample {
-            utc_now: anchor,
-            offset: off,
-            monotonic_elapsed: None,
-        }));
-        let fired_gen = fired.snapshot().schedule.generation;
-        fired.handle(Input::TransitionTimerFired {
-            generation: fired_gen,
-            observed: TimeSample {
-                utc_now: anchor,
-                offset: off,
-                monotonic_elapsed: Some(Duration::milliseconds(0)),
-            },
-        });
-        let day_snap = fired.snapshot();
+        // The Day row: a bare `Startup` at 12:00 local (16:00Z) derives `Day`, and the governing
+        // boundary is `off` (06:00) — the one that ENDS the Day half. This is the half that proves
+        // the field is READ.
+        let day_at = utc_at(2026, 10, 5, 16, 0, 0); // 12:00 local
+        let day_snap = startup_snapshot(off, day_at);
         assert_eq!(
             day_snap.schedule.phase,
             Phase::Day,
-            "`Schedule::advance` FLIPS the stored phase, so a fired schedule is STORED at Day"
+            "12:00 local is inside the Day half, and 09-02 derives that at `Startup`"
         );
         assert_eq!(
             boundary_for(&day_snap),
             Some(NaiveTime::from_hms_opt(6, 0, 0).expect("06:00")),
             "Day must read the `off` boundary — a `boundary_for` hardcoded to `on` fails here"
+        );
+        assert_ne!(
+            boundary_for(&day_snap),
+            Some(NaiveTime::from_hms_opt(18, 0, 0).expect("18:00")),
+            "Day must NOT read the `on` boundary"
         );
 
         // The measured fact that retires plan 03-02's M15, asserted rather than left in a comment:

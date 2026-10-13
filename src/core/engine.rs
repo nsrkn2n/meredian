@@ -168,6 +168,20 @@ pub struct Frame {
 //     OffForNow   Mat3::IDENTITY         STAYS armed
 //     Disabled    Mat3::IDENTITY         SUPPRESSED (`out_timer = None`)
 //
+// ⚠️ **09-02 — THE `None` ROW'S TARGET IS PHASE-DEPENDENT, AND ONLY FOR THE SCHEDULE'S
+// OWN TRANSITION.** `Input::OverrideChanged`'s `None => tint_target` above is the OVERRIDE
+// path: a user pressing "on" asked for the tint now, at whatever phase. But the
+// schedule's own transition (`TransitionTimerFired`) is what the SCHEDULE decided, so it
+// consults the phase, and the recorded table there is
+//
+//     (None, Night) => tint_target       (the `on`/set side: warm)
+//     else          => Mat3::IDENTITY    (the `off`/rise side: cools)
+//
+// — a scheduled `off` boundary must COOL the screen, and before 09-02 that arm faded
+// toward the tint unconditionally, so it never did. `AppState::desired_matrix` mirrors
+// the phase-aware form, which is what makes `desired` and the engine's fade direction
+// agree.
+//
 // Both non-`None` states fade toward identity; they differ in EXACTLY ONE engine output.
 // `OffForNow` means "stop the effect, but the schedule still speaks at the next
 // transition" — CONTROL-5's "resume the schedule at the next transition". `Disabled`
@@ -713,15 +727,35 @@ impl Engine {
                     // `observed.offset`.
                     self.schedule.advance(observed.utc_now, observed.offset);
                     self.drain_schedule_notices();
-                    // `fade.begin` FOLLOWS `schedule.advance`, never the reverse:
-                    // `advance` may have changed which phase we are in, and the fade must
-                    // anchor at the instant that is actually current. Reversing them
-                    // anchors a fade at the pre-advance phase.
-                    self.fade.begin(
-                        self.tint_target,
-                        observed.utc_now,
-                        self.config.fade.duration(),
-                    );
+                    // 🔴 **09-02 / audit F2 — THE TARGET IS CHOSEN BY PHASE, NOT FIXED.**
+                    // Until this plan the arm always faded toward `self.tint_target`, so a
+                    // scheduled `off` boundary never cooled the screen and `desired`
+                    // (which mirrors this table through `(override_state, phase)`) read
+                    // warm all day.
+                    //
+                    // `phase_at` is read EXACTLY as `snap_after_discontinuity` reads it:
+                    // the phase TRUE AT the observed instant, never the phase a stale
+                    // deadline would have implied. For a Manual rule that is the stored
+                    // phase `resolve_next` just derived from the wall-clock rules; for an
+                    // Auto one it is today's solar window's half-open answer.
+                    //
+                    // The table is `Input::OverrideChanged`'s, one dimension wider:
+                    //
+                    //     (None, Night)             -> tint_target
+                    //     (None, Day)               -> Mat3::IDENTITY   (the `off`/rise side)
+                    //     (OffForNow | Disabled, _) -> Mat3::IDENTITY   (unchanged)
+                    //
+                    // `fade.begin` FOLLOWS `schedule.advance`, never the reverse: `advance`
+                    // may have changed which phase we are in, and the fade must anchor at
+                    // the instant that is actually current. Reading the phase BEFORE the
+                    // advance would pick the half the boundary just LEFT.
+                    let night = self.schedule.phase_at(observed.utc_now) == Phase::Night;
+                    let target = match (self.override_state, night) {
+                        (Override::None, true) => self.tint_target,
+                        _ => Mat3::IDENTITY,
+                    };
+                    self.fade
+                        .begin(target, observed.utc_now, self.config.fade.duration());
                     out_timer = self.schedule.transition();
                     out_frame = Some(self.snap_frame(observed.utc_now));
                 } else {
@@ -829,6 +863,12 @@ impl Engine {
                 //     None       -> tint_target          arm normally
                 //     OffForNow  -> Mat3::IDENTITY       arm normally  (resumes)
                 //     Disabled   -> Mat3::IDENTITY       SUPPRESSED
+                //
+                // ⚠️ THIS TABLE IS THE OVERRIDE PATH'S, and its `None` row is deliberately
+                // NOT phase-dependent: a user pressing "on" asked for the tint NOW. The
+                // SCHEDULE's own transition (`TransitionTimerFired`) IS phase-aware —
+                // `(None, Night) => tint_target`, else identity; see the `Override` doc
+                // block for the composite.
                 //
                 // ⚠️ `Override::enabled()` is TRUE for `OffForNow`, so `enabled()` may
                 // NOT be used to pick the target — that is exactly the boolean-fold
@@ -1112,6 +1152,35 @@ mod integration_tests {
         })
     }
 
+    /// London, the mid-latitude site `schedule_tests` uses (`51.5074, -0.1278`).
+    fn london() -> Location {
+        Location {
+            lat: 51.5074,
+            lon: -0.1278,
+        }
+    }
+
+    /// 🔴 **09-02 — GIVE THE FIXTURE A PHASE THE TARGET TABLE CAN READ.**
+    ///
+    /// Before 09-02 the `TransitionTimerFired` arm faded toward `tint_target`
+    /// UNCONDITIONALLY, so a location-less `Auto` engine could be "fired" with no
+    /// schedule behind it and still produce a fade toward the tint. The arm is now
+    /// phase-dependent, and an `Auto` schedule with no location has NOTHING to derive a
+    /// phase from: `Schedule::advance`'s flip leaves it `Day` and the table correctly
+    /// refuses the tint — which is the F2 fix working, not a fixture bug.
+    ///
+    /// Seeding London at `base` (2025-01-01T00:00:00Z, before the 08:06Z sunrise, so
+    /// `Night`) gives the fixture a real phase and a real armed deadline, so `arm` still
+    /// means "a transition starts the fade toward the tint". The tests that call this
+    /// keep their own properties unchanged: curve, retarget continuity, clamp
+    /// arithmetic, irregular-clock equality, the terminal matrix, and night arrival.
+    fn seed_night(engine: &mut Engine, base: DateTime<Utc>) {
+        engine.handle(Input::LocationAccepted {
+            location: london(),
+            observed: testkit::sample(base, Duration::zero()),
+        });
+    }
+
     // ------------------------------------------------------------ CORE-6/7/8 --
 
     #[test]
@@ -1119,6 +1188,7 @@ mod integration_tests {
         let base = testkit::base();
         let mut engine = Engine::new(test_config());
         startup(&mut engine, base);
+        seed_night(&mut engine, base);
         arm(&mut engine, base);
 
         let mut last = None;
@@ -1175,6 +1245,7 @@ mod integration_tests {
             let base = testkit::base();
             let mut e = Engine::new(test_config());
             startup(&mut e, base);
+            seed_night(&mut e, base);
             arm(&mut e, base);
 
             let mut frames: BTreeMap<i64, Mat3> = BTreeMap::new();
@@ -1253,6 +1324,7 @@ mod integration_tests {
         let base = testkit::base();
         let mut engine = Engine::new(test_config());
         startup(&mut engine, base);
+        seed_night(&mut engine, base);
         arm(&mut engine, base);
 
         // Tick to roughly t = 0.4.
@@ -1319,6 +1391,7 @@ mod integration_tests {
         // (a) One toggle only.
         let mut one = Engine::new(test_config());
         startup(&mut one, base);
+        seed_night(&mut one, base);
         arm(&mut one, base);
         let _ = one.handle(Input::FadeTick {
             observed: testkit::sample(base, ten()),
@@ -1328,6 +1401,7 @@ mod integration_tests {
         // (b) Three toggles: t = 0, t = 3 s, t = 3.5 s.
         let mut three = Engine::new(test_config());
         startup(&mut three, base);
+        seed_night(&mut three, base);
         arm(&mut three, base);
         let _ = three.handle(Input::FadeTick {
             observed: testkit::sample(base, TimeDelta::milliseconds(3000)),
@@ -1501,6 +1575,7 @@ mod integration_tests {
             "CORE-7's floor must be ANNOUNCED; got {:?}",
             out.notices
         );
+        seed_night(&mut engine, base);
         arm(&mut engine, base);
 
         // At 3 s the ramp must be at 3/10, NOT at 1.0. A `1.0` here would mean the
@@ -1551,6 +1626,7 @@ mod integration_tests {
             let base = testkit::base();
             let mut e = Engine::new(config(4500.0, 10, curve));
             startup(&mut e, base);
+            seed_night(&mut e, base);
             arm(&mut e, base);
             let _ = e.handle(Input::FadeTick {
                 observed: testkit::sample(base, TimeDelta::milliseconds(2500)),

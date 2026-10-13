@@ -41,6 +41,7 @@ use meredian::adapters::fake::FakeBackend;
 use meredian::backend::CtmBackend;
 use meredian::control::{Override, Verb};
 use meredian::core::engine::{Engine, Frame, Input, TimeSample, TimerGeneration, TransitionTimer};
+use meredian::core::fade::FadeState;
 use meredian::core::mat3::{ColorDomain, Mat3};
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{self, AppState, CoreMsg};
@@ -73,8 +74,12 @@ fn core_config() -> CoreConfig {
     }
 }
 
-/// 2026-10-05 18:00 local at -04:00 — exactly the `on` boundary, so the FIRST armed deadline is
-/// TOMORROW's `on` (a manual rule resolves to a strictly-future instant).
+/// 2026-10-05 18:00 local at -04:00 — exactly the `on` boundary. ⚠️ 09-02: the manual phase is
+/// DERIVED from the wall-clock rules, and the `on` instant is ALREADY Night (half-open, as
+/// `phase_at` is), so the FIRST armed deadline is TOMORROW's `off` (a manual rule resolves to a
+/// strictly-future instant). Before 09-02 the seeded `Night` phase made the same instant arm
+/// tomorrow's `on` instead — the first deadline this file sees is a different boundary now, which
+/// is why the tests here read the deadline from the engine rather than pinning an instant.
 fn anchor_utc() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
         .single()
@@ -405,9 +410,28 @@ fn a_real_transition_ends_off_for_now_and_the_state_matches_the_engine() {
         "a REAL transition ends the ephemeral OffForNow override — the schedule resumes"
     );
     let after = state.engine.snapshot();
-    assert_ne!(
-        after.schedule.generation, armed_generation,
-        "and the schedule resumed: the transition advanced it"
+    // ⚠️ **09-02 REPAIRED THIS EXPECTATION, AND THE MEASUREMENT IS THE REASON.** It used to read
+    // `assert_ne!(after.schedule.generation, armed_generation, "and the schedule resumed: the
+    // transition advanced it")`. At 18:00 local — the manual `on` boundary — the corrected schedule
+    // (which derives its phase from the wall-clock rules) is ALREADY in the Night half at `Startup`,
+    // so the first armed deadline is tomorrow's `off`, and firing at the `on` instant REPRODUCES it:
+    // the deadline did not move, and judgement call 5 (`Schedule::arm`, pinned by
+    // `recompute_with_the_same_deadline_keeps_the_generation`) says an unmoved deadline KEEPS its
+    // generation. Asserting a bump here would assert against that invariant. What the arm's work IS
+    // observable as is the fade it started: before the fire the fade was `FadingOut` (the `Off`
+    // override retargeted it toward identity at `t = 0`), and the fire re-anchors it toward the tint.
+    assert_eq!(
+        after.fade,
+        FadeState::FadingIn,
+        "and the schedule resumed: the REAL transition started a fade toward the tint at the \
+         boundary instant"
+    );
+    assert!(
+        after
+            .schedule
+            .armed_at_utc
+            .is_some_and(|at| at > anchor_utc()),
+        "and a deadline is still armed, strictly in the future"
     );
     assert_eq!(
         state.generation, after.schedule.generation,

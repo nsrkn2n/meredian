@@ -71,7 +71,7 @@ fn offset() -> FixedOffset {
 }
 
 /// 🔴 2026-10-05T23:00:00Z — **19:00 local**, inside the manual schedule's night window
-/// (`on` 18:00, `off` 06:00), and inside the window MEASURED to read `Phase::Night` after an
+/// (`on` 18:00, `off` 06:00), and inside the window that reads `Phase::Night` after an
 /// `Input::Startup`.
 ///
 /// ⚠️ **19:00 AND NOT 05:00, AND THE REASON IS `SETTLED_NIGHT_UTC`.** The night fade has to be
@@ -81,12 +81,29 @@ fn offset() -> FixedOffset {
 /// settle lands at 19:31, comfortably inside the same window. The chosen instant and the settle
 /// margin are one decision, not two.
 ///
-/// ⚠️ **AND A DIFFERENT INSTANT IS NOT A SIMPLER WAY TO REACH `Phase::Day`.** MEASURED over a
-/// 48-hour hourly sweep: a bare `Input::Startup` reads `Night` at every single one of them, because
-/// the manual schedule SEEDS the phase and does not evaluate it until a transition is delivered.
-/// `desired_follows_the_schedule_phase_and_not_the_configuration` records what does work.
+/// ⚠️ **AND IT IS 19:00 FOR THE SETTLE MARGIN, NOT FOR THE PHASE — 09-02 RE-MEASURED THE OLD
+/// CLAIM HERE.** This file used to record that a 48-hour hourly sweep of bare `Input::Startup`s
+/// read `Night` at every one of them, because the manual schedule SEEDED the phase and did not
+/// evaluate it until a transition was delivered. 09-02 derives the manual phase from the
+/// wall-clock rules on every recompute, so that measurement is OBSOLETE: a bare `Startup` at a
+/// Day instant reads `Day` — see [`day_utc`] and
+/// `desired_follows_the_schedule_phase_and_not_the_configuration`.
 fn night_utc() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 5, 23, 0, 0)
+        .single()
+        .expect("valid UTC instant")
+}
+
+/// 🔴 2026-10-05T16:00:00Z — **12:00 local**, inside the manual schedule's DAY half
+/// (`on` 18:00, `off` 06:00).
+///
+/// ⚠️ **09-02 ADDED THIS INSTANT BECAUSE THE PHASE IS NOW DERIVED.** Before 09-02 a bare
+/// `Input::Startup` seeded `Night` at every hour, so this file had to FIRE a synthetic transition
+/// to reach `Day` (the flip was the only thing that moved the stored phase). Since 09-02 `Startup`
+/// derives the phase from the wall-clock rules, so 12:00 local IS `Day` and the synthetic fire is
+/// gone from the test that needed it.
+fn day_utc() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 5, 16, 0, 0)
         .single()
         .expect("valid UTC instant")
 }
@@ -195,13 +212,15 @@ fn state_targeting(kelvin: f64) -> AppState {
 /// by ticks commits an identity frame and every "the screen is warm" row in this file would be false
 /// for a reason that has nothing to do with the field under test. The three steps are:
 ///
-/// 1. `Input::Startup` — arms the schedule. `snapshot().phase` becomes `Night` at 19:00 local,
-///    MEASURED; the tint target is the warm 3500 K matrix.
+/// 1. `Input::Startup` — arms the schedule. `snapshot().phase` reads `Night` at 19:00 local — since
+///    09-02 DERIVED from the wall-clock rules (18:00→06:00); before 09-02 it was the seeded value,
+///    which happened to be right at this instant. The tint target is the warm 3500 K matrix.
 /// 2. `CoreMsg::SetOverride { verb: On }` — **not** an assignment to `state.override_state`, and not
 ///    `TransitionTimerFired`. The override arm is the one path that calls `Fade::retarget` with the
-///    TINT TARGET, so it is what starts a real fade toward warm. (`TransitionTimerFired` advances
-///    the schedule a whole day here — measured — and lands the state in `Day`, which is the other
-///    half's fixture, not this one's.)
+///    TINT TARGET, so it is what starts a real fade toward warm. (⚠️ 09-02: a `TransitionTimerFired`
+///    at 19:00 would now ALSO re-derive `Night` and the warm target, so it would work here too — the
+///    override verb stays because this file's central claim is the OVERRIDE half, and `apply_verb` is
+///    the path that claim is about.)
 /// 3. One tick past the fade's length, so the fade has RUN OUT and `current` is the warm matrix
 ///    rather than a frame at `t = 0`.
 fn settled_night_state() -> AppState {
@@ -379,33 +398,26 @@ fn desired_and_applied_disagree_mid_fade_out() {
 /// rather than an extra assertion because the two can fail independently — an implementation that
 /// mirrored only `Engine::retarget`'s table would pass the central test and fail this one.
 ///
-/// ⚠️ **THE DAY FIXTURE IS `Startup` PLUS `TransitionTimerFired`, AND THAT IS MEASURED, NOT
-/// GUESSED.** A bare `Input::Startup` reads `Phase::Night` at EVERY hour of a two-day sweep — the
-/// manual schedule seeds the phase and does not evaluate it until a transition is delivered — so
-/// this file's first attempt to reach Day by sampling a different instant got `Night` 48 times out
-/// of 48. Firing the transition the schedule armed is what advances it.
+/// ⚠️ **THE DAY FIXTURE IS A BARE `Startup` AT A DAY INSTANT, AND 09-02 IS WHY IT CAN BE.** This
+/// test used to record a 48-hour hourly sweep in which a bare `Startup` read `Night` at every one of
+/// them — the manual schedule seeded the phase and never evaluated it — and it reached `Day` by
+/// FIRING the transition the schedule had armed. 09-02 derives the manual phase from the wall-clock
+/// rules on every recompute, so a bare `Startup` at 12:00 local DERIVES `Day` and the synthetic fire
+/// is gone; the old sweep measurement is obsolete (see [`night_utc`] and [`day_utc`]). The
+/// assertions are unchanged: phase `Day`, `Snapshot::target` still warm, `desired == "neutral"`.
 #[test]
 fn desired_follows_the_schedule_phase_and_not_the_configuration() {
     use meredian::core::engine::Input;
     let mut state = state_targeting(3500.0);
-    state.engine.handle(Input::Startup(sample(night_utc())));
-    assert_eq!(
-        state.engine.snapshot().phase,
-        meredian::core::phase::Phase::Night,
-        "🔴 the starting premise: the schedule seeds Night"
-    );
-
-    let generation = state.engine.snapshot().schedule.generation;
-    state.engine.handle(Input::TransitionTimerFired {
-        generation,
-        observed: sample(night_utc()),
-    });
-    daemon::tick(&mut state, sample(night_utc()));
+    state.engine.handle(Input::Startup(sample(day_utc())));
+    // The tick is not needed for the claim below (it reads loop state directly); it is kept so this
+    // fixture drives the loop the way the rest of the file does.
+    daemon::tick(&mut state, sample(day_utc()));
 
     assert_eq!(
         state.engine.snapshot().phase,
         meredian::core::phase::Phase::Day,
-        "🔴 the premise: the engine must really be at Day for this row to mean anything"
+        "🔴 the premise: 12:00 local is the Day half, and 09-02 DERIVES it at a bare `Startup`"
     );
     assert_eq!(
         daemon::describe_matrix(&state.engine.snapshot().target),
