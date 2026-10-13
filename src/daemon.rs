@@ -1599,7 +1599,30 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             }
         }
         CoreMsg::Resumed { observed } => {
-            state.engine.handle(Input::Resumed { observed });
+            // 🔴 **CORE-13 / AUDIT F6: THE SNAP MUST REACH THE SCREEN.**
+            //
+            // `Fade::poll` publishes nothing at rest (no anchor), so the engine's snapped frame
+            // has to be committed HERE through the one commit path; the old arm discarded it,
+            // which is why a resume left the stale tint on screen until the next state change.
+            let out = state.engine.handle(Input::Resumed { observed });
+            // A discontinuity invalidates a reconstructed startup window: the engine's snapped
+            // value is the truth now, and the shadow's premise ("we resumed a mid-fade window")
+            // is gone.
+            state.shadow = None;
+            // Sync the generation the same way `tick`'s step 2 does, so a later fired transition
+            // is not misread as stale by `was_current` (which also gates 09-01's off-for-now
+            // clearing).
+            if let Some(timer) = out.transition_timer {
+                state.generation = timer.generation;
+            }
+            if let Some(frame) = out.frame
+                && let Err(e) = commit_all(state, &frame)
+            {
+                eprintln!(
+                    "meredian: the resumed frame could not be committed ({e}); the next \
+                     tick retries"
+                );
+            }
         }
         CoreMsg::OffsetChanged { observed } => {
             state.engine.handle(Input::OffsetChanged { observed });
@@ -1722,14 +1745,83 @@ pub fn now_utc() -> DateTime<Utc> {
     Utc::now()
 }
 
+/// 🔴 **CORE-13: THE PROCESS-WIDE MONOTONIC ORIGIN.**
+///
+/// `OnceLock` is initialised once and read forever: this is **CLOCK PLUMBING**, not daemon state —
+/// it holds no `AppState`, is never written twice, and is not one of the three interior-mutability
+/// constructors this crate counts by name. Every `sample_now` caller (the loop, thread 2, thread 3)
+/// shares the one baseline, which is what makes the reading process-relative and comparable across
+/// the threads that read it.
+static MONOTONIC_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// `std::time::Instant` since the process-wide origin, as a `chrono::Duration`.
+///
+/// The origin is initialised on the first call, so the first sample reads `Some(~0)` — never
+/// `None`. `None` remains the core's "no monotonic source" value (see `TimeSample`'s own doc);
+/// the daemon HAS a source and no longer produces it. The `unwrap_or_default` is the
+/// unrepresentable case only (an elapsed value past `chrono`'s range, ~290,000 years), and it
+/// degrades to `0` rather than panicking a daemon over a clock.
+fn monotonic_elapsed() -> chrono::Duration {
+    let origin = MONOTONIC_ORIGIN.get_or_init(std::time::Instant::now);
+    chrono::Duration::from_std(origin.elapsed()).unwrap_or_default()
+}
+
 /// Read one clock sample. Every tick goes through this, and `tick` itself takes the sample as a
 /// parameter so it never reads a clock at all.
+///
+/// CORE-13: `monotonic_elapsed` is a REAL reading from `std::time::Instant` against the one
+/// process-wide origin — the first sample is `Some(~0)`, not `None`. `None` remains the core's
+/// "no monotonic source" value; the daemon no longer produces it.
 pub fn sample_now(offset: chrono::FixedOffset) -> TimeSample {
     TimeSample {
         utc_now: now_utc(),
         offset,
-        monotonic_elapsed: None,
+        monotonic_elapsed: Some(monotonic_elapsed()),
     }
+}
+
+/// 🔴 **CORE-13's resume shape: the wall clock moved much further than the monotonic clock between
+/// two samples.**
+///
+/// `last` is the engine's previous observation — `Snapshot::last_obs`, the `(utc_now, monotonic)`
+/// pair the core already keeps — and `sample` is the fresh one. The skew is
+/// `(sample.utc_now − prev_utc) − (mono − prev_mono)`: a suspend advances the wall clock while the
+/// monotonic clock stands still, so a resume is a large POSITIVE skew; an NTP step can be either
+/// sign, which is why the comparison is `abs()`.
+///
+/// `false` when either side lacks a monotonic reading — no source means no claim, and claiming a
+/// discontinuity on a machine that cannot know would fire the snap on ordinary jitter. The
+/// threshold is `crate::core::engine::TOLERATED_SKEW`, the SAME constant the engine's own detector
+/// uses, so the two cannot disagree about what a discontinuity is.
+pub fn resume_skew(last: Option<(DateTime<Utc>, chrono::Duration)>, sample: TimeSample) -> bool {
+    let (Some((prev_utc, prev_mono)), Some(mono)) = (last, sample.monotonic_elapsed) else {
+        return false;
+    };
+    let skew = (sample.utc_now - prev_utc) - (mono - prev_mono);
+    skew.num_milliseconds().abs() > crate::core::engine::TOLERATED_SKEW.num_milliseconds()
+}
+
+/// 🔴 **CORE-13's PRODUCER: post `CoreMsg::Resumed` into the ONE existing channel when `sample` is
+/// a resume-shaped jump.**
+///
+/// Reads the engine's own previous observation (`Snapshot::last_obs`), calls [`resume_skew`], and
+/// on `true` sends `CoreMsg::Resumed { observed: sample }`. The sender is a CLONE of the ONE
+/// channel's sender at the production call site — a `ChannelSender` clone is a handle clone, never
+/// a second `calloop::channel::channel()` — and `send` itself takes `&self`, so nothing here needs
+/// to clone again.
+///
+/// `true` means the message was posted. A failed send means the loop is gone, in which case there
+/// is nobody to tell and the daemon is shutting down; the message is not posted and the caller
+/// carries on.
+pub fn post_resume_if_skewed(
+    state: &AppState,
+    sender: &ChannelSender<CoreMsg>,
+    sample: TimeSample,
+) -> bool {
+    if !resume_skew(state.engine.snapshot().last_obs, sample) {
+        return false;
+    }
+    sender.send(CoreMsg::Resumed { observed: sample }).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2546,6 +2638,11 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     //   inserts (and removes) sources: `LoopHandle` is `Clone` with no bound on `Data` (measured,
     //   `loop_logic.rs:84`), so the closure can hold one without `AppState: Clone`.
     let transition_sender = _outward.clone();
+    // 🔴 11-01 / CORE-13: THE RESUME PRODUCER'S SENDER — the same ONE channel, taken at the same
+    // place. `post_resume_if_skewed` posts `CoreMsg::Resumed` into it when the tick's sample is a
+    // resume-shaped jump; a `ChannelSender` clone is a HANDLE clone, so this is never a second
+    // `calloop::channel::channel()`.
+    let resume_sender = _outward.clone();
     let transition_handle = loop_handle.clone();
     let _fade_token: RegistrationToken =
         match loop_handle.insert_source(fade_source, move |_, _, state| {
@@ -2553,13 +2650,23 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
             fade_ping.ping();
             // ONE sample for both consumers, exactly as `tick`'s own doc requires.
             let sample = sample_now(state.engine.snapshot().offset);
-            let _ = tick(state, sample);
-            // 🔴 09-01 / F1: THE SCHEDULE'S TRANSITION IS ARMED AND FIRED HERE. The 20 Hz fade
-            // tick IS the timer CORE-11 describes: a `Ping` cannot carry a deadline, so this
-            // callback compares the armed instant against the sample above and re-pings the
-            // one-shot when it has passed. `apply_transition_timer` is the single writer of the
-            // transition slot; the fired message reaches the engine through the channel source.
-            let _ = apply_transition_timer(state, &transition_handle, &transition_sender, sample);
+            // 🔴 11-01 / CORE-13: THE RESUME CHECK COMES FIRST, AND THE TICK IS SKIPPED WHEN IT
+            // FIRES. ONE snap path, not two: the message's handler snaps and commits, and
+            // skipping this iteration's tick also stops the engine's own FadeTick skew detector
+            // from racing it. An ordinary sample takes the tick exactly as before.
+            if post_resume_if_skewed(state, &resume_sender, sample) {
+                // The handler does the work for this sample; nothing else may run for it.
+            } else {
+                let _ = tick(state, sample);
+                // 🔴 09-01 / F1: THE SCHEDULE'S TRANSITION IS ARMED AND FIRED HERE. The 20 Hz
+                // fade tick IS the timer CORE-11 describes: a `Ping` cannot carry a deadline, so
+                // this callback compares the armed instant against the sample above and re-pings
+                // the one-shot when it has passed. `apply_transition_timer` is the single writer
+                // of the transition slot; the fired message reaches the engine through the
+                // channel source.
+                let _ =
+                    apply_transition_timer(state, &transition_handle, &transition_sender, sample);
+            }
             // `PingSource`'s `Ret` is `()`.
         }) {
             Ok(t) => t,
