@@ -41,10 +41,10 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 
 use calloop::channel as cchan;
-use chrono::{Duration, FixedOffset, NaiveTime};
+use chrono::{DateTime, Duration, FixedOffset, NaiveTime, TimeZone, Utc};
 
 use meredian::adapters::fake::FakeBackend;
-use meredian::core::engine::Engine;
+use meredian::core::engine::{Engine, Input, TimeSample};
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{self, AppState, CoreMsg};
 
@@ -207,6 +207,73 @@ fn serve_on(address: &str) -> Served {
     }
 }
 
+/// The same anchor `tests/control_thread.rs` seeds with: 2026-10-05 22:00 UTC = 18:00 at -04:00.
+fn anchor_utc() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
+        .single()
+        .expect("valid UTC instant")
+}
+
+fn sample_at(utc: DateTime<Utc>) -> TimeSample {
+    TimeSample {
+        utc_now: utc,
+        offset: offset(),
+        monotonic_elapsed: None,
+    }
+}
+
+/// 🔴 **A SERVED PLANE WHOSE LOOP IS SEEDED MID-FADE BEFORE IT PARKS — the live-values
+/// constructor.**
+///
+/// The same shape as [`serve_on`] — the sender still moves into `serve_control_plane_at`, so no
+/// clone can be dropped and leave the plane unregistered — but the loop's `AppState` is driven
+/// into a GENUINE mid-fade state first, exactly as `tests/control_thread.rs`'s `spawn_seeded_loop`
+/// does: `Input::Startup` runs CORE-12's startup trigger, the schedule's OWN armed generation is
+/// delivered through the real `CoreMsg::TransitionFired`, and one `daemon::tick` 5 s into the
+/// 1800 s fade leaves the RAW ramp at `5 / 1800`. The parked loop then answers `status --json`'s
+/// three reads (`OverrideQuery`, `Snapshot`, `StatusExtras`) from that state.
+///
+/// ⚠️ **`serve_on` IS UNCHANGED**, so the existing tests' expectations do not move: they read a
+/// daemon that has done nothing, and their assertions are about exactly that.
+fn serve_on_seeded(address: &str) -> Served {
+    let (tx, rx) = cchan::channel::<CoreMsg>();
+    let loop_thread = std::thread::spawn(move || {
+        let mut state = AppState::new(
+            Engine::new(core_config()),
+            Box::new(FakeBackend::mirrored(&[("DP-1", None)])),
+            Duration::seconds(1800),
+        );
+        // 1. CORE-12's startup trigger: the schedule resolves and arms its first deadline.
+        state.engine.handle(Input::Startup(sample_at(anchor_utc())));
+        // 2. The schedule's OWN armed transition, as the real message. The generation comes
+        //    from the snapshot so it cannot be stale.
+        let generation = state.engine.snapshot().schedule.generation;
+        daemon::handle_core_msg(
+            &mut state,
+            CoreMsg::TransitionFired {
+                generation,
+                observed: sample_at(anchor_utc()),
+            },
+        );
+        // 3. The fade is in flight, anchored at the fire instant; drive it 5 s in.
+        daemon::tick(&mut state, sample_at(anchor_utc() + Duration::seconds(5)));
+        while let Ok(msg) = rx.recv() {
+            daemon::handle_core_msg(&mut state, msg);
+        }
+        state.override_state
+    });
+
+    let connection = daemon::serve_control_plane_at(tx, offset(), address).expect(
+        "🔴 a freshly spawned private bus must be connectable. `None` here means the seam is \\
+                 broken, not that the machine lacks a bus — `PrivateBus` proved one exists.",
+    );
+
+    Served {
+        connection,
+        _loop_thread: loop_thread,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The CLI, as a subprocess
 // ---------------------------------------------------------------------------
@@ -298,6 +365,16 @@ fn json_override(stdout: &[u8]) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("🔴 `.override` must be a human-readable STRING; got {text:?}"))
         .to_string()
+}
+
+/// The WHOLE `status --json` document, parsed — for witnesses that read more than `.override`.
+fn parse_status_json(stdout: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(stdout).to_string();
+    serde_json::from_str(text.trim()).unwrap_or_else(|e| {
+        panic!(
+            "🔴 `status --json` must print ONE valid JSON document; parse error {e}. Got: {text:?}"
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -638,5 +715,123 @@ fn the_live_interface_exposes_exactly_four_methods() {
         vec![".StateChanged"],
         "🔴 exactly one signal — StateChanged — and never a per-tick progress broadcast. \
          Introspection said:\n{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CONTROL-2's live transition numbers — audit F5's second half, end to end
+// ---------------------------------------------------------------------------
+
+/// 🔴 **`status --json` MID-FADE REPORTS THE LOOP'S LIVE VALUES, AND NULLS `next_transition`
+/// UNDER `Disabled` — THE ROADMAP PHASE-10 EXIT GATE'S SECOND HALF, AS A TEST.**
+///
+/// Audit F5 recorded that `t`/`transitioning`/`next_transition` were constants while the daemon
+/// computed two of them and the control layer discarded them. This is the end-to-end witness
+/// that they are now read: the REAL binary is run as a subprocess against a private bus, and the
+/// JSON document is parsed — daemon → D-Bus → CLI → JSON, no layer stood in for.
+///
+/// ⚠️ **`next_transition` IS AN RFC3339 STRING, NOT A NUMBER — measured, not assumed.** The
+/// renderer (`src/control/client.rs`) reads the wire `i64` and maps it through
+/// `DateTime::to_rfc3339`, so "non-null" here means "a parseable timestamp string". (The wire
+/// form is `Optional<i64>`; `None` serialises as the integer `0`, which the client filters to
+/// JSON `null` — that is why the Disabled half below reads `null` rather than a zero.)
+#[test]
+fn status_json_mid_fade_reports_live_values() {
+    let Some(bus) = private_bus("status_json_mid_fade_reports_live_values") else {
+        return;
+    };
+    let _served = serve_on_seeded(&bus.address);
+
+    // ---- HALF 1: MID-FADE. The three keys are the loop's, not constants. ----
+    let status = cli(&bus.address, &["status", "--json"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "🔴 `status --json` against a live daemon must exit 0. stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let parsed = parse_status_json(&status.stdout);
+
+    let t = parsed["t"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("🔴 `.t` must be a JSON number; got {:?}", parsed["t"]));
+    assert!(
+        t > 0.0 && t < 1.0,
+        "🔴 the loop holds a fade 5 s into an 1800 s ramp, so `t` must be strictly between 0 and \
+         1. A constant `0.0` here is audit F5's lie about the fade. Got t = {t}"
+    );
+    assert!(
+        (t - 5.0 / 1800.0).abs() < 1e-9,
+        "🔴 `t` must be the RAW `(now - anchor) / duration` ramp — 5/1800 after 5 s of the 1800 s \
+         fixture fade. Got t = {t}"
+    );
+    assert_eq!(
+        parsed["transitioning"],
+        serde_json::Value::Bool(true),
+        "🔴 0 < t < 1 IS a transition in flight; `transitioning` must say so. Document: {parsed}"
+    );
+    let next = parsed["next_transition"].as_str().unwrap_or_else(|| {
+        panic!(
+            "🔴 the schedule is armed mid-fade, so `next_transition` must be a non-null RFC3339 \
+             timestamp string. Got {:?}",
+            parsed["next_transition"]
+        )
+    });
+    chrono::DateTime::parse_from_rfc3339(next).unwrap_or_else(|e| {
+        panic!("🔴 `next_transition` must be a parseable RFC3339 instant; got {next:?} ({e})")
+    });
+
+    // ---- HALF 2: DISABLED. `toggle` from a clean state is the standing disable. ----
+    let toggle = cli(&bus.address, &["toggle"]);
+    assert_eq!(
+        toggle.status.code(),
+        Some(0),
+        "🔴 `meredian toggle` against a live daemon must exit 0 (it succeeded; it just landed on \
+         Disabled). stderr: {}",
+        String::from_utf8_lossy(&toggle.stderr)
+    );
+
+    let status = cli(&bus.address, &["status", "--json"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "🔴 `status --json` must still exit 0 after the disable. stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let parsed = parse_status_json(&status.stdout);
+    assert_eq!(
+        parsed["override"].as_str(),
+        Some("disabled"),
+        "🔴 `toggle` from a clean state must reach Disabled (CONTROL-5's table), or this half is \
+         measuring something else. Document: {parsed}"
+    );
+    assert!(
+        parsed["next_transition"].is_null(),
+        "🔴 `Disabled` SUPPRESSES the timer — the engine keeps the schedule's resolved intent but \
+         declines to arm it — so a deadline the daemon will never fire must NOT be reported as \
+         one. Got {:?}",
+        parsed["next_transition"]
+    );
+    let t_after = parsed["t"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("🔴 `.t` must stay a JSON number; got {:?}", parsed["t"]));
+    let transitioning_after = parsed["transitioning"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("🔴 `.transitioning` must stay a JSON bool; got {parsed}"));
+    assert!(
+        (0.0..=1.0).contains(&t_after),
+        "🔴 `t` must remain an honest ramp value under Disabled; got {t_after}"
+    );
+    assert_eq!(
+        transitioning_after,
+        t_after > 0.0 && t_after < 1.0,
+        "🔴 the `transitioning` derivation must survive the disable — it is a property of the \
+         ramp, not of the override. Got t = {t_after}, transitioning = {transitioning_after}"
+    );
+    assert_eq!(
+        t_after, 0.0,
+        "🔴 measured: the disable RETARGETS the fade toward identity and re-anchors at the \
+         SetEnabled instant, and no tick has advanced the loop since — so the honest raw ramp is \
+         exactly 0.0. A fabricated nonzero here would report a fade nobody is driving"
     );
 }

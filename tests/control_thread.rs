@@ -41,7 +41,7 @@ use calloop::channel::{self as cchan, Sender as ChannelSender};
 
 use meredian::adapters::fake::FakeBackend;
 use meredian::control::{self, ControlDispatch, Verb};
-use meredian::core::engine::{Engine, TimeSample};
+use meredian::core::engine::{Engine, Input, TimeSample};
 use meredian::core::fade::FadeState;
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::CoreMsg;
@@ -119,6 +119,59 @@ fn spawn_loop() -> (
             Box::new(FakeBackend::mirrored(&[("DP-1", None)])),
             Duration::seconds(1800),
         );
+        while let Ok(msg) = rx.recv() {
+            daemon::handle_core_msg(&mut state, msg);
+        }
+        state.override_state
+    });
+    (tx, handle)
+}
+
+/// 🔴 **A REAL LOOP SEEDED MID-FADE BEFORE IT PARKS — the state `Status()`'s live numbers are
+/// read from.**
+///
+/// The composition is production order with no stand-ins: `Input::Startup` runs CORE-12's
+/// startup trigger (the schedule resolves and arms its first deadline), the schedule's OWN armed
+/// generation is read from the snapshot and delivered through [`daemon::handle_core_msg`] as a
+/// real `CoreMsg::TransitionFired` — never a hard-coded generation, because a stale one is
+/// silently ignored and a literal could make these witnesses green about nothing — and
+/// [`daemon::tick`] drives the fade `after_fire` past the fire instant, the same `FadeTick` the
+/// 20 Hz loop delivers. Then the thread parks on the channel exactly as [`spawn_loop`] does.
+///
+/// ⚠️ **THE EXISTING [`spawn_loop`] IS UNTOUCHED.** It seeds nothing because its witnesses are
+/// about the channel round trip; these witnesses are about what the loop's `Snapshot` ANSWERS,
+/// which only becomes non-trivial once something has moved.
+///
+/// ⚠️ **`after_fire` IS MEASURED FROM THE FIRE INSTANT, WHICH IS `sample()`.** The engine's
+/// `Fade::begin` anchors at the observed instant, so `after_fire = 5 s` against the 1800 s
+/// fixture fade puts the RAW ramp at `5 / 1800` — strictly between `0.0` and `1.0`.
+fn spawn_seeded_loop(
+    after_fire: Duration,
+) -> (
+    ChannelSender<CoreMsg>,
+    std::thread::JoinHandle<control::Override>,
+) {
+    let (tx, rx) = cchan::channel::<CoreMsg>();
+    let handle = std::thread::spawn(move || {
+        let mut state = AppState::new(
+            Engine::new(core_config()),
+            Box::new(FakeBackend::mirrored(&[("DP-1", None)])),
+            Duration::seconds(1800),
+        );
+        // 1. CORE-12's startup trigger: the schedule resolves and arms its first deadline.
+        state.engine.handle(Input::Startup(sample()));
+        // 2. The schedule's OWN armed transition, as the real message. The generation comes
+        //    from the snapshot so it cannot be stale.
+        let generation = state.engine.snapshot().schedule.generation;
+        daemon::handle_core_msg(
+            &mut state,
+            CoreMsg::TransitionFired {
+                generation,
+                observed: sample(),
+            },
+        );
+        // 3. The fade is in flight, anchored at `sample()`; drive it `after_fire` in.
+        daemon::tick(&mut state, sample_after(after_fire));
         while let Ok(msg) = rx.recv() {
             daemon::handle_core_msg(&mut state, msg);
         }
@@ -828,4 +881,119 @@ fn shutdown_returns_even_while_a_call_is_in_flight() {
     );
     drop(loop_tx);
     let _ = loop_thread.join();
+}
+
+// ---------------------------------------------------------------------------
+// 10-03 — CONTROL-2's live transition numbers: t / transitioning / next_transition
+// ---------------------------------------------------------------------------
+
+/// 🔴 **THE THREE LIVE NUMBERS COME FROM THE LOOP'S REAL, MID-FADE STATE.**
+///
+/// Audit F5's defect was that `Status()` reported constants while the daemon computed two of
+/// them. This witness makes the alternative visible: a loop whose engine genuinely holds a fade
+/// in flight answers `t ∈ (0, 1)`, `transitioning == true`, and a `next_transition` that is the
+/// schedule's own armed deadline — strictly in the future of the last observed instant.
+///
+/// ⚠️ The `t` is asserted against the ARITHMETIC (`5 / 1800`), not against "something between 0
+/// and 1": a `status_times` that returned any mid-range number would satisfy the range check
+/// while still not being the engine's raw ramp. The actual value is printed on failure.
+#[test]
+fn status_times_reports_the_loops_real_transition_numbers() {
+    let (tx, loop_thread) = spawn_seeded_loop(Duration::seconds(5));
+    let plane = ControlPlane::new(tx.clone(), offset());
+
+    let (t, transitioning, next_transition) = plane.status_times();
+    assert!(
+        t > 0.0 && t < 1.0,
+        "🔴 the loop holds a fade 5 s into an 1800 s ramp, so `t` must be strictly between 0 and \
+         1 — a constant `0.0` here is audit F5's lie about the fade. Got t = {t}"
+    );
+    assert!(
+        (t - 5.0 / 1800.0).abs() < 1e-9,
+        "🔴 `t` must be `Snapshot::progress` — the RAW `(now - anchor) / duration` ramp — so 5 s \
+         into the 1800 s fixture fade it is 5/1800. Got t = {t}"
+    );
+    assert!(
+        transitioning,
+        "🔴 0 < t < 1 IS a transition in flight; reporting `false` here means the derivation is \
+         not the ramp's own. Got t = {t}"
+    );
+    let next = next_transition.expect(
+        "🔴 the schedule is armed mid-fade, so `next_transition` must be `Some` — the schedule \
+         being armed is not the same as the fade in flight, and neither may be dropped",
+    );
+    assert!(
+        next > sample_after(Duration::seconds(5)).utc_now,
+        "🔴 the reported deadline ({next}) must be strictly in the future of the last observed \
+         instant — a deadline in the past names a transition that already fired"
+    );
+
+    drop(plane);
+    drop(tx);
+    let _ = loop_thread.join();
+}
+
+/// 🔴 **A RESTING LOOP REPORTS `t == 1.0` AND `transitioning == false` — THE RAMP IS DONE, THE
+/// SCHEDULE IS STILL ARMED.**
+///
+/// This is the pair that M2 (a `transitioning` derived from `t == 1.0`) must redden: after the
+/// fade completes, `t` reads its endpoint exactly and `transitioning` must say the fade is over
+/// even though `next_transition` remains `Some` — "the schedule will fire again" and "a fade is
+/// in flight right now" are different claims, and a status surface that conflated them would
+/// report every armed schedule as a running fade.
+#[test]
+fn a_resting_loop_reports_transitioning_false() {
+    let (tx, loop_thread) = spawn_seeded_loop(Duration::seconds(1800));
+    let plane = ControlPlane::new(tx.clone(), offset());
+
+    let (t, transitioning, next_transition) = plane.status_times();
+    assert_eq!(
+        t, 1.0,
+        "🔴 the fade was driven to exactly `anchor + duration`, so the raw ramp is 1.0 — not a \
+         value near it. Got t = {t}"
+    );
+    assert!(
+        !transitioning,
+        "🔴 `t == 1.0` is NOT mid-ramp; `transitioning` must be false once the fade has arrived. \
+         Got t = {t}"
+    );
+    assert!(
+        next_transition.is_some(),
+        "🔴 the schedule re-armed at the fire and nothing has fired since, so `next_transition` \
+         must still be `Some` — an armed schedule is not a fade in flight, and dropping it here \
+         would hide the next real transition"
+    );
+
+    drop(plane);
+    drop(tx);
+    let _ = loop_thread.join();
+}
+
+/// 🔴 **A LOOP THAT CANNOT ANSWER YIELDS THE HONEST ZEROS — NEVER A FABRICATED NUMBER.**
+///
+/// The gone-loop arm is reached with a sender whose receiver is already dropped: `send` returns
+/// `Err`, which is the FIRST of the two honest-zero paths. (The SECOND — a live loop that does
+/// not answer within `REPLY_TIMEOUT` — needs a deliberately unresponsive loop and is not
+/// reachable from here; the `Err` path is what a stopped daemon produces.) The shape and its
+/// rationale are the ones `tests/status_honesty.rs`'s `orphan_sender` measured for
+/// `status_extras`: dropping the `Channel` is what closes a `calloop` channel, and a `Sender`
+/// left pointing at nothing is exactly "the loop is gone" from the sender's side.
+///
+/// ⚠️ **THIS WITNESS EXISTS SO `(0.0, false, None)` CANNOT BE REACHED BY FABRICATION.** The
+/// constants audit F5 removed produced the same triple; if the new read ever silently returned
+/// it on a LIVE loop, only a witness that distinguishes "cannot answer" from "answered zeros"
+/// would notice — that distinction is the two tests above.
+#[test]
+fn a_loop_that_cannot_answer_yields_the_honest_zeros() {
+    let (tx, rx) = cchan::channel::<CoreMsg>();
+    drop(rx);
+    let plane = ControlPlane::new(tx, offset());
+
+    assert_eq!(
+        plane.status_times(),
+        (0.0, false, None),
+        "🔴 a dead loop must yield the honest zeros — never a fabricated fade, and never a \
+         fabricated deadline. `status --json` reporting a transition that is not happening is \
+         exactly the lie audit F5 recorded."
+    );
 }
