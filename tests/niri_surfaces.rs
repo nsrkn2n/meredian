@@ -29,6 +29,7 @@ use meredian::status::{self, FamilySignals, WritePath};
 mod niri_ipc;
 
 use niri_ipc::{FakeNiri, Rule};
+use serde_json::json;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_meredian")
@@ -327,6 +328,69 @@ fn the_matrix_capability_literal_appears_exactly_once_in_status_production_code(
     assert!(
         arm_uses >= 3,
         "the const's declaration plus one use per producer arm: {code_lines:#?}"
+    );
+}
+
+/// 🔴 **BACKEND-6'S EVERY-OUTPUT RESET, AND THE WITNESS THE MUTATION CAMPAIGN FOUND MISSING.**
+///
+/// M7 (restrict the reset loop to the first output) SURVIVED every other witness this plan wrote:
+/// the adapter-level suite pins the per-frame complement write, the CLI suites pin exits and
+/// messages, and nothing asserted that `reset_every_output` reaches EVERY live output. This is
+/// that assertion, and it is fixture-backed so it needs no compositor.
+///
+/// It asserts on the BYTES THE FIXTURE RECEIVED rather than on a restated expectation, exactly as
+/// `tests/niri_adapter.rs`'s byte-level witnesses do: a reset that fired on one output and a reset
+/// that fired on none would both leave the adapter's own state looking fine.
+#[test]
+fn the_niri_reset_reaches_every_live_output() {
+    let fx = served();
+    let mut backend = meredian::adapters::niri::NiriBackend::connect(fx.path())
+        .expect("the fake socket is reachable");
+    backend
+        .reset_every_output()
+        .expect("BACKEND-6: every live output is reset");
+
+    let resets: Vec<String> = fx
+        .request_log()
+        .into_iter()
+        .filter(|r| r.contains("\"Reset\":null"))
+        .collect();
+    // D7's name-sorted order, so HDMI-A-1 first — and BOTH, which is the whole point.
+    assert_eq!(
+        resets.len(),
+        2,
+        "BACKEND-6 applies to the RESTORE too: every live output is reset, never a subset. Got \
+         {resets:?} from {:?}",
+        fx.request_log()
+    );
+    for name in ["HDMI-A-1", "eDP-1"] {
+        assert!(
+            resets
+                .iter()
+                .any(|r| r.contains(name) && r.contains("\"Reset\":null")),
+            "{name} must be reset: {resets:?}"
+        );
+    }
+
+    // And the empty-set case: an empty enumeration is a successful restore of NOTHING, which is
+    // the honest reading rather than an error the caller has to classify.
+    let empty = FakeNiri::start(&[
+        Rule::version("unstable 2026-10-01"),
+        Rule::outputs(json!({})),
+    ]);
+    let mut empty_backend = meredian::adapters::niri::NiriBackend::connect(empty.path())
+        .expect("the socket answers Version");
+    assert!(
+        empty_backend.reset_every_output().is_ok(),
+        "no output to clear is a restore of nothing, not a failure"
+    );
+    assert!(
+        !empty
+            .request_log()
+            .iter()
+            .any(|r| r.contains("\"Reset\":null")),
+        "with no live outputs there is nothing to reset: {:?}",
+        empty.request_log()
     );
 }
 
