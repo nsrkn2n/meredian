@@ -453,6 +453,46 @@ impl NiriBackend {
         self.request(&reset_request(output))
     }
 
+    /// 🔴 **08-02 / D20: THE EVERY-OUTPUT RESTORE — the niri sibling of
+    /// [`crate::adapters::hyprland::HyprlandBackend::reset`], and it lives HERE because it has to.**
+    ///
+    /// `CtmBackend` has no `reset` method (`src/backend.rs:216`) — the trait's contract is the
+    /// per-frame write seam and a whole-surface restore is a different shape — so a caller that
+    /// needs an inherent restore has to reach the CONCRETE type. That is why `src/main.rs`'s
+    /// `run_reset` goes through `niri_backend_concrete()` rather than `niri_backend()`.
+    ///
+    /// ## BACKEND-6 APPLIES TO THE RESTORE TOO
+    ///
+    /// Every LIVE output gets its own `{"Reset":null}` request. An output that is merely skipped
+    /// would keep whatever the last frame wrote, and the complement-is-never-omitted rule is
+    /// exactly what makes this a RESTORE rather than a partial one. There is no atomic batch to
+    /// lean on (D10: multiple requests are explicitly not one), so the sequence is name-sorted —
+    /// the same D7 order every write path uses — and a mid-sequence failure drops the connection
+    /// (D4) and reports an error rather than claiming the restore completed.
+    ///
+    /// ## AND IT READS BACK NOTHING (D9)
+    ///
+    /// `Applied` is the whole of what the fork says. There is no read-back to confirm the restore
+    /// with, so a caller must not treat `Ok(())` as "the screen is back to identity" — it is "the
+    /// compositor accepted the request on every live output". `meredian reset` says so out loud.
+    pub fn reset_every_output(&mut self) -> Result<(), AdapterError> {
+        // D6's every-commit enumeration, read at call time. An empty set is a successful restore
+        // of nothing, not an error: there is no output to clear.
+        self.refresh().map_err(|e| e.into_adapter_error())?;
+        let live: Vec<String> = self.info.iter().map(|o| o.output_name.clone()).collect();
+        if live.is_empty() {
+            return Ok(());
+        }
+        for name in live {
+            // D4: on the first outcome-unknown the connection is dropped and the loop bails. The
+            // next request would re-dial, but a restore that has already fired on some outputs is
+            // not one this function should pretend completed.
+            self.reset_output(&name)
+                .map_err(|e| e.into_adapter_error())?;
+        }
+        Ok(())
+    }
+
     /// One request over the live connection, re-dialling if the last one failed.
     ///
     /// 🔴 **D4, EXPRESSED AS CONTROL FLOW rather than as a rule to remember.** The connection is

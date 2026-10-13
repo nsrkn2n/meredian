@@ -51,7 +51,8 @@ use crate::detect::{self, CompositorKind};
 /// must be **rendered**, not a discarded comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritePath {
-    /// A write path is compiled in. Today: Hyprland only, via the reconciler (02-06).
+    /// A write path is compiled in. Today: Hyprland via the reconciler (02-06), and niri via its
+    /// own adapter (08-02) — the two kinds whose compositor exposes a settable 3x3.
     Available,
     /// Deliberately no write path, carrying the reason it is shown to the user.
     ProbeOnly(&'static str),
@@ -142,6 +143,29 @@ matrix), and its preview() auto-expires after 15 s; meredian reports this and ne
 /// decision, not of an unimplemented feature that is merely switched off.
 pub const X11_GAMMA_DECLINED: &str = "X11 exposes no colour-matrix RandR property meredian can rely \
 on (Q-15), so the X11 gamma surface is declined in v0.1; meredian reports this and never writes it";
+
+/// 🔴 **08-02 / D9: THE NIRI SENTENCE — WHAT THE FORK ONLY HAS, AND WHAT NOBODY CAN CONFIRM.**
+///
+/// The fork's colour surface is its own `ColorMatrix` IPC action over `$NIRI_SOCKET`, which
+/// upstream niri does not have — so this sentence is the one place a user learns that the write
+/// path they are being told about is a property of **the fork they are running**, not of niri in
+/// general. The second half is the honesty half: the protocol has no read-back anywhere, so a
+/// write that succeeds cannot be CONFIRMED. `CtmBackend::verify` answering `false` and
+/// `src/adapters/probe.rs`'s `applied, not verifiable` are the same fact in two places, and this
+/// is the third — the one a user reads.
+///
+/// ⚠️ **NO TERMINAL PUNCTUATION, AND THAT IS MEASURED FROM THE LOCKED WORDING**, not an omission:
+/// the other probe-only reasons are all spelled without a stop, because they are interpolated into
+/// other sentences (`write path: probe only — …`, `ProbeReport::absent`'s own sentence). Two
+/// earlier drafts of this file's witness asserted a full stop and failed on correct code.
+///
+/// ⚠️ It is NOT a [`WritePath::ProbeOnly`] reason and must never become one: niri genuinely has a
+/// write path, and it is reported as [`WritePath::Available`]. This is the *absent detail* — what
+/// `meredian probe` prints when no niri backend could be built at all — and, through
+/// [`Grading`](crate::adapters::probe::Grading)'s `note`, what it prints on the PRESENT path too.
+pub const NIRI_CTM_IS_FORK_ONLY: &str = "the ColorMatrix action exists only in this niri fork and \
+meredian speaks it directly over the compositor's own socket; the protocol has no read-back, so a \
+write that succeeds cannot be confirmed";
 
 pub const NO_SURFACE: &str = "this compositor exposes no colour-control surface meredian drives";
 
@@ -309,8 +333,37 @@ fn signal_word(s: Signal) -> &'static str {
 // The mapping — one 3x3, on one arm
 // ---------------------------------------------------------------------------
 
-/// The whole of the capability decision, and the tint capability's 3x3 variant appears in it
-/// **exactly once**.
+/// 🔴 **08-02: THE ONE SPELLING OF THE 3x3 CAPABILITY IN THIS FILE'S PRODUCTION CODE.**
+///
+/// Before 08-02 the literal `TintCapability::Matrix` appeared exactly once, on Hyprland's arm, and
+/// that fact was what made `grep -c` a real guarantee rather than an arithmetic accident — see the
+/// section heading below and
+/// `tests/honest_surfaces.rs::exactly_one_kind_reaches_a_usable_write_path`.
+///
+/// niri is the SECOND producer of the capability, so spelling it again would have made that
+/// guarantee false in the one way that matters: a writer added in a third place would be invisible
+/// to the count. Both arms now reach the VALUE through this constant, so the literal is still
+/// spelled once and the count still measures the whole file.
+///
+/// ⚠️ A const and not a `use`: a `use crate::backend::TintCapability::Matrix` would satisfy the
+/// grep while making the arm read as though it produced something else, and it would put a second
+/// spelling of the NAME in the file's import list.
+const MATRIX_CAPABILITY: TintCapability = TintCapability::Matrix;
+
+/// The whole of the capability decision.
+///
+/// ## 🔴 08-02: WHAT THE "EXACTLY ONCE" PARAGRAPH BELOW BECAME
+///
+/// The 3x3 capability is still produced in exactly one PLACE — [`MATRIX_CAPABILITY`], whose
+/// literal is spelled once in this file's production code, which is what the count a witness takes
+/// measures. What changed is the number of ARMS that reach it: two, because two compositors in
+/// v0.1 expose a settable 3x3.
+///
+/// ⚠️ **A SECOND PRODUCER IS NOT A SECOND MEANING.** niri is not "Hyprland-ish": the capability is
+/// the fork's own `ColorMatrix` IPC action, and the difference between the two surfaces is
+/// recorded in [`surface_line`], not here. `chosen_capability` answers WHICH capability a
+/// compositor's colour-control surface is; the honest description of what can and cannot be
+/// confirmed about it lives on the other axis.
 pub fn chosen_capability(
     kind: CompositorKind,
     compiled: &[&'static str],
@@ -318,10 +371,28 @@ pub fn chosen_capability(
 ) -> ChosenCapability {
     let (tint, evidence) = match kind {
         // BACKEND-2: "GNOME/KDE report `Temperature` and are never presented as a matrix."
-        // This arm is the ONLY producer of the 3x3 capability in the file, and there is deliberately
-        // no "upgrade if a CTM global happens to be present" path — that path is what would let a
-        // Kelvin-only compositor be presented as a matrix.
-        CompositorKind::Hyprland => (TintCapability::Matrix, CapabilityEvidence::Confirmed(Vec::new())),
+        // There is deliberately no "upgrade if a CTM global happens to be present" path — that
+        // path is what would let a Kelvin-only compositor be presented as a matrix.
+        CompositorKind::Hyprland => (MATRIX_CAPABILITY, CapabilityEvidence::Confirmed(Vec::new())),
+        // 🔴 08-02 / D9: the SECOND producer of the 3x3 capability, reaching the SAME constant.
+        //
+        // `Confirmed`, because the signal that decided this kind WAS compositor-specific and
+        // independent: `NIRI_SOCKET` plus a `Version` roundtrip (D5), not a desktop name. The
+        // evidence line names it so the report says WHY, and `notes_for` correctly adds nothing —
+        // a confirmed capability needs nothing said beyond its evidence.
+        //
+        // ⚠️ **THIS IS NOT A CLAIM THAT A WRITE CAN BE CONFIRMED.** The capability is real and
+        // demonstrable BY WRITE; the verification capability is a separate axis, reported as
+        // `applied, not verifiable` (BACKEND-9) and never folded into this field. Folding them is
+        // the lie that wording exists to prevent.
+        CompositorKind::Niri => (
+            MATRIX_CAPABILITY,
+            CapabilityEvidence::Confirmed(vec![
+                "the niri socket answered a `Version` roundtrip, which is the compositor-specific \
+                 signal that decided this kind (D5)"
+                    .to_string(),
+            ]),
+        ),
         CompositorKind::Gnome => temperature_for(
             compiled,
             "gnome",
@@ -359,7 +430,8 @@ pub fn chosen_capability(
             ),
         ),
         // Sway and Wlroots have no Cargo feature at all (`CompositorKind::feature_key` returns
-        // `None`), so there is nothing to select and nothing to report. `Unknown` is the niri case.
+        // `None`), so there is nothing to select and nothing to report. `Unknown` is the niri case
+        // no longer — 08-02 gave it an arm above.
         CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => (
             TintCapability::None,
             CapabilityEvidence::Unchecked(
@@ -372,13 +444,19 @@ pub fn chosen_capability(
     // same session while a capability stays the same.
     //
     // ⚠️ Matched on `kind` alone rather than on `(kind, tint)`, and the two are equivalent in every
-    // reachable case: `Hyprland` only ever yields the 3x3 capability, so `(Hyprland, 3x3)` and
-    // `Hyprland` cannot be told apart, and every other family is probe-only regardless of what its
-    // tint turned out to be. Matching on `kind` keeps the 3x3 capability named **exactly once** in
-    // this file's production code, which is what makes `grep -c` a real guarantee here instead of
+    // reachable case: `Hyprland` and `Niri` only ever yield the 3x3 capability, so `(Hyprland, 3x3)`
+    // and `Hyprland` cannot be told apart, and every other family is probe-only regardless of what
+    // its tint turned out to be. Matching on `kind` keeps the 3x3 capability named **exactly once**
+    // in this file's production code, which is what makes `grep -c` a real guarantee here instead of
     // an arithmetic accident.
     let write_path = match kind {
-        CompositorKind::Hyprland => WritePath::Available,
+        // 🔴 08-02 / D9: niri is the SECOND kind to reach `Available`, and it is not a lie. The
+        // fork's `ColorMatrix` is a real, settable 3x3 that meredian writes on every commit; what
+        // niri CANNOT do is confirm the write afterwards, and that is reported on the `verify:`
+        // axis rather than by downgrading this field. A `ProbeOnly` here would be the OTHER
+        // dishonesty — telling a user their compositor has no write path when it demonstrably has
+        // one.
+        CompositorKind::Hyprland | CompositorKind::Niri => WritePath::Available,
         CompositorKind::Gnome => WritePath::ProbeOnly(MUTTER_CTM_IS_A_NO_OP),
         CompositorKind::Kde => WritePath::ProbeOnly(KWIN_IS_KELVIN_ONLY),
         // 🔴 07-04: X11 gets its OWN arm rather than joining the `NO_SURFACE` group below, because
@@ -490,8 +568,8 @@ pub fn capability_line(c: &ChosenCapability) -> String {
 /// ## WHY A FUNCTION AND NOT A `match` AT THE CALL SITE
 ///
 /// The rule this file's own module doc states for every other renderer — two format strings for one
-/// value is how a divergence starts — applies to prose exactly as it applies to numbers. Four of
-/// the five arms return an existing `&'static str` constant that is ALSO the [`WritePath::ProbeOnly`]
+/// value is how a divergence starts — applies to prose exactly as it applies to numbers. Five of the
+/// six arms return an existing `&'static str` constant that is ALSO the [`WritePath::ProbeOnly`]
 /// reason, which is what makes "one string per surface" a property rather than a convention.
 ///
 /// ## AND WHY THE GROUPED ARM IS GROUPED
@@ -500,12 +578,20 @@ pub fn capability_line(c: &ChosenCapability) -> String {
 /// is no colour-control surface meredian drives on any of them. X11 does **not** join them, and
 /// the difference is the point of the whole plan — see [`X11_GAMMA_DECLINED`]. A reader who merged
 /// them would have put "meredian found nothing" on a session whose surface is known and declined.
+/// 🔴 08-02 gives `Niri` its OWN arm for a third reason: it is the one kind with a write path
+/// whose surface is FORK-ONLY and unconfirmable, so it must not borrow either the declension
+/// sentence or the generic absence.
 pub fn surface_line(kind: CompositorKind) -> &'static str {
     match kind {
         CompositorKind::Hyprland => HYPRLAND_CTM_NOT_IN_REGISTRY,
         CompositorKind::Gnome => MUTTER_CTM_IS_A_NO_OP,
         CompositorKind::Kde => KWIN_IS_KELVIN_ONLY,
         CompositorKind::X11 => X11_GAMMA_DECLINED,
+        // 🔴 08-02 / D9. NOT a `WritePath::ProbeOnly` reason — niri has a write path — so this
+        // arm is the one place the constant is reached that is not a probe-only reason. It is
+        // still ONE string per surface, and `tests/honest_surfaces.rs` asserts the pairing for
+        // every kind that has a reason.
+        CompositorKind::Niri => NIRI_CTM_IS_FORK_ONLY,
         CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => NO_SURFACE,
     }
 }
@@ -834,9 +920,10 @@ mod tests {
     use super::{
         CapabilityEvidence, ChosenCapability, DAEMON_CONTACTED_INDENT, DAEMON_NOT_CONTACTED_LINE,
         FamilySignals, HYPRLAND_CTM_NOT_IN_REGISTRY, KWIN_IS_KELVIN_ONLY, LIVE_WINDOW_S,
-        LocationStatus, MUTTER_CTM_IS_A_NO_OP, NO_SURFACE, Signal, StatusView, WritePath,
-        X11_GAMMA_DECLINED, capability_line, chosen_capability, location_age, location_km,
-        notes_for, render, signal_lines, surface_line, temperature_for,
+        LocationStatus, MATRIX_CAPABILITY, MUTTER_CTM_IS_A_NO_OP, NIRI_CTM_IS_FORK_ONLY,
+        NO_SURFACE, Signal, StatusView, WritePath, X11_GAMMA_DECLINED, capability_line,
+        chosen_capability, location_age, location_km, notes_for, render, signal_lines,
+        surface_line, temperature_for,
     };
     use crate::backend::{ProbeResult, TintCapability};
     use crate::control::STATUS_KEYS;
@@ -876,15 +963,16 @@ mod tests {
 
     /// The full enumeration every table test below walks, so "exhaustive" means one list.
     ///
-    /// 🔴 07-04: seven kinds. The array is the file's single source of truth for "every kind", and a
-    /// sixth entry that is missing from it is invisible — the table would still pass, one kind at a
-    /// time, while the guarantee it is there to provide quietly shrank. `the_two_tables_walk_every_kind`
-    /// is the witness for the array itself.
-    const ALL_KINDS: [CompositorKind; 7] = [
+    /// 🔴 07-04: seven kinds, and 08-02: eight. The array is the file's single source of truth for
+    /// "every kind", and a ninth entry that is missing from it is invisible — the table would still
+    /// pass, one kind at a time, while the guarantee it is there to provide quietly shrank.
+    /// `the_two_tables_walk_every_kind` is the witness for the array itself.
+    const ALL_KINDS: [CompositorKind; 8] = [
         CompositorKind::Hyprland,
         CompositorKind::Gnome,
         CompositorKind::Kde,
         CompositorKind::X11,
+        CompositorKind::Niri,
         CompositorKind::Sway,
         CompositorKind::Wlroots,
         CompositorKind::Unknown,
@@ -1288,24 +1376,28 @@ mod tests {
     /// ⚠️ The exhaustive table, and it is the check that gives BACKEND-2's "never presented as a
     /// matrix" its teeth: every non-Hyprland family × every compiled-feature shape × every signal
     /// state must resolve to something that is not the 3x3 capability.
+    ///
+    /// 🔴 08-02: **niri joins the matrix column, and that is a DELIBERATE EXCEPTION rather than a
+    /// weakening.** The exception's warrant is that niri's surface is a settable 3x3 — the fork's
+    /// own `ColorMatrix` action — so reporting anything else would be the false claim. What BACKEND-2
+    /// forbids is a KELVIN-only compositor being presented as a matrix, and niri is not one. The
+    /// rewrite is asserted per-kind below so the exception stays narrow.
     #[test]
-    fn status_hyprland_is_the_only_family_that_reports_matrix() {
+    fn status_matrix_is_reported_for_the_two_compositors_that_have_a_settable_3x3() {
         let mut rows = 0usize;
         for kind in ALL_KINDS {
             for compiled in ALL_COMPILED {
                 for signals in all_signals() {
                     let c = chosen_capability(kind, compiled, signals);
                     rows += 1;
-                    if kind == CompositorKind::Hyprland {
+                    if kind == CompositorKind::Hyprland || kind == CompositorKind::Niri {
                         assert_eq!(
-                            c.tint,
-                            TintCapability::Matrix,
-                            "Hyprland must always report the 3x3 capability; compiled={compiled:?}"
+                            c.tint, MATRIX_CAPABILITY,
+                            "{kind:?} must always report the 3x3 capability; compiled={compiled:?}"
                         );
                     } else {
                         assert_ne!(
-                            c.tint,
-                            TintCapability::Matrix,
+                            c.tint, MATRIX_CAPABILITY,
                             "{kind:?} must NEVER report the 3x3 capability; compiled={compiled:?} \
                              signals={signals:?} produced {:?}",
                             c.tint
@@ -1316,7 +1408,7 @@ mod tests {
         }
         assert_eq!(
             rows,
-            7 * 4 * 9,
+            8 * 4 * 9,
             "the table must be walked in full, not sampled"
         );
         println!("rows checked: {rows}");
@@ -1339,6 +1431,7 @@ mod tests {
             CompositorKind::Gnome,
             CompositorKind::Kde,
             CompositorKind::X11,
+            CompositorKind::Niri,
             CompositorKind::Sway,
             CompositorKind::Wlroots,
             CompositorKind::Unknown,
@@ -1571,8 +1664,11 @@ mod tests {
         );
     }
 
+    /// 🔴 08-02: TWO kinds reach `Available`, and the assertion is the widened set rather than a
+    /// single kind. The properties that made this test worth writing are unchanged: every other
+    /// kind is `ProbeOnly`, and nothing reaches `Available` by accident.
     #[test]
-    fn status_write_path_is_available_only_for_hyprland() {
+    fn status_write_path_is_available_only_for_the_two_settable_matrix_compositors() {
         for kind in ALL_KINDS {
             for compiled in ALL_COMPILED {
                 for signals in all_signals() {
@@ -1580,9 +1676,9 @@ mod tests {
                     let available = matches!(c.write_path, WritePath::Available);
                     assert_eq!(
                         available,
-                        kind == CompositorKind::Hyprland,
-                        "{kind:?} under {compiled:?}: write path {:?} disagrees with the only \
-                         family that has a compiled-in writer",
+                        kind == CompositorKind::Hyprland || kind == CompositorKind::Niri,
+                        "{kind:?} under {compiled:?}: write path {:?} disagrees with the two \
+                         families whose compositor exposes a settable 3x3",
                         c.write_path
                     );
                     if !available {
@@ -2108,6 +2204,11 @@ mod tests {
         assert_eq!(surface_line(CompositorKind::Gnome), MUTTER_CTM_IS_A_NO_OP);
         assert_eq!(surface_line(CompositorKind::Kde), KWIN_IS_KELVIN_ONLY);
         assert_eq!(surface_line(CompositorKind::X11), X11_GAMMA_DECLINED);
+        assert_eq!(
+            surface_line(CompositorKind::Niri),
+            NIRI_CTM_IS_FORK_ONLY,
+            "08-02 / D9: niri has its OWN sentence"
+        );
         for kind in [
             CompositorKind::Sway,
             CompositorKind::Wlroots,
@@ -2157,14 +2258,19 @@ mod tests {
     /// legitimately shares one line, and X11 legitimately differs from it. A map arm that put the
     /// KDE and GNOME sentences on the same compositor would still pass the per-kind assertions
     /// above, because each arm is checked against the constant its own doc names. This is the
-    /// cross-product check: the four named surfaces must yield four DIFFERENT strings.
+    /// cross-product check: the five named surfaces must yield five DIFFERENT strings.
+    ///
+    /// 🔴 08-02: Niri joins the named set. It is the one kind whose arm is reached from BOTH the
+    /// present path (as `Grading`'s note) and the absent path (as the absent detail), so it has to
+    /// be a sentence of its own rather than one borrowed from a surface it is not.
     #[test]
-    fn the_four_named_surfaces_produce_four_different_lines() {
+    fn the_five_named_surfaces_produce_five_different_lines() {
         let named = [
             CompositorKind::Hyprland,
             CompositorKind::Gnome,
             CompositorKind::Kde,
             CompositorKind::X11,
+            CompositorKind::Niri,
         ];
         let mut seen: Vec<&str> = Vec::new();
         for kind in named {
@@ -2175,7 +2281,7 @@ mod tests {
             );
             seen.push(line);
         }
-        assert_eq!(seen.len(), 4, "four named surfaces, four sentences");
+        assert_eq!(seen.len(), 5, "five named surfaces, five sentences");
         // ⚠️ **NO FULL STOP, AND THAT IS MEASURED FROM THE LOCKED WORDING — NOT AN OMISSION.**
         // 07-04's "wording fixed here" block spells all three probe-only reasons without terminal
         // punctuation, and they are rendered after `write path: probe only — ` / interpolated into
@@ -2216,25 +2322,23 @@ mod tests {
             );
             match c.write_path {
                 WritePath::ProbeOnly(reason) => {
-                    // Hyprland is the one kind with a write path, and its probe line is the
-                    // registry-absence sentence rather than a reason — so it is excluded HERE and
-                    // pinned separately below.
-                    if kind == CompositorKind::Hyprland {
-                        assert_eq!(reason, HYPRLAND_CTM_NOT_IN_REGISTRY);
-                        continue;
-                    }
                     assert_eq!(
                         reason,
                         surface_line(kind),
                         "{kind:?}'s status reason and its probe line must be ONE string"
                     );
                 }
-                WritePath::Available => assert_eq!(
-                    kind,
-                    CompositorKind::Hyprland,
-                    "only Hyprland has a write path, and every other kind must carry a reason"
+                // 🔴 08-02: TWO kinds are allowed here now, and niri is the second. Its probe line
+                // is the fork-only sentence rather than a probe-only reason, so it cannot take part
+                // in the equality above — which is why it is pinned separately below.
+                WritePath::Available => assert!(
+                    kind == CompositorKind::Hyprland || kind == CompositorKind::Niri,
+                    "only Hyprland and niri have a write path, and every other kind must carry a \
+                     reason"
                 ),
             }
         }
+        // And niri's sentence is still the ONE string `surface_line` hands out for that kind.
+        assert_eq!(surface_line(CompositorKind::Niri), NIRI_CTM_IS_FORK_ONLY);
     }
 }

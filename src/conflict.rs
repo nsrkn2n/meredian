@@ -167,6 +167,13 @@ pub trait PropertyRead {
 ///   — so the choice made is the one that does not invent an unreadable check: `Inactive`
 ///   here means "there is no night-light service on a session that named no desktop", not
 ///   "meredian looked and found nothing".
+/// * 🔴 08-02 `Niri` is `Inactive` for the reason `Hyprland` is, and the contrast with `X11`
+///   is the whole point of having three arms: niri is a surface meredian WRITES to, and its
+///   colour control is the fork's own `ColorMatrix` IPC action, which no D-Bus night-light
+///   service mediates. There is nothing on the bus to fight over, so no read is attempted —
+///   and a niri session that ALSO advertises the Mutter names (it does — see
+///   `src/detect.rs`'s module doc) would otherwise be read as GNOME's night light, which is
+///   the name-detection trap this crate has hit twice.
 pub fn read_conflict_with(kind: CompositorKind, read: &dyn PropertyRead) -> ConflictState {
     match kind {
         CompositorKind::Gnome => {
@@ -201,6 +208,9 @@ pub fn read_conflict_with(kind: CompositorKind, read: &dyn PropertyRead) -> Conf
         }
         CompositorKind::Hyprland => ConflictState::Inactive,
         CompositorKind::X11 => ConflictState::Inactive,
+        // 08-02: no night-light service mediates the fork's own IPC action, and niri OWNS the
+        // Mutter D-Bus names — so a GNOME read here is exactly the name-detection trap.
+        CompositorKind::Niri => ConflictState::Inactive,
         CompositorKind::Sway | CompositorKind::Wlroots | CompositorKind::Unknown => {
             ConflictState::Inactive
         }
@@ -228,6 +238,12 @@ pub fn read_conflict(kind: CompositorKind) -> ConflictState {
 /// The rule:
 /// * a `Hyprland` KIND is never overridden — the probe bound the CTM global, and the
 ///   Hyprland conflict arrives through the adapter's `blocked` event, not a bus read;
+/// * 🔴 08-02: a `Niri` KIND is never overridden either, and for the SAME kind of reason —
+///   it was decided by a roundtrip on the compositor's own socket (D5), not by a desktop
+///   name. This matters concretely: this host sets `XDG_CURRENT_DESKTOP=niri` and niri owns
+///   the Mutter D-Bus names, so a session that inherited a GNOME desktop name would route
+///   the capability report to mutter's sentence while the probe said niri. Two surfaces, one
+///   session, one report — the exact defect 07-04 closed for X11, arriving through the hint.
 /// * otherwise the HINT wins when it names a compositor (GNOME/KDE on Wayland today, and
 ///   GNOME/KDE on X11 now that the X11 kind exists) — it is the only signal that can
 ///   name them;
@@ -240,6 +256,7 @@ pub fn read_conflict(kind: CompositorKind) -> ConflictState {
 pub fn surface_kind(kind: CompositorKind, hint: Option<CompositorKind>) -> CompositorKind {
     match kind {
         CompositorKind::Hyprland => CompositorKind::Hyprland,
+        CompositorKind::Niri => CompositorKind::Niri,
         _ => hint.unwrap_or(kind),
     }
 }

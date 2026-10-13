@@ -40,6 +40,14 @@
 //! `inspect_a_non_numeric_ctm_element_yields_none` (whose name contains "probe"). That is harmless
 //! — both are pure and both pass — but a verifier expecting an exact count should read the
 //! `--list` output rather than the filter's arithmetic.
+//!
+//! # 🔴 08-02 — ONE FILE, TWO PROTOCOLS, AND THE SECOND CHANGE IS A STRATEGY NOT A PATH
+//!
+//! BACKEND-7's table is Hyprland's; niri has no `render:non_shader_cm` to read and no `hyprctl`
+//! to read it with. [`Grading`] is therefore how one [`run_probe`] serves both: the report shape,
+//! the conflict drain and the capability constant stay spelled exactly once, and only the strategy
+//! that decides the graded verdict differs. `main.rs` still has exactly ONE
+//! `probe::run_probe(` call site, so 02-07's single-path guarantee is unchanged.
 
 use std::process::ExitCode;
 
@@ -229,6 +237,48 @@ pub enum VerifyOutcome {
     NotApplied { reason: String },
 }
 
+/// 🔴 **08-02 / D9: THE ONE SPELLING OF NIRI'S READ-BACK CLAUSE.**
+///
+/// It is the parenthesised half of [`VerifyOutcome::AppliedNotVerifiable`]'s own rendering, so the
+/// whole line a user reads is `applied, not verifiable (niri reports no CTM read-back)` — BACKEND-9's
+/// literal with the fork's reason inside it. A `const` because the plan's own grep gate requires the
+/// reason be spelled through exactly ONE constant: two spellings is how a reason drifts from the
+/// wording a test pins.
+pub const NIRI_NO_READ_BACK: &str = "niri reports no CTM read-back";
+
+/// 🔴 **08-02 / D9: HOW ONE `run_probe` DECIDES ITS GRADED VERDICT, AND WHETHER A READ-BACK EXISTS.**
+///
+/// Before 08-02 there was exactly one way to grade a backend and it was Hyprland's. niri needs a
+/// different one for a measured reason, not a stylistic one:
+///
+/// * the Hyprland table reads `render:non_shader_cm`, an option **niri does not have**, so feeding
+///   niri's settings through it would answer `Present` for a reason that has nothing to do with
+///   niri — and `Absent` settings (`None`) already mean "unknown, not disabled" in that table, so
+///   the answer would be arbitrary rather than wrong;
+/// * the behavioural self-test (`self_test`) writes a test matrix and then reads it back through
+///   `hyprctl monitors -j`. On niri there is no `hyprctl` AND no read-back, so it would tint the
+///   screen twice and then report a failure to read it back through the WRONG instrument.
+///
+/// So the niri arm takes the verdict from the backend's own graded probe — which is what the fork's
+/// `Version` and `Outputs` roundtrips can actually establish — and states plainly that there is no
+/// read-back to be had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grading {
+    /// BACKEND-7's `render:` settings table decides, and [`self_test`] provides the read-back
+    /// through the inspector. Hyprland.
+    SettingsReadBack,
+    /// The backend's own [`CtmBackend::probe`] decides, and **no read-back exists at all**.
+    ///
+    /// `reason` is BACKEND-9's clause (see [`NIRI_NO_READ_BACK`]). `note` is the surface sentence,
+    /// printed as a note on the PRESENT path, because a probe that exits **0** must still say where
+    /// the write goes and why a success cannot be confirmed — the alternative is a bare `0` on a
+    /// fork-only, unconfirmable surface, which is exactly the silence this crate refuses.
+    AdapterProbeNoReadBack {
+        reason: &'static str,
+        note: &'static str,
+    },
+}
+
 impl VerifyOutcome {
     /// ⚠️ [`Self::AppliedNotVerifiable`]'s summary **begins with the literal string below**, so a
     /// substring assertion on BACKEND-9's wording cannot drift.
@@ -389,25 +439,55 @@ pub struct ProbeInput<'a> {
     pub absent_detail: &'a str,
     pub settings: &'a dyn RenderSettingsReader,
     pub inspector: &'a dyn MonitorInspector,
+    /// How the graded verdict is decided and whether a read-back exists. See [`Grading`].
+    pub grading: Grading,
 }
 
 /// The graded probe, end to end, with every input injected — so it is testable with no compositor
 /// and no subprocess, which is the whole reason [`MonitorInspector`] and [`RenderSettingsReader`]
 /// exist.
+///
+/// ## 🔴 08-02 — ONE FUNCTION, TWO GRADINGS, AND WHY THAT IS NOT TWO PATHS
+///
+/// `run_probe` stays THE single probe path: the report shape, the conflict drain, the capability
+/// constant and `notes_for` are spelled exactly once, and the only thing [`Grading`] changes is
+/// which of two strategies decides the graded verdict. A second function would have duplicated the
+/// conflict drain — and a conflict drained twice is a conflict that can be missed once.
+///
+/// ⚠️ The settings are READ before the grading branch even on the niri arm, because the report's
+/// `rendered_settings` is what `meredian status` prints; an option this build could not read must
+/// render as `unknown`, never as `0`, whichever compositor is running.
 pub fn run_probe(input: ProbeInput<'_>) -> ProbeReport {
     let settings = input.settings.render_settings();
     let Some(backend) = input.backend else {
         return ProbeReport::absent(&settings, input.absent_detail);
     };
 
-    let result = probe_from_settings(&settings);
-
-    // The self-test only runs when the settings did not already settle the question. It is the
-    // DECIDER for an unknown compositor, and there is nothing to decide when the user is already
-    // being told the compositor ignores colour management.
-    let verify = match result {
-        ProbeResult::Present => Some(self_test(backend, input.inspector)),
-        ProbeResult::PresentButDisabled { .. } | ProbeResult::Absent => None,
+    let (result, verify) = match input.grading {
+        // The self-test only runs when the settings did not already settle the question. It is the
+        // DECIDER for an unknown compositor, and there is nothing to decide when the user is
+        // already being told the compositor ignores colour management.
+        Grading::SettingsReadBack => {
+            let result = probe_from_settings(&settings);
+            let verify = match result {
+                ProbeResult::Present => Some(self_test(backend, input.inspector)),
+                ProbeResult::PresentButDisabled { .. } | ProbeResult::Absent => None,
+            };
+            (result, verify)
+        }
+        // 08-02 / D9: the backend's OWN verdict, and no write at all — a behavioural self-test
+        // needs a read-back, and there is none, so writing one would tint a screen in order to
+        // learn nothing.
+        Grading::AdapterProbeNoReadBack { reason, .. } => {
+            let result = backend.probe();
+            let verify = match result {
+                ProbeResult::Present => Some(VerifyOutcome::AppliedNotVerifiable {
+                    reason: reason.to_string(),
+                }),
+                ProbeResult::PresentButDisabled { .. } | ProbeResult::Absent => None,
+            };
+            (result, verify)
+        }
     };
 
     // BACKEND-8's exit 3: drain the adapter's event stream for a `Conflict`. A conflict discovered
@@ -421,12 +501,19 @@ pub fn run_probe(input: ProbeInput<'_>) -> ProbeReport {
         }
     }
 
+    let mut notes = notes_for(&result, &settings, conflict.as_deref());
+
+    // 🔴 08-02: the surface sentence rides along on EVERY niri outcome, not only `Present`. A
+    // socket that refused to enumerate is exactly when a user most needs to be told the action is
+    // fork-only and unconfirmable — and a probe that exits 0 must still say where the write goes.
+    if let Grading::AdapterProbeNoReadBack { note, .. } = input.grading {
+        notes.push(note.to_string());
+    }
+
     // `CtmBackend` has no capability accessor (BACKEND-2 fixed `ProbeResult`'s shape and it must
     // not grow), and `hyprland_ctm_control_manager_v1` carries a general 3x3 and nothing else, so a
     // connected backend in v0.1 is `Matrix`. Pinned by a test.
     let capability = TintCapability::Matrix;
-
-    let notes = notes_for(&result, &settings, conflict.as_deref());
 
     ProbeReport {
         capability,
@@ -843,6 +930,7 @@ mod tests {
                 absent_detail: "",
                 settings: &reader,
                 inspector,
+                grading: Grading::SettingsReadBack,
             })
         };
         Run {
@@ -1234,6 +1322,7 @@ and the self-test decides — never guessed as `disable`"
                 absent_detail: "",
                 settings: &reader,
                 inspector,
+                grading: Grading::SettingsReadBack,
             })
         };
         assert_eq!(
@@ -1476,6 +1565,7 @@ and the self-test decides — never guessed as `disable`"
                 absent_detail: "",
                 settings: &reader,
                 inspector,
+                grading: Grading::SettingsReadBack,
             })
         };
         assert_eq!(
@@ -1628,6 +1718,7 @@ and the self-test decides — never guessed as `disable`"
                 absent_detail: "",
                 settings: &reader,
                 inspector,
+                grading: Grading::SettingsReadBack,
             })
         };
         match &report.verify {
@@ -1675,6 +1766,7 @@ and the self-test decides — never guessed as `disable`"
             absent_detail: "hyprland_ctm_control_manager_v1 is not in wl_registry",
             settings: &reader,
             inspector: &inspector,
+            grading: Grading::SettingsReadBack,
         });
         assert_eq!(report.result, ProbeResult::Absent);
         assert_eq!(report.capability, TintCapability::None);
