@@ -244,17 +244,14 @@ pub struct AppState {
     pub resets: usize,
     /// How to destroy the CTM manager, when the backend has one.
     ///
-    /// ⚠️ WHY A CLOSURE, and this is a REAL GAP rather than a convenience. `CtmBackend` has **no**
-    /// reset or destroy method (`src/backend.rs:216`) and `HyprlandBackend::reset()` is **inherent**,
-    /// so `Box<dyn CtmBackend>` cannot carry LIFECYCLE-4's restore at all. A `Box<dyn Any>` downcast is
-    /// not available either, because the trait is not `Any`-bounded. A closure supplied by whoever
-    /// built the concrete backend is the honest seam: `None` means "this backend has no manager",
-    /// which is exactly true of `FakeBackend`.
-    ///
-    /// ⚠️ **PRODUCTION WIRING IS A NAMED BLOCKER.** `src/main.rs` cannot supply this closure from a
-    /// `Box<dyn CtmBackend>` for the same reason. Closing it needs ONE line on the trait —
-    /// `fn destroy_ctm_manager(&mut self) -> bool { false }` in `src/backend.rs` — which is **not** in
-    /// this plan's `files_modified`, so it is recorded rather than made. See `03-04-SUMMARY.md`.
+    /// ⚠️ WHY A CLOSURE, and why it now forwards: the seam exists because `CtmBackend` originally
+    /// had no reset or destroy method and `HyprlandBackend::reset()` is **inherent**, so a
+    /// `Box<dyn CtmBackend>` could not carry LIFECYCLE-4's restore. **That blocker is CLOSED** —
+    /// `CtmBackend::destroy_ctm_manager` (`src/backend.rs`) now provides the method with a default
+    /// `false`, and `AppState::new` supplies the forwarder
+    /// (`|backend| backend.destroy_ctm_manager()`), so the PRODUCTION path and the tested path are
+    /// the SAME constructor. `None` remains the honest answer for a state built some other way; it
+    /// is no longer what production gets. `with_destroyer` stays as the test override.
     pub destroyer: Option<Destroyer>,
     /// 04-04 / CONTROL-5 + CONTROL-6: the user's override of the schedule.
     ///
@@ -450,7 +447,11 @@ impl AppState {
             watchdog: None,
             stopping: false,
             resets: 0,
-            destroyer: None,
+            // 🔴 LIFECYCLE-4: THE PRODUCTION WIRING IS THIS DEFAULT, AND IT IS A DEFAULT ON PURPOSE.
+            // `src/main.rs`'s `run_loop` is not reachable from a test (it builds a real adapter), so a
+            // closure supplied there would be unwitnessable; defaulting here makes the production path
+            // and the tested path the SAME constructor. `with_destroyer` stays as the test override.
+            destroyer: Some(Box::new(|backend| backend.destroy_ctm_manager())),
             // 05-05 / LOCATION-8: nothing has been forwarded yet, so there is no reference point to
             // measure the first fix against — and "no reference point" is exactly why the first fix
             // always goes through.
@@ -573,8 +574,10 @@ impl AppState {
         !live.eq(self.outputs_snapshot.iter().copied())
     }
 
-    /// Supply the manager destroyer. Without one, shutdown reports "nothing to destroy", which is the
-    /// honest answer for a backend that has no manager.
+    /// Override the manager destroyer [`AppState::new`] installs — the TEST seam.
+    ///
+    /// Production gets the `CtmBackend::destroy_ctm_manager` forwarder by default; this exists so
+    /// an offline witness can supply its own closure (e.g. one that also drains a notify socket).
     pub fn with_destroyer(mut self, f: Destroyer) -> Self {
         self.destroyer = Some(f);
         self

@@ -962,17 +962,12 @@ fn run_loop(
     // delivered for the MANUAL path only, and this is the comment that says so.
     meredian::daemon::seed_shadow(&mut state, sample.utc_now, fade_duration);
 
-    // ⚠️ **THE NAMED BLOCKER, recorded at the site.** `CtmBackend` has no destroy method
-    // (`src/backend.rs:216`) and `HyprlandBackend::reset()` is inherent, so a `Box<dyn CtmBackend>`
-    // cannot carry LIFECYCLE-4's restore and no destroyer can be supplied here. `AppState::destroyer`
-    // stays `None` in production, so shutdown reports "nothing to destroy" honestly rather than
-    // claiming a restore it cannot perform.
-    //
-    // Closing this needs ONE defaulted trait method — `fn destroy_ctm_manager(&mut self) -> bool
-    // { false }` on `CtmBackend`, implemented for `HyprlandBackend` as `self.reset(); true` — and
-    // `src/backend.rs` is NOT in plan 03-04's `files_modified`, so it is recorded rather than made.
-    // `tests/daemon_lifecycle.rs` proves the SHUTDOWN PATH works via `AppState::with_destroyer`, so
-    // only the production wiring is outstanding.
+    // ⚠️ **THE NAMED BLOCKER IS CLOSED — LIFECYCLE-4's restore is wired, and the constructor call
+    // above is the wiring site.** `CtmBackend` now carries the defaulted `destroy_ctm_manager` and
+    // `AppState::new` supplies the forwarder to it, so the `AppState` built here destroys the
+    // manager on SIGTERM/SIGINT/SIGHUP with no destroyer named in this file. Nothing functional
+    // changed for it — the call is the same call — and `tests/honest_lifecycle.rs` witnesses the
+    // production path through that same constructor.
     // ⚠️ MEASURED: `std::process::ExitCode` exposes NO accessor for its value — `code.code()` is
     // `E0599`, and there is no `From<ExitCode> for ExitCode`, which is why `src/daemon.rs` returns a
     // plain `u8` and `loop_exit_code` below is the single conversion.
