@@ -334,6 +334,23 @@ pub trait CtmBackend {
     fn resync(&mut self) -> bool {
         false
     }
+
+    /// 🔴 **LIFECYCLE-4's manager teardown, ON THE TRAIT so a `Box<dyn CtmBackend>` can carry the
+    /// restore the daemon's own shutdown owes.**
+    ///
+    /// `false` = "this backend has no manager to destroy", which is exactly true of every fake and
+    /// every test double — and is why the method is DEFAULTED rather than required. The recorded
+    /// blocker's shape, made a method: the daemon holds the boxed trait object and cannot
+    /// downcast, so the manager-lifecycle seam lives here.
+    ///
+    /// `HyprlandBackend` issues the protocol's own `destroy` — which the vendored protocol states
+    /// resets **every** output to identity — and reports `true`; `NiriBackend` sends one
+    /// `{"Reset":null}` per live output and reports whether the whole sequence completed. A
+    /// backend that returned `true` without having destroyed anything would be claiming a restore
+    /// it cannot perform.
+    fn destroy_ctm_manager(&mut self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1058,6 +1058,20 @@ impl CtmBackend for HyprlandBackend {
         }
     }
 
+    /// 🔴 **LIFECYCLE-4: THE MANAGER TEARDOWN, AS THE PROTOCOL'S OWN `destroy`.**
+    ///
+    /// [`HyprlandBackend::reset`] issues `hyprland_ctm_control_manager_v1.destroy`, which the
+    /// vendored protocol states resets **all** outputs to identity — the exact restore the
+    /// daemon's own shutdown owes. Never a hand-built identity frame: `destroy` reaches every
+    /// output this manager knows about, while a frame through `apply` would only touch outputs
+    /// the daemon's selection resolved. The return is `true` unconditionally because issuing
+    /// `destroy` IS the restore — the protocol has no failure reply to consult, and a manager
+    /// that is already gone has nothing left to reset.
+    fn destroy_ctm_manager(&mut self) -> bool {
+        self.reset();
+        true
+    }
+
     /// Hand the caller the event stream.
     ///
     /// `std::sync::mpsc::Receiver` is deliberately **not** `Clone`, so this cannot return the
@@ -1741,6 +1755,39 @@ mod tests {
             fx.recorded().last(),
             Some(&Recorded::Destroy),
             "destroy must reach the server as its own request, not be folded into the commit"
+        );
+
+        drop(be);
+        fx.stop();
+    }
+
+    /// 🔴 **LIFECYCLE-4: THE TRAIT METHOD DESTROYS THE MANAGER AND REPORTS `true`.**
+    ///
+    /// This is the behavioural half of the trait seam the daemon's own shutdown now calls through
+    /// a `Box<dyn CtmBackend>`. A method that returned `true` without issuing the protocol's
+    /// `destroy` would pass every shutdown count and leave the screen tinted — exactly audit F3's
+    /// failure wearing a green exit code. The fixture records the request, so the assertion is on
+    /// the BYTES THE SERVER RECEIVED rather than on the return value alone.
+    #[test]
+    fn hyland_destroy_ctm_manager_destroys_the_manager_and_reports_true() {
+        let mut fx = FakeCompositor::start(2, 4, &["DP-1"]);
+        let mut be = adapter_over(&fx);
+
+        be.apply(&warm()).expect("apply before the destroy");
+        be.pump().expect("pump after apply");
+        assert!(
+            be.destroy_ctm_manager(),
+            "a backend whose manager exists must report the restore"
+        );
+        be.pump().expect(
+            "pump after destroy — a destructor is only a byte on the socket until dispatched",
+        );
+
+        assert_eq!(
+            fx.recorded().last(),
+            Some(&Recorded::Destroy),
+            "the trait method must reach the server as the protocol's own `destroy`, which resets \
+             every output to identity"
         );
 
         drop(be);

@@ -865,6 +865,18 @@ impl CtmBackend for NiriBackend {
         false
     }
 
+    /// 🔴 **LIFECYCLE-4 / D20 / BACKEND-6: ONE `{"Reset":null}` PER LIVE OUTPUT, AND THE RETURN
+    /// SAYS WHETHER THE SEQUENCE COMPLETED.**
+    ///
+    /// [`NiriBackend::reset_every_output`] is the whole restore: every live output gets its own
+    /// `Reset` request, never an omission — an output that were merely skipped would keep the
+    /// last frame the daemon wrote. A mid-sequence failure is reported honestly as `false` (the
+    /// connection is dropped and the next re-assert re-drives from the top) rather than claiming
+    /// a restore that only completed on some outputs.
+    fn destroy_ctm_manager(&mut self) -> bool {
+        self.reset_every_output().is_ok()
+    }
+
     // `resync` is deliberately NOT overridden: the default `false` is the correct answer. There is
     // no CTM manager to re-bind — the socket is the whole surface and a lost connection is simply
     // re-dialled by the next request — so a rebind has nothing to do. Re-asserting is the
@@ -1235,5 +1247,45 @@ mod tests {
         assert!(last.contains(r#""ColorMatrix""#), "{last}");
         assert!(last.contains(r#""Reset":null"#), "{last}");
         assert!(!last.contains(r#""Set""#), "{last}");
+    }
+
+    /// 🔴 **LIFECYCLE-4: THE TRAIT METHOD SENDS ONE `{"Reset":null}` PER LIVE OUTPUT AND REPORTS
+    /// `true`.**
+    ///
+    /// D20/BACKEND-6: the restore is one `Reset` per live output, never an omission — an output
+    /// that were merely skipped would keep whatever the last frame wrote. The fixture serves TWO
+    /// live outputs, so the witness asserts BOTH names on the recorded bytes; a method that
+    /// returned `true` without resetting (mutation M3) finds zero `Reset` requests and goes red.
+    #[test]
+    fn niri_destroy_ctm_manager_resets_every_live_output_and_reports_true() {
+        let fx = fixture(&[
+            Rule::version("v"),
+            Rule::outputs(niri_ipc::live_two_outputs()),
+            Rule::output_config_changed(),
+        ]);
+        let mut be = NiriBackend::new(fx.path());
+
+        assert!(
+            be.destroy_ctm_manager(),
+            "a backend whose manager exists must report the restore"
+        );
+
+        let sent = fx.requests();
+        let resets: Vec<&String> = sent
+            .iter()
+            .filter(|l| l.contains(r#""Reset":null"#))
+            .collect();
+        assert_eq!(
+            resets.len(),
+            2,
+            "one `Reset` per live output, never an omission; the fixture received {sent:?}"
+        );
+        for name in ["eDP-1", "HDMI-A-1"] {
+            let needle = format!(r#""output":"{name}""#);
+            assert!(
+                resets.iter().any(|l| l.contains(&needle)),
+                "output {name} must receive its own `Reset`: {sent:?}"
+            );
+        }
     }
 }
