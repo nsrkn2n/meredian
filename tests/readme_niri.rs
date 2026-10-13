@@ -302,3 +302,26 @@ fn the_doc_carries_the_backend_nine_literal_and_the_every_output_rule() {
         "the README's niri section and the doc must carry the SAME BACKEND-9 literal, verbatim"
     );
 }
+
+#[test]
+fn the_doc_carries_the_dated_verified_on_this_host_evidence() {
+    // If the heading is dropped the slice helper PANICS with the heading named, so
+    // "the section was deleted" is a failure here rather than a silent pass.
+    let slice = section(DOC, "## Verified on this host");
+    let absent = missing(
+        slice,
+        &[
+            "unstable 2026-10-08 (commit cf4c504cfb858d71f96154dd63ee66006fb33c2e)",
+            "2026-10-12",
+            r#"applied: "warm""#,
+            "identity reset sent to every niri output",
+            "does **not** restore the panels",
+        ],
+    );
+    assert!(
+        absent.is_empty(),
+        "the doc's live-evidence section must name the measured niri build, the date, the warm \
+         applied frame, the every-output reset and the measured correction that the daemon's own \
+         shutdown does not restore; missing {absent:?}"
+    );
+}

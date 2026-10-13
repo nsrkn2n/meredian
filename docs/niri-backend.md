@@ -252,3 +252,42 @@ not standardization — and it is not required.
 - `docs/outputs-report.md` — the output report every backend shares.
 - `src/adapters/niri.rs` — the adapter itself; its module doc carries the same
   invariants at the code's own altitude.
+
+## Verified on this host
+
+Everything above was measured against a live fork on this machine — not taken
+from a specification, and not paraphrased. The host runs niri
+`unstable 2026-10-08 (commit cf4c504cfb858d71f96154dd63ee66006fb33c2e)` at
+`$NIRI_SOCKET=/run/user/1000/niri.wayland-1.2437.sock`; the date is 2026-10-12.
+
+- `meredian probe` → **exit 0**: `capability: Matrix` · `result: Present` ·
+  `verify: applied, not verifiable (niri reports no CTM read-back)`.
+- `meredian status` → **exit 0**: `compositor: niri (decided: niri, hint: none,
+  authoritative: true)` · `capability: Matrix` · `write path: available`.
+- `meredian outputs` → **exit 0**: both live outputs — `HDMI-A-1` and `eDP-1` —
+  reported `Stable` and `selected`, and `--json` carried `mirror_of: null` for
+  both, as the no-mirroring-data rule requires.
+- **The raw socket, by hand:** `{"Version":null}` answered the banner above;
+  `{"Outputs":null}` answered the two-output map; an identity `Set` and a
+  `Reset` each answered `{"Ok":{"OutputConfigChanged":"Applied"}}` — so the
+  fork's action is live on this build.
+- **A short `meredian run` against the real socket:** hydration's identity apply
+  reported `outputs=2 committed=2`, the daemon resumed a mid-fade startup window
+  ("the first frame will be the interpolated value rather than identity"), and
+  while it ran, `meredian status --json` reported `desired: "warm"` and
+  **`applied: "warm"`** — a real non-identity frame written through this adapter,
+  which the daemon records only after a successful reconcile. `SIGTERM` produced
+  a clean shutdown (**exit 0**), then `meredian reset` sent the identity `Reset`
+  to every live output (**exit 0** — "identity reset sent to every niri output
+  (there is no read-back, so the reset cannot be confirmed)"), and a follow-up
+  `meredian probe` still exited 0.
+- ⚠️ **Measured, and it corrects an assumption worth knowing:** the `run`
+  process's own shutdown does **not** restore the panels — the production
+  destroyer is unset, so shutdown destroys nothing — which makes the explicit
+  `meredian reset` the restore, not a belt-and-braces duplicate of one.
+
+⚠️ **What this host does not witness: the pixels.** Whether the panels visibly
+warm and cool, and how the fade looks at the 300 s re-assert boundary or across
+a hotplug, is a human check. It is recorded in
+`.planning/gsd-autonomous-needs-human.md` (§27) and nothing in this repository
+claims it until a human has looked.
