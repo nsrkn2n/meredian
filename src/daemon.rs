@@ -34,20 +34,30 @@
 //! hold its output maps. `src/adapters/hyprland.rs` is **not** in this plan's `files_modified`, and
 //! unifying two dispatch states is a refactor of a 1300-line Phase-2 file with 17 tests.
 //!
-//! **SO THIS PLAN USES `calloop::generic::Generic<Connection>` AS THE FD SOURCE AND CALLS THE
-//! ADAPTER'S EXISTING `pump()`.** That is:
+//! ## 🔴 NO FD SOURCE IS INSERTED TODAY — THE DISPATCH RUNS AT PROBE/RE-ASSERT CADENCE
 //!
-//! * still a real `calloop` source on the real connection fd — no hand-rolled
-//!   Wayland low-level read-prepare loop, which is what P-17 forbids and what busy-spun at 100 % CPU.
-//!   ⚠️ The forbidden function's own name is deliberately NOT spelled in this file: a test counts it
-//!   and a doc comment naming it would satisfy the count on its own. See `daemon_lifecycle.rs`;
-//! * still ONE loop owning ALL of `AppState` by value;
-//! * still one clock read per iteration;
-//! * and it needs no change to any Phase-2 adapter.
+//! ⚠️ **CORRECTED BY 11-03 (AUDIT F7).** An earlier version of this doc claimed the loop inserted
+//! `calloop::generic::Generic<Connection>` over the adapter's connection as its fd source. **No
+//! such source exists.** `Generic` is inserted nowhere in `run_code` — measured: the loop's sources
+//! are the ONE message channel, the signals, the 20 Hz fade tick and the re-assert timer. `Generic`
+//! over the connection is the DESIGNED shape, not a shipped one, and this doc now says so instead
+//! of describing a source a reader would grep for and never find.
 //!
-//! `WaylandSource` is therefore **not used yet**. Unifying the dispatch state so it can be is the
-//! named follow-up, and it is a real decision rather than a shortcut. The seam is recorded here and
-//! in `03-04-SUMMARY.md` so 03-05..03-08 inherit a measured shape instead of re-deriving this.
+//! What dispatches the adapter's pending Wayland events today is [`reassert`]'s first step:
+//! `CtmBackend::resync` calls the adapter's own `pump()`, and `resync` has exactly one caller —
+//! that re-assert pass — while `backend.events()` is drained only by `src/adapters/probe.rs` (a
+//! reporting path, not the loop). So adapter events are observed at **probe/re-assert cadence**
+//! and at no other time; [`AppState::outputs_changed`]'s own doc records the same measured fact.
+//!
+//! Closing the seam — a real fd source that dispatches adapter events BETWEEN passes — needs a new
+//! trait dispatch method plus a feature-gated `Generic` source, which is a larger change than this
+//! phase owns. The decision and its cost are recorded in `03-04-SUMMARY.md` **§10.2** and in the
+//! needs-human ledger, so no later plan re-derives it. Until then this doc states the cadence, and
+//! the `#[cfg(any())] mod unreachable_seam` below keeps the type-level half checkable.
+//!
+//! `WaylandSource` is therefore **not used yet**, and the rest of the shipped shape stands: ONE
+//! loop owns ALL of `AppState` by value, one clock read per iteration, and no Phase-2 adapter
+//! changes.
 //!
 //! ## THREE OF THE PLAN'S NAMED TYPES DO NOT EXIST IN `calloop` 0.14.5
 //!
@@ -432,6 +442,22 @@ pub struct AppState {
     /// fired message was handled". Without the latch each of those ticks would ping again, and
     /// the engine would be told to advance once per tick.
     pub transition_fired: bool,
+
+    /// 🔴 **11-03 / AUDIT F7: THE LAST REPORTED DAEMON-SIDE ERROR'S `Display`, `None` WHEN THE
+    /// LATCH IS CLEAR.**
+    ///
+    /// The daemon used to discard the outcome of the fade tick and of the re-assert, so an apply
+    /// error the adapter NAMED — a conflict, an unavailable surface — died in a dropped `Result`
+    /// while `probe`/`status` named the same failure. [`report_error_once`] keys on this string:
+    /// a DIFFERENT error prints immediately, the SAME one stays quiet, and [`note_ok`] clears it
+    /// so a recurrence after a healthy pass is news again.
+    ///
+    /// ⚠️ **A PLAIN FIELD ON A SINGLE-OWNER STRUCT**, for the reason `location_last` is one: one
+    /// writer (the loop thread, at the three reporting sites) and one reader (the same thread, at
+    /// the next site). That is not shared state, so it needs no lock — and LIFECYCLE-1 forbids
+    /// one. It spells none of the interior-mutability constructors `tests/daemon_lifecycle.rs`
+    /// counts.
+    pub last_error_report: Option<String>,
 }
 
 impl AppState {
@@ -525,6 +551,10 @@ impl AppState {
             transition_armed: None,
             transition_token: None,
             transition_fired: false,
+            // 🔴 11-03 / AUDIT F7: no error has been reported yet, so the latch is clear — the
+            // first failing pass prints, and an identical failure after it stays quiet until a
+            // healthy pass re-arms it.
+            last_error_report: None,
         }
     }
 
@@ -1267,9 +1297,10 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     // `anchor + duration`. It is called AFTER the reconcile so a failing adapter write cannot
     // swallow the boundary — the fade DID complete either way.
     //
-    // ⚠️ `TickOutcome` is DELIBERATELY UNCHANGED. `run_code`'s fade-tick callback discards it
-    // (`let _ = tick(...)`), so growing the struct would widen every construction site for a field
-    // nobody reads.
+    // ⚠️ `TickOutcome` is DELIBERATELY UNCHANGED. `run_code`'s fade-tick callback reads
+    // `outcome.committed` through the once-per-distinct-error latch ([`report_error_once`]) and
+    // nothing else, so growing the struct would widen every construction site for a field nobody
+    // reads.
     publish_fade_boundary(state);
     // 🔴 10-02 / LIFECYCLE-5 + AUDIT F4: THE WATCHDOG IS SERVED FROM THIS TICK.
     //
@@ -1408,6 +1439,36 @@ pub fn reassert(state: &mut AppState, sample: TimeSample) -> TickOutcome {
         committed,
         shadow_dropped: false,
     }
+}
+
+/// 🔴 **11-03 / AUDIT F7: REPORT A DAEMON-SIDE APPLY ERROR ONCE PER DISTINCT ERROR — AND RE-ARM
+/// THE LATCH ON RECOVERY.**
+///
+/// Audit F7: the daemon discarded the outcome of both passes, so a conflict or refusal the adapter
+/// NAMES in its [`AdapterError`] `Display` died in a dropped `Result` — the journal was silent
+/// about exactly the failures `probe`/`status` name. The journal line itself is the caller's; the
+/// DECISION — print now or stay quiet — is this function's, and it is keyed on the error's own
+/// `Display`:
+///
+/// * a DIFFERENT error prints immediately;
+/// * the SAME error does not repeat — a 20 Hz tick against a refusing adapter must not turn the
+///   journal into a flood;
+/// * [`note_ok`] clears the latch, so the same failure after a healthy pass is news again rather
+///   than silence forever.
+///
+/// Returns `true` when the caller should print.
+pub fn report_error_once(state: &mut AppState, err: &AdapterError) -> bool {
+    let text = err.to_string();
+    if state.last_error_report.as_deref() == Some(text.as_str()) {
+        return false;
+    }
+    state.last_error_report = Some(text);
+    true
+}
+
+/// A successful pass clears the error latch, so a recurrence is reported again.
+pub fn note_ok(state: &mut AppState) {
+    state.last_error_report = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,8 +1706,12 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             if let Some(timer) = out.transition_timer {
                 state.generation = timer.generation;
             }
+            // 🔴 11-03 / AUDIT F7: the third reporting site, through the SAME latch — a resumed
+            // frame that cannot be committed is an apply error like any other, and it must not
+            // be able to repeat once per resume.
             if let Some(frame) = out.frame
                 && let Err(e) = commit_all(state, &frame)
+                && report_error_once(state, &e)
             {
                 eprintln!(
                     "meredian: the resumed frame could not be committed ({e}); the next \
@@ -2747,7 +2812,22 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
             if post_resume_if_skewed(state, &resume_sender, sample) {
                 // The handler does the work for this sample; nothing else may run for it.
             } else {
-                let _ = tick(state, sample);
+                // 🔴 11-03 / AUDIT F7: THE TICK'S OUTCOME IS READ, NOT DISCARDED. The `Ok` arm
+                // re-arms the error latch; the `Err` arm's line carries the adapter's own
+                // `Display` verbatim, so a named refusal reaches the journal instead of dying in
+                // a dropped `Result` — and a repeated identical failure does not spam it.
+                let outcome = tick(state, sample);
+                match outcome.committed {
+                    Ok(_) => note_ok(state),
+                    Err(e) => {
+                        if report_error_once(state, &e) {
+                            eprintln!(
+                                "meredian: the fade tick could not apply a frame ({e}); the next \
+                                 tick retries"
+                            );
+                        }
+                    }
+                }
                 // 🔴 09-01 / F1: THE SCHEDULE'S TRANSITION IS ARMED AND FIRED HERE. The 20 Hz
                 // fade tick IS the timer CORE-11 describes: a `Ping` cannot carry a deadline, so
                 // this callback compares the armed instant against the sample above and re-pings
@@ -2807,7 +2887,21 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
         let _reassert_token: RegistrationToken =
             match loop_handle.insert_source(timer, move |_, _, state| {
                 let sample = sample_now(state.engine.snapshot().offset);
-                let _ = reassert(state, sample);
+                // 🔴 11-03 / AUDIT F7: the re-assert's outcome is read through the SAME latch as
+                // the fade tick's — one mechanism, so a refusal cannot be reported by one pass
+                // and swallowed by the other.
+                let outcome = reassert(state, sample);
+                match outcome.committed {
+                    Ok(_) => note_ok(state),
+                    Err(e) => {
+                        if report_error_once(state, &e) {
+                            eprintln!(
+                                "meredian: the re-assert pass could not apply a frame ({e}); the \
+                                 next pass retries"
+                            );
+                        }
+                    }
+                }
                 // Re-arm for the NEXT interval from NOW, not from the scheduled instant: a pass
                 // that took longer than the interval must not schedule the next one in the past,
                 // which is how a periodic source becomes a busy loop.

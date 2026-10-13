@@ -445,8 +445,11 @@ fn the_production_callback_wires_the_producer() {
     let post_at = src
         .find("post_resume_if_skewed(state")
         .expect("the producer call is in the source");
+    // ⚠️ 11-03 renamed this binding: the callback now READS the outcome through the
+    // once-per-distinct-error latch (`let outcome = tick(...)`), so the anchor moves with the
+    // spelling. The claim it proves — the producer sits BEFORE the tick — is unchanged.
     let tick_at = src
-        .find("let _ = tick(state, sample);")
+        .find("let outcome = tick(state, sample);")
         .expect("the tick call is in the source");
     assert_eq!(
         src.matches("post_resume_if_skewed(state").count(),
