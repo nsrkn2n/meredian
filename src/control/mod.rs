@@ -334,6 +334,31 @@ pub trait ControlDispatch: Send + Sync + 'static {
         let unknown = || String::from("unknown");
         (unknown(), unknown(), unknown())
     }
+
+    /// 🔴 **CONTROL-2's LIVE TRANSITION NUMBERS: `(t, transitioning, next_transition)` — READ
+    /// FROM THE LOOP, NEVER FABRICATED.**
+    ///
+    /// `t` is `Snapshot::progress` — the RAW ramp parameter, transition-local (`0.0` at fade
+    /// start, `1.0` at completion), never curve-applied and never "how much tint is applied" (the
+    /// distinction is documented at [`StatusReport`]). `transitioning` is `0.0 < t < 1.0` —
+    /// literally mid-ramp, not "a transition exists somewhere". `next_transition` is the
+    /// schedule's armed deadline, or `None` when it will not fire one — which is exactly what
+    /// [`Override::Disabled`] means.
+    ///
+    /// ⚠️ **THE DEFAULT IS THE ANSWER FOR "CANNOT ANSWER", NOT A PLACEHOLDER** — the same posture
+    /// [`ControlDispatch::status_extras`] takes: a dispatcher with no loop to ask genuinely has no
+    /// transition to report, and `(0.0, false, None)` is the honest reading. An implementation
+    /// that CAN ask overrides this with a real round trip (`daemon::ControlPlane` does, over
+    /// `CoreMsg::Snapshot`). A fabricated number here would be the `status --json` surface lying
+    /// about the fade — the defect audit F5 recorded.
+    ///
+    /// 🔴 **AUDIT F5'S HISTORY, RECORDED RATHER THAN DELETED:** until 10-03 the three values were
+    /// hardcoded constants inside `dbus_iface`'s `status()` while the daemon computed two of them
+    /// and the control layer discarded them — so a screen mid-fade read `t = 0.0`. The constants
+    /// are gone; this method is the read that replaced them.
+    fn status_times(&self) -> (f64, bool, Option<chrono::DateTime<chrono::Utc>>) {
+        (0.0, false, None)
+    }
 }
 
 /// CONTROL-2's fixed interface, plus the RECORDED AMENDMENT that adds the `Override` property.
@@ -398,6 +423,14 @@ pub mod dbus_iface {
         fn ask(&self, verb: Verb, arg: Option<bool>) -> zbus::fdo::Result<super::Override> {
             let (tx, rx) = std::sync::mpsc::channel();
             self.dispatch.dispatch(verb, arg, tx);
+            // 🔴 **AUDIT F5'S RECORDED DECISION: THE `_enabled`/`_t`/`_transitioning` DISCARDS
+            // STAY.** This reply belongs to a CHANGING method (`Toggle`, `Off`, `SetEnabled`) and
+            // its job here is the resulting override. The other three values in the tuple are what
+            // `Status()` reads — and `Status()` is a READ: it cannot dispatch a verb, so it reads
+            // the engine's `Snapshot` through `status_times()` instead of reusing this reply. The
+            // alternative (threading this tuple into `Status()`) would make a read depend on a
+            // verb's reply — a status surface that can only answer after a change, and the reason
+            // `status_times()` exists as its own round trip.
             rx.recv()
                 .map(|(next, _enabled, _t, _transitioning)| next)
                 .map_err(|e| zbus::fdo::Error::Failed(format!("the control loop went away: {e}")))
@@ -568,8 +601,18 @@ pub mod dbus_iface {
 
         /// ⚠️ `Status` is a READ. It posts nothing to the loop, so it cannot be observed as a state
         /// change and cannot itself change state. The three `t`/`transitioning`/`next_transition`
-        /// values below are placeholders filled in by `04-03`, which is the only layer that can read
-        /// the engine's `Snapshot`; until then they are honest zeros rather than invented numbers.
+        /// values are READ FROM THE LOOP through `status_times()` — a bounded round trip to the
+        /// engine's `Snapshot`, the same shape `status_extras()` takes. Until 10-03 they were
+        /// hardcoded constants here (`0.0`, `false`, a NULL optional) while the daemon computed
+        /// two of them and this layer discarded them (audit F5); the constants' history is kept
+        /// in `ControlDispatch::status_times`'s doc rather than deleted.
+        ///
+        /// 🔴 `next_transition` IS NULL UNDER `Override::Disabled`, even when the engine's
+        /// snapshot still carries a deadline: the engine keeps the schedule it already resolved
+        /// and only DECLINES to arm the timer, so the snapshot can name an instant the daemon
+        /// will never fire. `StatusReport::next_transition`'s own doc settles the reading —
+        /// `None` "when the schedule will not fire one", "which is exactly what
+        /// `Override::Disabled` means". The already-read `now` decides it; no second round trip.
         ///
         /// 🔴 **RESILIENCE-4 / RESILIENCE-5: THE LAST THREE INSERTS ARE THE HONEST-STATUS HALF, AND
         /// THEY ARE `D-Bus` STRINGS BECAUSE A BOOLEAN CANNOT SAY WHAT P-5 REQUIRES.** `desired` and
@@ -587,15 +630,27 @@ pub mod dbus_iface {
             let mut map = HashMap::new();
             map.insert("enabled".to_string(), OwnedValue::from(now.enabled()));
             map.insert("override".to_string(), OwnedValue::from(now.as_u()));
-            map.insert("t".to_string(), OwnedValue::from(0.0_f64));
-            map.insert("transitioning".to_string(), OwnedValue::from(false));
+            let (t, transitioning, next_transition) = self.dispatch.status_times();
+            map.insert("t".to_string(), OwnedValue::from(t));
+            map.insert("transitioning".to_string(), OwnedValue::from(transitioning));
             // `Option<T>` is NOT convertible into an `OwnedValue` (measured: the impl list is
             // `From<Optional<V>>`), so the "no next transition" value is a zvariant `Optional`
             // holding `None` — which serialises as a D-Bus NULL, the correct wire form for an
             // absent timestamp. `i64` is a unix timestamp, not a count.
+            //
+            // 🔴 NULL UNDER `Disabled` EVEN IF THE SNAPSHOT STILL CARRIES A DEADLINE — the engine
+            // SUPPRESSES the timer without clearing the schedule's resolved intent (see this
+            // method's doc), and a deadline that will not fire must not be reported as one.
+            // `now` was read above for `enabled`/`override`; this needs no second round trip.
             map.insert(
                 "next_transition".to_string(),
-                OwnedValue::from(zbus::zvariant::Optional::<i64>::from(None)),
+                OwnedValue::from(zbus::zvariant::Optional::<i64>::from(
+                    if now == super::Override::Disabled {
+                        None
+                    } else {
+                        next_transition.map(|dt| dt.timestamp())
+                    },
+                )),
             );
             // 🔴 APPENDED, NEVER INTERLEAVED: the insertion order here mirrors `STATUS_KEYS` because
             // that array IS the contract and `control::client::render_status_json` reads its three

@@ -2024,6 +2024,47 @@ impl control::ControlDispatch for ControlPlane {
             }
         }
     }
+
+    /// 🔴 **CONTROL-2's LIVE TRANSITION NUMBERS, FROM THE ENGINE'S OWN `Snapshot`.**
+    ///
+    /// The shape is deliberately identical to [`ControlPlane::current`] and
+    /// [`ControlPlane::status_extras`]: post ONE message, wait at most [`REPLY_TIMEOUT`], and on
+    /// no answer say something true rather than something convenient. `CoreMsg::Snapshot` is
+    /// already a pure READ (it mutates nothing and reads no clock), so `Status()` stays a read.
+    ///
+    /// ⚠️ **`(0.0, false, None)` IS THE ANSWER FOR A LOOP THAT CANNOT ANSWER — NEVER A
+    /// FABRICATED NUMBER.** A vanished loop must not report a fade that is not happening; the
+    /// honest zeros are the same posture `status_extras`' `"unknown"` triple takes.
+    ///
+    /// 🔴 `t` IS `Snapshot::progress` — the RAW ramp parameter, whose own doc says "never
+    /// curve-applied" — and `transitioning` is `0.0 < t < 1.0`, i.e. literally mid-ramp. The
+    /// alternative for `transitioning` — comparing the armed deadline against a FRESH `now` —
+    /// would need a second clock read, which this whole design exists to avoid; the dispatch
+    /// round trip at `src/daemon.rs`'s `dispatch` already made the same measured call.
+    /// `next_transition` is `Snapshot::schedule.armed_at_utc`, the schedule's own armed intent.
+    /// (The D-Bus layer nulls it under `Override::Disabled`, where the engine SUPPRESSES the
+    /// timer and a deadline that will not fire must not be reported as one.)
+    fn status_times(&self) -> (f64, bool, Option<DateTime<Utc>>) {
+        let (tx, rx) = channel();
+        if self.inward.send(CoreMsg::Snapshot { reply: tx }).is_err() {
+            eprintln!(
+                "meredian: the control loop is gone; reporting the transition numbers as unknown"
+            );
+            return (0.0, false, None);
+        }
+        match rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(snapshot) => {
+                let t = snapshot.progress;
+                (t, t > 0.0 && t < 1.0, snapshot.schedule.armed_at_utc)
+            }
+            Err(_) => {
+                eprintln!(
+                    "meredian: the control loop did not answer a status-times read within {REPLY_TIMEOUT:?}"
+                );
+                (0.0, false, None)
+            }
+        }
+    }
 }
 
 /// 🔴 CLAIM THE NAME, REGISTER THE INTERFACE, AND FAIL WITHOUT KILLING THE DAEMON.
