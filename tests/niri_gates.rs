@@ -618,9 +618,17 @@ fn the_module_map_declares_five_modules_and_no_prose_count() {
 /// mutation 5); a hand-written raw request line.
 #[test]
 fn the_json_wire_forms_are_null_and_never_the_rust_ism() {
-    // Assembled at RUNTIME, both needles.
+    // Assembled at RUNTIME, both spellings of both forms.
     let valid = ["{\"Outputs\":", "null}"].concat();
     let invalid = ["{\"Outputs\":", "None}"].concat();
+    // 🔴 THE RUST-SOURCE SPELLING, AND WHY THE FIRST DRAFT OF THIS GATE MISSED IT. A raw byte
+    // literal or an escaped string writes its quotes as `\"`, so a source file that really sends
+    // the Rust-ism carries `{\"Outputs\":None}` — and a needle for the JSON-ish spelling alone
+    // cannot see it. MEASURED by this plan's mutation 5: a `b"{\"Outputs\":None}"` raw request
+    // left the single-spelling gate GREEN while the byte-level witnesses went red. This second
+    // spelling is the closure, and the campaign record carries the finding rather than smoothing
+    // it over.
+    let invalid_escaped = ["{\\", "\"Outputs\\\":", "None}"].concat();
 
     // The adapter's SHIPPED half: everything before its first `#[cfg(test)]`.
     let shipped = ADAPTER
@@ -628,11 +636,14 @@ fn the_json_wire_forms_are_null_and_never_the_rust_ism() {
         .next()
         .expect("the adapter has a shipped half");
     let shipped_code = code_lines(shipped).join("\n");
-    assert!(
-        !shipped_code.contains(&invalid),
-        "🔴 mutation: the Rust-ism `{invalid}` in the adapter's SHIPPED code. It is not JSON; the \
-         real socket refuses it, and a request that cannot be parsed is a write that never happens"
-    );
+    for spelling in [&invalid, &invalid_escaped] {
+        assert!(
+            !shipped_code.contains(spelling.as_str()),
+            "🔴 mutation: the Rust-ism in the adapter's SHIPPED code, spelled `{spelling}`. It is \
+             not JSON; the real socket refuses it, and a request that cannot be parsed is a write \
+             that never happens"
+        );
+    }
     assert!(
         shipped_code.contains("\"Outputs\": null"),
         "the shipped request's source form must spell the value `null` (the serialized bytes are \
@@ -641,10 +652,20 @@ fn the_json_wire_forms_are_null_and_never_the_rust_ism() {
 
     // The fixture: comments dropped, because its own doc names the invalid form to forbid it.
     let fixture_code = code_lines(FIXTURE).join("\n");
+    for spelling in [&invalid, &invalid_escaped] {
+        assert!(
+            !fixture_code.contains(spelling.as_str()),
+            "🔴 mutation: the Rust-ism in tests/niri_ipc/mod.rs's code, spelled `{spelling}`. The \
+             fixture may DISCUSS it in a comment; it must never serve it"
+        );
+    }
+
+    // PLANTED POSITIVE: the escaped spelling is what a Rust source file really carries, so the
+    // counter must see it in a synthetic raw-bytes line.
+    let planted = format!("let b = b\"{invalid_escaped}\";");
     assert!(
-        !fixture_code.contains(&invalid),
-        "🔴 mutation: the Rust-ism `{invalid}` in tests/niri_ipc/mod.rs's code. The fixture may \
-         DISCUSS it in a comment; it must never serve it"
+        planted.contains(&invalid_escaped),
+        "the planted positive must carry the escaped spelling, or the check above is vacuous"
     );
 
     // Both files must carry the valid form somewhere a reader can see it.
