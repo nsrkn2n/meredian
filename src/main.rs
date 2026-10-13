@@ -458,6 +458,19 @@ fn reset_exit_code(bound: bool) -> std::process::ExitCode {
 /// ⚠️ `CtmBackend` has NO `reset` method (src/backend.rs:216), and `HyprlandBackend::reset()` is
 /// inherent — so `Box<dyn CtmBackend>` cannot carry it. That is why this calls a `#[cfg]`-paired
 /// helper returning the CONCRETE type, rather than reusing `hyprland_backend()`.
+///
+/// 🔴 **08-02 / D20: THE NIRI SIBLING, AND IT CLOSES A LIE RATHER THAN ADDING A FEATURE.**
+/// Before it, `run_reset` reached only `hyprland_backend_concrete()`, which is `None` on niri — so
+/// on a host where a very real tint was on screen the command printed "there was nothing to
+/// restore" and exited 2. A restore path that reports a nothing-to-restore verdict it did not earn
+/// is worse than no restore path, so the arm exists. It sends `{"Reset":null}` to EVERY live output
+/// (BACKEND-6 applies to the restore too) and reuses [`reset_exit_code`] unchanged.
+///
+/// ⚠️ **THE DISPATCH IS ONE `detect_here()`, NOT AN ENVIRONMENT SNIFF.** Reading `NIRI_SOCKET`
+/// directly here would answer "yes" for a stale path that answers nothing, and `reset` would then
+/// claim to have restored a compositor that is not there. Detection performs the roundtrip (D5), so
+/// the arm is only taken when a niri socket actually answered — the same one-read-per-command
+/// discipline `run_probe` and `run_status` already keep.
 fn run_reset(args: &[std::ffi::OsString]) -> ExitCode {
     let mut quiet = false;
     for flag in args {
@@ -474,19 +487,60 @@ fn run_reset(args: &[std::ffi::OsString]) -> ExitCode {
             }
         }
     }
-    match hyprland_backend_concrete() {
-        Some(mut backend) => {
-            backend.reset(); // -> mgr.destroy(); the vendored XML guarantees identity on all outputs
-            if !quiet {
-                println!("meredian: CTM manager destroyed; every output is back to identity");
+    let detection = detect::detect_here();
+    match detection.kind {
+        detect::CompositorKind::Niri => match niri_backend_concrete() {
+            Some(mut backend) => {
+                // BACKEND-6: every LIVE output, never a selected subset. The message does NOT claim
+                // the screen is back to identity — there is no read-back (D9), so the honest
+                // wording is that the restore was SENT.
+                match backend.reset_every_output() {
+                    Ok(()) => {
+                        if !quiet {
+                            println!(
+                                "meredian: identity reset sent to every niri output (there is no \
+                                 read-back, so the reset cannot be confirmed)"
+                            );
+                        }
+                        reset_exit_code(true)
+                    }
+                    Err(e) => {
+                        if !quiet {
+                            eprintln!(
+                                "meredian: the niri reset was refused on at least one output: {e}"
+                            );
+                        }
+                        reset_exit_code(false)
+                    }
+                }
             }
-            reset_exit_code(true)
-        }
-        None => {
-            if !quiet {
-                eprintln!("meredian: no CTM manager is bound, so there was nothing to restore");
+            None => {
+                if !quiet {
+                    eprintln!("meredian: no CTM manager is bound, so there was nothing to restore");
+                }
+                reset_exit_code(false) // ⚠️ `quiet` is NOT threaded in here. Ever.
             }
-            reset_exit_code(false) // ⚠️ `quiet` is NOT threaded in here. Ever.
+        },
+        _ => {
+            match hyprland_backend_concrete() {
+                Some(mut backend) => {
+                    backend.reset(); // -> mgr.destroy(); the vendored XML guarantees identity on all outputs
+                    if !quiet {
+                        println!(
+                            "meredian: CTM manager destroyed; every output is back to identity"
+                        );
+                    }
+                    reset_exit_code(true)
+                }
+                None => {
+                    if !quiet {
+                        eprintln!(
+                            "meredian: no CTM manager is bound, so there was nothing to restore"
+                        );
+                    }
+                    reset_exit_code(false) // ⚠️ `quiet` is NOT threaded in here. Ever.
+                }
+            }
         }
     }
 }
@@ -520,6 +574,36 @@ fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandB
 #[cfg(not(feature = "backend-hyprland"))]
 fn hyprland_backend_concrete() -> Option<meredian::adapters::hyprland::HyprlandBackend> {
     None
+}
+
+/// 🔴 **08-02 / D11+D20: THE NIRI CONCRETE BACKEND — and it has ONE arm, which is the point.**
+///
+/// `hyprland_backend_concrete()` above is `#[cfg]`-paired because its TYPE is configured out when
+/// `backend-hyprland` is off, and the pre-existing E0433 in the non-hyprland arm is the record of
+/// what happens when the two arms disagree. `src/adapters/niri.rs` is UNGATED — it imports
+/// `crate::backend`, `crate::core::mat3` and `serde_json` and no protocol crate — so the type
+/// exists in every combination and a `cfg` pair here would be **decoration**, not safety. Adding
+/// one would be worse than useless: it would assert a distinction the build does not have, and a
+/// reader would reasonably conclude the module was gated when it is not.
+///
+/// ⚠️ **THE "BOTH ARMS THE SAME TYPE" INVARIANT IS THEREFORE SATISFIED TRIVIALLY.** One arm, one
+/// type. The invariant exists to stop a type mismatch the default build cannot see; an ungated
+/// helper cannot produce one, which is measured rather than argued — see
+/// `tests/niri_surfaces.rs::niri_backend_has_one_ungated_arm_and_the_hyprland_pair_is_untouched`.
+///
+/// The body reads [`detect::NIRI_SOCKET_VAR`] and hands the path to the adapter, which owns the
+/// connection. **The environment read is HERE and nowhere else** (D5): the detector's seam performs
+/// the reachability roundtrip, and this performs the connect. Neither re-implements the other.
+fn niri_backend_concrete() -> Option<meredian::adapters::niri::NiriBackend> {
+    let socket = std::env::var_os(detect::NIRI_SOCKET_VAR)?;
+    // An EMPTY variable is PRESENT, not absent — the same rule `detect::env_pass` applies to
+    // `HYPRLAND_INSTANCE_SIGNATURE`. `UnixStream::connect("")` would fail anyway, but failing
+    // here means the answer is a deliberate `None` rather than an adapter error the caller has to
+    // classify.
+    if socket.is_empty() {
+        return None;
+    }
+    meredian::adapters::niri::NiriBackend::connect(std::path::Path::new(&socket)).ok()
 }
 
 /// The XDG data directory the basedir spec defaults to.
@@ -617,11 +701,12 @@ fn desktop_file_advisory(id: &str, search_dirs: Vec<PathBuf>) {
 /// them once, before the location thread. See `daemon::run_code`'s own note on why they cannot be
 /// re-derived inside the loop.
 ///
-/// ⚠️ On THIS host this returns 2 before the loop starts: niri implements no CTM protocol, so
-/// `hyprland_backend_concrete()` is `None`. That is the correct answer and it is NOT a failure — it is
-/// the same "no capability" verdict `meredian probe` already reports. The loop itself is exercised
-/// offline by `tests/daemon_lifecycle.rs` against `FakeBackend`; running it against the REAL adapter
-/// is needs-human, because it needs a compositor that implements `hyprland_ctm_control_manager_v1`.
+/// ⚠️ On THIS host this now builds the **niri** backend (08-02) and runs the real loop: niri is
+/// detected from `NIRI_SOCKET` plus a `Version` roundtrip (D5), and the fork's `ColorMatrix` is a
+/// real write path (D9). Before 08-02 it returned 2 before the loop started, because niri
+/// implements no `hyprland_ctm_control_manager_v1` — that was the correct answer for what the
+/// build could see and is now a wrong one. `tests/daemon_lifecycle.rs` still exercises the loop
+/// offline against `FakeBackend`; what is needs-human is the ON-PIXEL half on real panels.
 ///
 /// ⚠️ **The readiness signal is sent by `daemon::start_after_hydration`, not here.** LIFECYCLE-5 requires
 /// it AFTER hydration completes, so it must not be sent on this path — this function IS the hydration.
@@ -692,21 +777,87 @@ fn run_loop(
         }
     };
 
-    // `mut` because hydration drives the BARE `CtmBackend::probe` on it, and a probe is `&mut self`.
+    // 🔴 08-02 / D19 — **DETECTION HAPPENS HERE, INSIDE THE LOOP, AT EXACTLY THE STATEMENT THAT
+    // USED TO CALL `hyprland_backend_concrete()` ALONE.** It does NOT move above `run_loop`: the
+    // plan's own option ("thread the compositor contact in as a parameter") would break the pinned
+    // ordering witnesses, because `tests/hydration_order.rs` and `tests/daemon_cli.rs` both assert
+    // that `load_and_run`'s only compositor-touching statement is the `run_loop(` call. So the loop
+    // detects, once, exactly where the backend is built.
     //
+    // ⚠️ **THE COMPOSITOR CONTACT DOES NOT MOVE EARLIER WITHIN THE LOOP EITHER.** The zone resolver
+    // above is still the FIRST failure-capable statement (LIFECYCLE-2 / LIFECYCLE-7): a `TZ`
+    // failure has to be able to exit without a socket being dialled, and `detect_here` performs two
+    // roundtrips (the Wayland probe and the niri socket).
+    //
+    // 🔴 08-02 / D11 — **THE DISPATCH, AND THE ERASED-TYPE RULE THAT MAKES IT ONE BINDING.** Both
+    // arms produce `Box<dyn CtmBackend>`, the type `hyprland_backend()`'s doc records as the whole
+    // reason that helper is boxed in both of its arms. That rule is what lets the dispatch be two
+    // arms of one `match` instead of two copies of the daemon startup below.
+    //
+    // 🔴 **WHY THE GATE IS A CLOSURE AND NOT A SECOND CALL SITE.**
+    // `tests/output_mirror.rs` counts the D3 gate's call sites INSIDE this function and requires
+    // exactly ONE, so the dispatch's two arms share the gate rather than each spelling their own.
+    // (That sentence deliberately does not spell the call it counts — this file's own prose would
+    // otherwise satisfy the count, which is the trap 07-04 recorded.)
+    // The
+    // closure is also what keeps the gate AFTER the backend is built and BEFORE it is erased:
+    // `HyprlandBackend::topology()` is an INHERENT method, not a trait one, so the mirror source
+    // has to be read while the concrete type is still in hand — which is exactly how it was read
+    // before this change, so Hyprland still makes ONE `hyprctl` read and not two.
+    let detection = detect::detect_here();
+    let gate = |backend: &dyn meredian::backend::CtmBackend,
+                topology: &dyn meredian::topology::OutputTopology| {
+        meredian::daemon::mirror_gate(&selection, backend.outputs(), topology)
+    };
+
+    let built: Option<(
+        Box<dyn meredian::backend::CtmBackend>,
+        meredian::daemon::MirrorGate,
+    )> = match detection.kind {
+        detect::CompositorKind::Niri => niri_backend_concrete().map(|backend| {
+            // D8: niri's Outputs JSON carries NO mirroring data at all — `mirror_of` is always
+            // `None` — so `NoTopology` is the honest source. That is the "validation was skipped,
+            // the configuration is ACCEPTED" shape 06-CONTEXT.md D4 records, with a visible
+            // warning at the call site rather than a silent pass and never a fabricated rejection.
+            let gate = gate(&backend, &meredian::topology::NoTopology);
+            (
+                Box::new(backend) as Box<dyn meredian::backend::CtmBackend>,
+                gate,
+            )
+        }),
+        _ => hyprland_backend_concrete().map(|backend| {
+            // The adapter's OWN injected source, so the gate sees the same one `hyprctl` read the
+            // backend was built with.
+            let gate = gate(&backend, backend.topology());
+            (
+                Box::new(backend) as Box<dyn meredian::backend::CtmBackend>,
+                gate,
+            )
+        }),
+    };
+
     // ⚠️ A backend that cannot even be constructed is the SAME verdict as a backend that reports no
     // colour surface — no capability — so it routes through the ONE mapping rather than carrying its own
     // literal. `tests/hydration_order.rs` asserts that `run_loop` contains no literal exit code at all,
     // and this is the reason the assertion can be made at all.
-    let Some(mut backend) = hyprland_backend_concrete() else {
+    //
+    // 🔴 08-02: the absent detail is the SURFACE's own sentence, read from `status::surface_line`
+    // rather than written here — the same rule `graded_probe` follows, and the one
+    // `tests/honest_surfaces.rs::the_absent_detail_is_not_a_literal_in_main_rs` exists to enforce.
+    // On a niri host whose socket went quiet between detection and here, the hyprland arm answers
+    // and the niri sentence is the honest one; on a non-niri host Hyprland's own sentence is. ONE
+    // string per surface either way, which is the property 07-04 shipped.
+    let Some((mut backend, gate)) = built else {
+        let detail = status::surface_line(detection.kind);
         // Spelled literally, not as a `{}` substitution: clippy's `print_literal` rejects a format
         // string whose only argument is a literal.
+        eprintln!("meredian: {detail}");
         eprintln!(
-            "meredian: hyprland_ctm_control_manager_v1 is not available, so this build cannot tint \
-             anything; not starting a daemon that could only sit idle"
+            "meredian: a colour-transform surface is not available in this session, so this build \
+             cannot tint anything; not starting a daemon that could only sit idle"
         );
         return hydration_exit_code(&meredian::hydration::HydrationError::NoCapability {
-            detail: "the Hyprland CTM protocol is not in this compositor's registry".into(),
+            detail: detail.to_string(),
         });
     };
 
@@ -722,20 +873,16 @@ fn run_loop(
     //     requiring users to hand-declare mirror groups is what D3 explicitly rejected.
     //
     // So the order here is structural, not stylistic: the backend build above IS the
-    // enumeration, the gate below is the validation, and `hydrate` (which contains
-    // LIFECYCLE-3's explicit identity apply) is the first mutation. **NO pixel changes before
-    // exit 4** — that is the invariant, and it follows from where this block sits rather than
+    // enumeration, the gate (already taken, above) is the validation, and `hydrate` (which
+    // contains LIFECYCLE-3's explicit identity apply) is the first mutation. **NO pixel changes
+    // before exit 4** — that is the invariant, and it follows from where the gate sits rather than
     // from anything disciplining the code below it.
     //
     // The three arms of the gate are three different user-facing outcomes, and the arm that
     // matters most on THIS host is the middle one: niri advertises no `mirrorOf` data at all,
     // so the honest answer is "validation was skipped, the configuration is accepted" —
     // never a silent pass and never a fabricated rejection.
-    match meredian::daemon::mirror_gate(
-        &selection,
-        meredian::backend::CtmBackend::outputs(&backend),
-        backend.topology(),
-    ) {
+    match gate {
         meredian::daemon::MirrorGate::Validated => {}
         meredian::daemon::MirrorGate::Skipped { reason } => {
             eprintln!(
@@ -767,7 +914,7 @@ fn run_loop(
     let sample = meredian::daemon::sample_now(offset);
 
     let mut sink = meredian::hydration::JournalSink;
-    let hydrated = match meredian::hydration::hydrate(&mut sink, cfg, &mut backend, sample) {
+    let hydrated = match meredian::hydration::hydrate(&mut sink, cfg, &mut *backend, sample) {
         Ok(h) => h,
         Err(e) => {
             // ⚠️ ONE mapping, ONE return. The code is obtained from `hydration_exit_code` and nothing
@@ -788,18 +935,17 @@ fn run_loop(
     // the seam is the existing `pub` field. `AppState::new` builds a fresh reconciler with an EMPTY
     // applied map, and adopting the hydrated one is what stops the first tick re-issuing the identity
     // write that step 4 already committed.
-    let mut state =
-        meredian::daemon::AppState::new(hydrated.engine, Box::new(backend), fade_duration)
-            // 🔴 06-02 / OUTPUTS-1 — the selection enters HERE, as a plain value, and the state
-            // re-resolves it against the live output list immediately. `AppState::new` already resolved
-            // the DEFAULT (an empty include, every output), so this is the one place the user's
-            // `[outputs]` table reaches the daemon — and it is not a new channel, not shared state and
-            // not a lock. The ONE inward `calloop` channel is untouched.
-            .with_output_selection(selection)
-            // 🔴 RESILIENCE-2 — the re-assert interval enters the same way: one plain value, beside the
-            // selection, read once by the loop when it arms the timer. `AppState::new` seeded the config
-            // default, so a file with no `[resilience]` table needs no special case here.
-            .with_reassert_secs(reassert_secs);
+    let mut state = meredian::daemon::AppState::new(hydrated.engine, backend, fade_duration)
+        // 🔴 06-02 / OUTPUTS-1 — the selection enters HERE, as a plain value, and the state
+        // re-resolves it against the live output list immediately. `AppState::new` already resolved
+        // the DEFAULT (an empty include, every output), so this is the one place the user's
+        // `[outputs]` table reaches the daemon — and it is not a new channel, not shared state and
+        // not a lock. The ONE inward `calloop` channel is untouched.
+        .with_output_selection(selection)
+        // 🔴 RESILIENCE-2 — the re-assert interval enters the same way: one plain value, beside the
+        // selection, read once by the loop when it arms the timer. `AppState::new` seeded the config
+        // default, so a file with no `[resilience]` table needs no special case here.
+        .with_reassert_secs(reassert_secs);
     state.reconciler = hydrated.reconciler;
 
     // ---- ROADMAP CRITERION 5: reconstruct the in-fade state a RESTARTED daemon must resume from,
@@ -1044,20 +1190,51 @@ Wayland session to probe. This is an environment error, not a missing capability
 /// ONE detection and the DE conflict check reads the same surface the capability report
 /// describes. 07-04 extends this same signature with the absent detail for the non-Hyprland
 /// surfaces (`status::surface_line(kind)`).
+///
+/// 🔴 **08-02 / D9: the BACKEND CHOICE now dispatches on `kind`, and the tail is UNTOUCHED.**
+/// `tests/conflict_detection.rs` asserts this file contains `hyprland_conflict ||
+/// de_conflict.is_active()`, so the DE half's wiring must not be restructured — which is why the
+/// niri arm changes ONLY the arm that selects a backend. The variable keeps its name and its
+/// meaning: whether the ADAPTER half of the conflict check fired.
+///
+/// ⚠️ **THE NAMED REASON `hyprland_conflict` SURVIVES A SECOND BACKEND.** It is the hyprland-shaped
+/// name for "the adapter reported a conflict", and the niri adapter can report one exactly as the
+/// hyprland adapter does (through `BackendEvent::Conflict`). Renaming it would have been an
+/// accuracy improvement and a witness failure at once; instead the doc says what it measures.
 fn graded_probe(kind: detect::CompositorKind) -> (probe::ProbeReport, bool) {
     let settings = inspect::HyprctlGetOption::new();
     let monitors = inspect::HyprctlMonitors::new();
 
+    // 🔴 08-02 / D11 — the backend is chosen by the DETECTED KIND, and the two helpers return the
+    // SAME erased type (`Box<dyn CtmBackend>`), so this is one binding and one match rather than
+    // two paths. niri is ungated, so its helper has no `cfg` pair; see `niri_backend_concrete`.
+    let backend: Option<Box<dyn meredian::backend::CtmBackend>> = match kind {
+        detect::CompositorKind::Niri => niri_backend(),
+        _ => hyprland_backend(),
+    };
+
     // A `None` backend means the compositor does not expose the CTM protocol at all. That is
     // `ProbeResult::Absent`, i.e. exit 2 — "no capability" is precisely what it is. Reserving 4
     // for a genuine environment/config failure is the whole point of the exit-code contract.
-    let (mut report, hyprland_conflict) = match hyprland_backend() {
+    let (mut report, hyprland_conflict) = match backend {
         Some(mut backend) => {
+            // 🔴 08-02 / D9: the grading is the KIND's, not the build's. On niri the `render:`
+            // settings table has nothing to read and there is no read-back to be had, so the
+            // verdict comes from the backend's own probe and the verify outcome states plainly
+            // that the write cannot be confirmed. See `probe::Grading`.
+            let grading = match kind {
+                detect::CompositorKind::Niri => probe::Grading::AdapterProbeNoReadBack {
+                    reason: probe::NIRI_NO_READ_BACK,
+                    note: status::NIRI_CTM_IS_FORK_ONLY,
+                },
+                _ => probe::Grading::SettingsReadBack,
+            };
             let report = probe::run_probe(probe::ProbeInput {
                 backend: Some(&mut *backend),
                 absent_detail: "",
                 settings: &settings,
                 inspector: &monitors,
+                grading,
             });
             let conflict = probe::is_conflict(&report);
             (report, conflict)
@@ -1073,7 +1250,7 @@ fn graded_probe(kind: detect::CompositorKind) -> (probe::ProbeReport, bool) {
             // Hyprland string, so on mutter, KDE, X11 and wlroots a user was told the protocol was
             // missing from a registry that was never the surface in question — the same generic
             // answer for four different situations, which is precisely the silent-omission failure
-            // this plan exists to close.
+            // this plan exists to close. 08-02 adds the niri sentence to the same table.
             //
             // ⚠️ The kind is the CALLER's `surface_kind(detection.kind, detection.hint)`, NOT
             // `detection.kind`: see the note on the parameter above and `conflict::surface_kind`.
@@ -1462,8 +1639,51 @@ fn run_outputs(args: &[std::ffi::OsString]) -> ExitCode {
 /// ⚠️ **Both `cfg` arms have the SAME return type**, deliberately — the same rule
 /// `hyprland_backend_concrete` states for the same reason, and the third instance of the shape
 /// in this file. A no-backend build cannot disagree about the type because there is only one.
+///
+/// 🔴 **08-02 / D19: THIS IS NOW A DISPATCHER, AND THE HYPRLAND HALF KEPT ITS OWN HELPER.** The
+/// report's rows come from the SAME name-sorted enumeration the daemon uses, which on niri is
+/// `src/adapters/niri.rs`'s `enumerate` (08-01) rather than a wayland `wl_output` walk — the
+/// adapter's D7/D8/D17 contract is what the report inherits, including `bound_version: 0` and
+/// `mirror_of: None`.
+///
+/// ⚠️ **WHY NOT ONE FUNCTION WITH TWO ARMS.** `hyprland_backend_concrete` needs a `cfg` pair
+/// because its TYPE is configured out; the niri half has no such problem. Merging them into one
+/// function with two `cfg` arms would make the ungated half look gated and the gated half look
+/// optional, which is the distinction this file states four times and this is the fifth. Two
+/// helpers, one dispatcher.
 #[cfg(feature = "backend-hyprland")]
 fn enumerate_live_outputs_for_report()
+-> Result<Vec<meredian::backend::OutputInfo>, meredian::backend::AdapterError> {
+    match detect::detect_here().kind {
+        // The D7/D8/D17 enumeration, over the fork's own socket. No CTM request of any kind.
+        detect::CompositorKind::Niri => enumerate_live_outputs_from_niri(),
+        _ => enumerate_live_outputs_from_hyprland(),
+    }
+}
+
+/// No backend compiled in, so there is no enumeration to perform. Still an error the caller maps
+/// to **2**: the answer really is "this build has nothing to enumerate", the same shape of answer
+/// as "this compositor cannot be enumerated".
+///
+/// 🔴 08-02: the niri half is NOT behind the same `cfg`, because the niri adapter is ungated and
+/// therefore present in this configuration too. That asymmetry is the whole reason the two halves
+/// stayed separate.
+#[cfg(not(feature = "backend-hyprland"))]
+fn enumerate_live_outputs_for_report()
+-> Result<Vec<meredian::backend::OutputInfo>, meredian::backend::AdapterError> {
+    match detect::detect_here().kind {
+        detect::CompositorKind::Niri => enumerate_live_outputs_from_niri(),
+        _ => Err(meredian::backend::AdapterError::Unavailable {
+            detail:
+                "this build has no backend compiled in (rebuild with --features backend-hyprland)"
+                    .to_string(),
+        }),
+    }
+}
+
+/// The hyprland enumeration, with the mirror source injected HERE at enumeration.
+#[cfg(feature = "backend-hyprland")]
+fn enumerate_live_outputs_from_hyprland()
 -> Result<Vec<meredian::backend::OutputInfo>, meredian::backend::AdapterError> {
     // The mirror source is injected HERE, at enumeration, exactly as `hyprland_backend_concrete`
     // injects it: `HyprctlTopology`'s constructor is the only place in the crate that runs
@@ -1473,16 +1693,20 @@ fn enumerate_live_outputs_for_report()
     meredian::adapters::hyprland::HyprlandBackend::enumerate_live_outputs(&topology)
 }
 
-/// No backend compiled in, so there is no enumeration to perform. Still an error the caller maps
-/// to **2**: the answer really is "this build has nothing to enumerate", the same shape of answer
-/// as "this compositor cannot be enumerated".
-#[cfg(not(feature = "backend-hyprland"))]
-fn enumerate_live_outputs_for_report()
+/// The niri enumeration: `$NIRI_SOCKET`, one `Version` roundtrip, one `Outputs` roundtrip.
+///
+/// 🔴 **UNCONDITIONAL, LIKE THE MODULE IT CALLS.** No `cfg`, because `src/adapters/niri.rs` needs
+/// no feature to compile. An unset or unreadable socket is an `AdapterError` — the caller maps it
+/// to **2** with "there is nothing to enumerate", which is honest: it says the enumeration failed
+/// rather than claiming the compositor has no outputs.
+fn enumerate_live_outputs_from_niri()
 -> Result<Vec<meredian::backend::OutputInfo>, meredian::backend::AdapterError> {
-    Err(meredian::backend::AdapterError::Unavailable {
-        detail: "this build has no backend compiled in (rebuild with --features backend-hyprland)"
-            .to_string(),
-    })
+    let socket = std::env::var_os(detect::NIRI_SOCKET_VAR).ok_or_else(|| {
+        meredian::backend::AdapterError::Unavailable {
+            detail: "NIRI_SOCKET is not set, so there is no niri socket to enumerate".to_string(),
+        }
+    })?;
+    meredian::adapters::niri::enumerate(std::path::Path::new(&socket))
 }
 
 /// 🔴 **05-05's `status` ASSEMBLER — the one place the location block's DATA comes from.**
@@ -1754,6 +1978,19 @@ fn hyprland_backend() -> Option<Box<dyn meredian::backend::CtmBackend>> {
 #[cfg(not(feature = "backend-hyprland"))]
 fn hyprland_backend() -> Option<Box<dyn meredian::backend::CtmBackend>> {
     None
+}
+
+/// 🔴 **08-02 / D11: THE NIRI SIBLING — one arm, and the SAME erased type `hyprland_backend()`
+/// returns in both of its own arms.**
+///
+/// The erased type is what lets `graded_probe` pick a backend by detected kind without the two
+/// arms of that dispatch having different types, which is the shape `hyprland_backend()`'s doc
+/// records as having shipped a mismatch the default build could not see. Because the niri module is
+/// ungated, this helper needs no `cfg` pair at all — see [`niri_backend_concrete`], which states
+/// the same thing for the concrete type and says why a decorative `cfg` would be worse than none.
+fn niri_backend() -> Option<Box<dyn meredian::backend::CtmBackend>> {
+    niri_backend_concrete()
+        .map(|backend| Box::new(backend) as Box<dyn meredian::backend::CtmBackend>)
 }
 
 /// The report: **verdict on stdout, diagnostics on stderr**.

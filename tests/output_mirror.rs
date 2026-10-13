@@ -887,6 +887,11 @@ fn the_real_binary_cannot_reach_the_gate_on_a_host_with_no_ctm_protocol() {
         .arg("run")
         .arg("--config")
         .arg(&path)
+        // 🔴 08-02 / D20: `NIRI_SOCKET` removed, and it is load-bearing rather than cosmetic. The
+        // run path now builds a real backend on a host whose socket answers, so this test would
+        // otherwise enter the daemon's event loop (and hang) instead of exiting at the capability
+        // gate — which is the very thing the assertions below measure.
+        .env_remove("NIRI_SOCKET")
         .output()
         .expect("spawn meredian run");
     let code = out.status.code();

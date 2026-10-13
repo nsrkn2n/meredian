@@ -208,6 +208,11 @@ fn run_with_data_dirs(data_dirs: &std::path::Path) -> Output {
         .arg("run")
         .env("XDG_DATA_DIRS", data_dirs)
         .env("XDG_CONFIG_HOME", data_dirs.join("config"))
+        // 🔴 08-02 / D20: the run path now reaches the event loop on a host whose `NIRI_SOCKET`
+        // answers, so an ambient environment would start a real daemon — and this test would
+        // hang instead of reading the advisory. Withholding the variable restores the honest
+        // capability-gate exit the assertion below depends on.
+        .env_remove("NIRI_SOCKET")
         .output()
         .expect("spawn meredian run")
 }

@@ -195,6 +195,14 @@ fn status_and_probe_agree_on_the_exit_code() {
     }
 }
 
+/// A compositor WITH a write path reports `available`; a probe-only one carries a reason longer
+/// than the word.
+///
+/// ⚠️ 08-02: **on this host the answer is now `available`, and the assertion had to grow a branch
+/// for it.** Before the niri tier every kind reached `probe only`, so a reason-length check was
+/// the whole test. niri genuinely has a write path (D9), so the honest form is the pair: `available`
+/// stated verbatim, or a reason longer than the bare word. The `available` branch is not weaker
+/// than the reason one — it is pinned to the exact literal, which a wording drift cannot satisfy.
 #[test]
 fn status_reports_the_compositor_and_a_write_path_reason() {
     assert!(
@@ -208,14 +216,19 @@ fn status_reports_the_compositor_and_a_write_path_reason() {
         .find(|l| l.starts_with("write path:"))
         .unwrap_or_else(|| panic!("no `write path:` line in {text:?}"));
     let reason = line.trim_start_matches("write path:").trim();
-    assert!(
-        !reason.is_empty(),
-        "the write-path line must say something: {line:?}"
-    );
-    assert!(
-        reason.len() > "probe only".len(),
-        "a probe-only path must carry its reason, not just the word; got {line:?}"
-    );
+    if reason == "available" {
+        // Hyprland or niri: a real write path, reported as exactly that.
+        assert_eq!(line.trim(), "write path: available");
+    } else {
+        assert!(
+            !reason.is_empty(),
+            "the write-path line must say something: {line:?}"
+        );
+        assert!(
+            reason.len() > "probe only".len(),
+            "a probe-only path must carry its reason, not just the word; got {line:?}"
+        );
+    }
 }
 
 /// ⚠️ **STRENGTHENED beyond the plan's text, and deliberately so.** The plan named mutation M13

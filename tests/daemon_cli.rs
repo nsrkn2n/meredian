@@ -131,9 +131,24 @@ fn run_is_a_dispatched_subcommand_not_a_usage_error() {
     );
 }
 
+/// 🔴 08-02 / D20: `run_in_ambient_env` is **not** safe for `reset` any more, and the reason is a
+/// real compositor rather than tidiness. Before 08-02 `meredian reset` exited 2 on every host this
+/// suite ran on, because `hyprland_backend_concrete()` was `None`. With the niri tier a live
+/// `NIRI_SOCKET` makes the reset arm send `{"Reset":null}` to every live output — so a test that
+/// runs it in the ambient environment writes to the developer's screen. `run_without_niri` keeps
+/// every other variable exactly as it is, so the test still measures the ambient SESSION; it only
+/// withholds the niri socket.
+fn run_without_niri(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .env_remove("NIRI_SOCKET")
+        .output()
+        .expect("spawn meredian")
+}
+
 #[test]
 fn reset_is_a_dispatched_subcommand_not_a_usage_error() {
-    let out = run_in_ambient_env(&["reset"]);
+    let out = run_without_niri(&["reset"]);
     let err = stderr_of(&out);
     assert!(
         !err.contains("usage: meredian <check-config|probe|status"),
@@ -215,11 +230,20 @@ fn run_reports_exit_four_for_an_explicitly_named_missing_config() {
 /// A valid config gets PAST the config load — and then stops at capability detection, which on niri
 /// is exit 2. The second assertion is what distinguishes "2 because no CTM manager" from "2 because
 /// usage": the ROADMAP's step-3 gap, closed.
+///
+/// 🔴 08-02 / D19 — **THIS TEST RUNS WITH `NIRI_SOCKET` REMOVED, AND THAT IS THE ONLY WAY IT CAN
+/// STILL MEASURE WHAT IT MEASURES.** Before 08-02 every host this suite ran on answered exit 2 at
+/// the capability gate, because `hyprland_backend_concrete()` was `None`. With the niri tier a live
+/// `NIRI_SOCKET` makes the run path BUILD A REAL BACKEND and enter the daemon's event loop — so the
+/// ambient-environment form of this test would hang forever (it did) and, before it hung, would
+/// have applied a real CTM to the developer's screen. Withholding the variable restores the honest
+/// no-capability arm. The live niri run itself is the phase's evidence run, recorded in the
+/// SUMMARY, not a unit test.
 #[test]
 fn run_accepts_a_valid_config_and_reports_no_capability_here() {
     let s = Scratch::new("good");
     let p = s.write("good.toml", GOOD_CONFIG);
-    let out = run_in_ambient_env(&["run", "--config", p.to_str().expect("utf-8 path")]);
+    let out = run_without_niri(&["run", "--config", p.to_str().expect("utf-8 path")]);
     let err = stderr_of(&out);
     assert_eq!(
         code(&out),
@@ -429,9 +453,13 @@ fn check_session_ignores_display_alone() {
 
 /// On a host with no CTM manager bound, there is nothing to restore — and a restore path must say
 /// so rather than reporting success.
+///
+/// 🔴 08-02: with `NIRI_SOCKET` removed, because on niri the reset arm RESTORES for real and the
+/// claim this test makes ("there was nothing to restore, so exit 2") is exactly what would stop
+/// being true. The variable is the only thing withheld — see `run_without_niri`.
 #[test]
 fn reset_exits_two_when_no_ctm_manager_exists() {
-    let out = run_in_ambient_env(&["reset"]);
+    let out = run_without_niri(&["reset"]);
     assert_eq!(
         code(&out),
         Some(2),
@@ -452,10 +480,14 @@ fn reset_exits_two_when_no_ctm_manager_exists() {
 /// restore permanently — the daemon would be gone and the tint would stay, with nothing reporting
 /// it. So the pairing with the test above is what makes this a claim about `--quiet` rather than
 /// about output volume.
+///
+/// 🔴 08-02: `NIRI_SOCKET` removed for the same reason as its two siblings — on niri both runs
+/// would restore for real, and the "no message at all" half of this test would be measuring a
+/// restore rather than a quiet refusal.
 #[test]
 fn reset_quiet_suppresses_the_message_and_not_the_exit_code() {
-    let loud = run_in_ambient_env(&["reset"]);
-    let quiet = run_in_ambient_env(&["reset", "--quiet"]);
+    let loud = run_without_niri(&["reset"]);
+    let quiet = run_without_niri(&["reset", "--quiet"]);
     assert_eq!(
         code(&loud),
         code(&quiet),
@@ -559,6 +591,13 @@ fn the_single_probe_path_survives_the_new_subcommands() {
 
 /// The default config path is `XDG_CONFIG_HOME/meredian/config.toml`, and an ABSENT default file is
 /// NOT an error — while an explicitly named unreadable file IS. Both branches, together.
+///
+/// 🔴 08-02: every session variable is removed here, `NIRI_SOCKET` included, and that is not
+/// tidiness — it is what keeps the test from STARTING A DAEMON. Before 08-02 `meredian run` exited
+/// 2 at the CTM capability gate on every host this suite ran on; with the niri tier, a live
+/// `NIRI_SOCKET` makes the run path build a real backend and enter the event loop, so an ambient
+/// environment would make this test hang and would tint the developer's screen while it did.
+/// Removing the variable restores the honest-absence arm the test is about.
 #[test]
 fn an_absent_default_config_is_not_an_error() {
     // Point XDG_CONFIG_HOME at an empty scratch dir, so the default path provably does not exist.
@@ -569,6 +608,8 @@ fn an_absent_default_config_is_not_an_error() {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
         .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("NIRI_SOCKET")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .output()
         .expect("spawn meredian");
     let err = stderr_of(&out);
@@ -607,6 +648,8 @@ fn the_default_config_path_is_xdg_based_and_config_is_the_only_reader() {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
         .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("NIRI_SOCKET")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .output()
         .expect("spawn meredian");
     assert_eq!(

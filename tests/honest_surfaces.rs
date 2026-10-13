@@ -104,10 +104,11 @@ fn x11_command(sub: &str, desktop: Option<&str>) -> Command {
 /// The whole cross product, in one table: every kind that reports a probe-only surface must give
 /// the SAME string as its `WritePath::ProbeOnly` reason and as the sentence the probe prints.
 ///
-/// And the one kind that does not — Hyprland — is the one kind allowed to reach
-/// `WritePath::Available`. Stated that way round because the assertion that has teeth is the
-/// *negation*: if a second kind ever reaches `Available`, this test names it rather than letting
-/// the generic arm hide it.
+/// 🔴 08-02: **the kinds with a usable write path grew from one to two.** Hyprland has its write
+/// path through the reconciler (02-06); niri has one through its own adapter, because the fork's
+/// `ColorMatrix` is a real, settable 3x3 (D9). The assertion that has teeth is the negation: if a
+/// THIRD kind ever reaches `Available`, this test names it rather than letting the generic arm
+/// hide it.
 #[test]
 fn one_string_per_surface_and_no_second_copy() {
     let kinds = [
@@ -115,6 +116,7 @@ fn one_string_per_surface_and_no_second_copy() {
         CompositorKind::Gnome,
         CompositorKind::Kde,
         CompositorKind::X11,
+        CompositorKind::Niri,
         CompositorKind::Sway,
         CompositorKind::Wlroots,
         CompositorKind::Unknown,
@@ -139,15 +141,21 @@ fn one_string_per_surface_and_no_second_copy() {
     }
     assert_eq!(
         available,
-        vec![CompositorKind::Hyprland],
-        "only Hyprland has a write path; any other kind here is the defect this suite exists to \
-         catch"
+        vec![CompositorKind::Hyprland, CompositorKind::Niri],
+        "exactly Hyprland and niri have a write path; any other kind here is the defect this suite \
+         exists to catch"
     );
     // Hyprland still HAS a sentence — it is the one `main.rs` used to hardcode — so the surface
-    // table covers all seven kinds even where there is nothing to decline.
+    // table covers all eight kinds even where there is nothing to decline.
     assert_eq!(
         status::surface_line(CompositorKind::Hyprland),
         status::HYPRLAND_CTM_NOT_IN_REGISTRY
+    );
+    // 🔴 08-02: niri's is the fork-only/no-read-back sentence, and it is NOT a `ProbeOnly` reason
+    // — niri has a write path, so this is the one arm where the pairing above cannot apply.
+    assert_eq!(
+        status::surface_line(CompositorKind::Niri),
+        status::NIRI_CTM_IS_FORK_ONLY
     );
 }
 
@@ -176,12 +184,13 @@ fn the_mutter_line_carries_the_roadmaps_literal_verbatim() {
     );
 }
 
-/// The four sentences are four DIFFERENT sentences.
+/// The five sentences are five DIFFERENT sentences.
 ///
 /// This is the assertion a collapse would pass without: an implementation that returned one generic
 /// "no surface" string for every non-Hyprland kind satisfies every per-kind expectation above while
 /// telling four different users the same useless thing. 07-CONTEXT.md names this the X11 third
-/// state — "I could not find a surface" is not "I declined this one".
+/// state — "I could not find a surface" is not "I declined this one". 08-02 adds the fork-only
+/// sentence as a fifth.
 #[test]
 fn the_four_honest_sentences_are_four_different_sentences() {
     let lines = [
@@ -189,6 +198,7 @@ fn the_four_honest_sentences_are_four_different_sentences() {
         status::surface_line(CompositorKind::Kde),
         status::surface_line(CompositorKind::X11),
         status::surface_line(CompositorKind::Sway),
+        status::surface_line(CompositorKind::Niri),
     ];
     for (i, a) in lines.iter().enumerate() {
         for (j, b) in lines.iter().enumerate() {
@@ -237,6 +247,11 @@ fn the_kde_line_names_the_temperature_capability_and_its_expiry() {
 /// No usable tint capability is **2** — the same code for all four surfaces, and never 3 and never
 /// 4. The report is built from each surface's OWN sentence, exactly as `graded_probe` builds it,
 /// so this measures the wiring and not only the mapping.
+///
+/// 🔴 08-02: **`Niri` is excluded from the loop, and that is the change, not an omission.** niri HAS
+/// a usable write path (D9), so the "no capability ⇒ 2" property does not apply to it; what
+/// substitutes for it is `tests/niri_surfaces.rs::a_niri_probe_report_exits_zero_and_carries_the_
+/// backend_nine_literal`, which asserts the opposite code for the opposite reason.
 #[test]
 fn every_surface_without_a_write_path_exits_two() {
     let settings = meredian::adapters::probe::RenderSettings::default();
@@ -559,15 +574,22 @@ fn a_named_desktop_on_a_display_only_session_gets_that_desktops_sentence() {
     }
 }
 
-/// The live niri/unknown session on this host: exit 2, `result:     Absent`, and a sentence that
-/// names no compositor that is not running.
+/// 🔴 **08-02 / D9: THE LIVE SESSION ON THIS HOST IS NOW A *WRITE PATH*, AND THE TEST SAYS SO.**
 ///
-/// ⚠️ It does NOT assert which of the four sentences appears — that depends on the host, and a
-/// flaky assertion is worse than none. What it asserts is the property every host must hold: the
-/// answer is a capability answer (2), the verdict is on stdout, and the sentence is one of the
-/// enumerated ones rather than an empty note or a bare protocol name.
+/// Before 08-02 this host answered `Unknown`: niri advertises no
+/// `hyprland_ctm_control_manager_v1`, so the read-only probe's negative forced `Unknown` and the
+/// whole suite "knew" `meredian probe` exited 2 here. With the niri tier that is gone — the socket
+/// answers a `Version` roundtrip, `detect()` names it, and the fork's `ColorMatrix` is a real
+/// write path. So the live property is no longer "capability answer, exit 2" but "capability
+/// answer, exit **0**, and the summary says it cannot be confirmed".
+///
+/// ⚠️ It does NOT assert which of the two the host is, because a test that hard-coded `0` would
+/// fail on a Hyprland box and one that hard-coded `2` would fail here. What it asserts is the
+/// property every host must hold: the answer is a capability answer (never the environment error
+/// 4, never a conflict 3), the verdict is on stdout, and the summary is one of the enumerated
+/// honest ones rather than an empty note.
 #[test]
-fn the_live_unknown_session_is_a_capability_answer_not_a_failure() {
+fn the_live_session_is_a_capability_answer_not_a_failure() {
     if std::env::var_os("WAYLAND_DISPLAY").is_none()
         && std::env::var_os("XDG_RUNTIME_DIR").is_none()
     {
@@ -582,30 +604,56 @@ fn the_live_unknown_session_is_a_capability_answer_not_a_failure() {
         .expect("spawn meredian probe");
     let err = stderr(&out);
     let text = stdout(&out);
-    assert_eq!(
+    assert_ne!(
         code(&out),
-        2,
-        "this host has no CTM protocol, so it is a capability answer: {err}"
+        4,
+        "a capability answer is never the environment error: {err}"
     );
-    assert!(
-        text.contains("result:     Absent"),
-        "the verdict is on stdout: {text}"
+    assert_ne!(
+        code(&out),
+        3,
+        "and never a conflict: 3 reserves an IDENTIFIED competing tool: {err}"
     );
-    let note = err
-        .lines()
-        .find(|l| l.contains("this compositor exposes no colour-transform protocol"))
-        .unwrap_or_else(|| panic!("the absent note must be present: {err}"));
-    let known = [
-        MUTTER_CTM_IS_A_NO_OP,
-        KWIN_IS_KELVIN_ONLY,
-        X11_GAMMA_DECLINED,
-        NO_SURFACE,
-        "hyprland_ctm_control_manager_v1 is not in this compositor's wl_registry",
-    ];
-    assert!(
-        known.iter().any(|k| note.contains(k)),
-        "the note must carry one of the enumerated sentences, and not be empty or generic: {note}"
-    );
+    if text.contains("result:     Present") {
+        // A compositor with a settable 3x3: Hyprland today, and niri since 08-02.
+        assert_eq!(
+            code(&out),
+            0,
+            "a usable write path is 0 — never 4, which reserves \"cannot determine without a \
+             config/backend error\": {err}"
+        );
+        assert!(
+            text.contains("verify:     applied, not verifiable (niri reports no CTM read-back)")
+                || text.contains("verify:     verified:"),
+            "the self-test's answer must be on stdout: {text}"
+        );
+    } else {
+        assert!(
+            text.contains("result:     Absent") || text.contains("result:     PresentButDisabled"),
+            "the verdict is on stdout: {text}"
+        );
+        assert_eq!(
+            code(&out),
+            2,
+            "no capability is 2, never 3 and never 4: {err}"
+        );
+        let note = err
+            .lines()
+            .find(|l| l.contains("this compositor exposes no colour-transform protocol"))
+            .unwrap_or_else(|| panic!("the absent note must be present: {err}"));
+        let known = [
+            MUTTER_CTM_IS_A_NO_OP,
+            KWIN_IS_KELVIN_ONLY,
+            X11_GAMMA_DECLINED,
+            NO_SURFACE,
+            "hyprland_ctm_control_manager_v1 is not in this compositor's wl_registry",
+        ];
+        assert!(
+            known.iter().any(|k| note.contains(k)),
+            "the note must carry one of the enumerated sentences, and not be empty or generic: \
+             {note}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -629,6 +677,7 @@ fn the_capability_half_reads_the_surface_the_probe_reads() {
         CompositorKind::Gnome,
         CompositorKind::Kde,
         CompositorKind::X11,
+        CompositorKind::Niri,
         CompositorKind::Sway,
         CompositorKind::Wlroots,
         CompositorKind::Unknown,
@@ -637,9 +686,13 @@ fn the_capability_half_reads_the_surface_the_probe_reads() {
     for kind in kinds {
         for hint in hints {
             let surface = surface_kind(kind, hint);
-            // Hyprland is the one kind that outranks the hint — the probe bound the CTM global.
+            // Hyprland and Niri are the two kinds that outrank the hint — the probe bound the CTM
+            // global, and the niri socket answered a roundtrip. 08-02: this host sets
+            // `XDG_CURRENT_DESKTOP=niri` AND owns the Mutter D-Bus names, so a hint that
+            // overrode niri would route the report to mutter's sentence on a niri session — the
+            // exact two-surfaces-in-one-report defect 07-04 closed for X11.
             let expected = match kind {
-                CompositorKind::Hyprland => CompositorKind::Hyprland,
+                CompositorKind::Hyprland | CompositorKind::Niri => kind,
                 _ => hint.unwrap_or(kind),
             };
             assert_eq!(
