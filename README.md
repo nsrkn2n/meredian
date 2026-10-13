@@ -60,6 +60,29 @@ D-Bus calls per second. No D-Bus backend ships in v0.1 — the policy is stated 
 and on the backend contract (`CtmBackend` in `src/backend.rs`) so the next adapter
 inherits it.
 
+### The niri backend
+
+Meredian speaks niri's own IPC over `$NIRI_SOCKET`, and **it requires a fork of
+niri that carries the `ColorMatrix` output action**. Upstream niri has no
+per-output 3x3 matrix action at all, so on upstream niri the request is refused
+and `meredian probe` says so rather than failing opaquely. On the fork,
+`meredian run` drives the fade schedule on every live output through the same
+`CtmBackend` seam as any other backend.
+
+- 🔴 **There is no CTM read-back on niri.** The protocol has no matrix query, so
+  a write's success is the compositor's `Applied` reply and nothing more.
+  `meredian probe` therefore reports the BACKEND-9 literal
+  `applied, not verifiable (niri reports no CTM read-back)` — never a bare success —
+  and `meredian status`'s `verified` value is that same sentence, never a
+  boolean `true`.
+- **The 100 ms read deadline is Meredian's application budget, not a niri guarantee.**
+  niri's IPC contract documents framing and ordering, not a maximum response
+  time. A timeout is an outcome-unknown: the connection is dropped and
+  re-dialled on the next tick, and the write is never reported as applied.
+- **The full contract** — the exact wire shapes, the invariants, the exit codes
+  and the standardization answer — is
+  [docs/niri-backend.md](docs/niri-backend.md).
+
 ## Output Selection
 
 A selector (an output name you wrote, e.g. `DP-1`) is resolved against the live
@@ -302,6 +325,17 @@ is not a mystery:
   describes, in linear light; but where the CTM sits relative to the compositor's
   intermediate buffer and its limited-range (16–235) scaling is not specified by
   the compositors, so the colour-science claim carries that caveat.
+- **The niri backend needs the CTM fork, and its writes cannot be confirmed.**
+  Meredian's niri backend speaks the fork's own `ColorMatrix` IPC action;
+  **upstream niri does not have it**, so on a non-fork niri the request is
+  refused and `meredian probe` reports the refusal rather than attempting a
+  silent fallback. The fork exposes **no CTM read-back**, so a write that
+  succeeds cannot be confirmed — the honest report is the BACKEND-9 literal
+  `applied, not verifiable (niri reports no CTM read-back)`, and
+  `meredian status`'s `verified` value is that same sentence, never a boolean
+  success. The 100 ms read deadline is
+  Meredian's own application budget, not a niri guarantee; see
+  [docs/niri-backend.md](docs/niri-backend.md) for the full contract.
 
 ## Status
 
