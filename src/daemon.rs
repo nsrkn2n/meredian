@@ -123,7 +123,9 @@ use chrono::{DateTime, Duration, Utc};
 use crate::backend::{AdapterError, CtmBackend, OutputInfo};
 use crate::config::SelectionSet;
 use crate::control::{self, Override, Verb};
-use crate::core::engine::{Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration};
+use crate::core::engine::{
+    Engine, Frame, Input, Output, Snapshot, TimeSample, TimerGeneration, TransitionTimer,
+};
 use crate::core::fade::{Fade, FadeState};
 use crate::core::mat3::{ColorDomain, Mat3};
 use crate::core::solar::Location;
@@ -374,6 +376,38 @@ pub struct AppState {
     /// `StatusExtras` message). It spells none of the interior-mutability constructors
     /// `tests/daemon_lifecycle.rs` counts by name.
     pub last_committed: Option<Mat3>,
+
+    /// 🔴 **09-01 / CORE-11 + AUDIT F1: THE DEADLINE THE INSERTED TRANSITION SOURCE IS ARMED FOR.**
+    ///
+    /// `Some((at_utc, generation))` while a one-shot source is live in the loop, `None` when
+    /// nothing is armed. It exists because a `Ping` cannot carry a deadline — the loop must
+    /// remember WHICH instant the source it inserted is for, so it can tell "the deadline moved"
+    /// from "the deadline is the same one, still waiting", and so a due deadline can be compared
+    /// against the loop's own sample.
+    ///
+    /// ⚠️ **A PLAIN FIELD ON A SINGLE-OWNER STRUCT**, like `location_last` and `last_committed`:
+    /// one writer ([`apply_transition_timer`]) and one reader (the same loop thread, on the next
+    /// tick). That is not shared state, so it needs no lock — and LIFECYCLE-1 forbids one. It
+    /// spells none of the interior-mutability constructors `tests/daemon_lifecycle.rs` counts.
+    pub transition_armed: Option<TransitionTimer>,
+
+    /// The registration token of the inserted transition source, so a re-arm can remove it.
+    ///
+    /// ⚠️ **WHY THE TOKEN IS KEPT AT ALL.** A moved deadline must leave EXACTLY ONE live deadline
+    /// behind: the replacement source is inserted only after the previous one is removed through
+    /// `LoopHandle::remove(token)`. Dropping the old `Ping` is not enough — the source stays
+    /// registered in the loop until its token is removed, which is the difference between "one
+    /// timer" and "two eventfds, one of them unreachable".
+    pub transition_token: Option<RegistrationToken>,
+
+    /// A deadline fires ONCE: set when the due deadline is pinged, cleared when a fresh source is
+    /// armed.
+    ///
+    /// ⚠️ **WHY A LATCH IS REQUIRED.** The ping and the message's delivery are separated by at
+    /// least one dispatch, so several 20 Hz ticks can run between "the deadline passed" and "the
+    /// fired message was handled". Without the latch each of those ticks would ping again, and
+    /// the engine would be told to advance once per tick.
+    pub transition_fired: bool,
 }
 
 impl AppState {
@@ -445,6 +479,12 @@ impl AppState {
             // A daemon that had never committed says `"nothing yet"`, which is the honest answer —
             // NOT a warm screen it never asked for.
             last_committed: None,
+            // 🔴 09-01 / F1: nothing is armed before a loop exists. The first fade tick is what
+            // arms the schedule's first deadline, and the slot's doc above says why each field is
+            // here rather than inside the engine.
+            transition_armed: None,
+            transition_token: None,
+            transition_fired: false,
         }
     }
 
@@ -1417,6 +1457,31 @@ pub enum CoreMsg {
     },
 }
 
+/// 🔴 **THE ONE WRITER OF `AppState::override_state` — AND THE ONE PLACE THE ENGINE IS TOLD.**
+///
+/// Both paths that change the override funnel through here:
+///
+/// * a user's `CoreMsg::SetOverride` (04-04), and
+/// * a REAL scheduled transition ending an ephemeral `OffForNow` (09-01, in the
+///   `TransitionFired` arm below).
+///
+/// ⚠️ **WHY ONE FUNCTION AND NOT TWO ASSIGNMENTS.** `tests/control_thread.rs`'s
+/// `exactly_one_writer_of_appstate_override` counts assignment sites in this file and requires
+/// exactly one — "one writer is what keeps the daemon's view and the loop's view the same value;
+/// a second is how one override becomes two". Routing the transition-end through the same writer
+/// keeps that invariant true in its LETTER and its POINT: every change to the daemon's copy also
+/// tells the engine, in one order, from one place.
+///
+/// ⚠️ **THE ORDER IS LOAD-BEARING.** The engine hears about the change BEFORE the loop's copy
+/// moves, so a reader of the engine can never observe a value the engine has not been given.
+fn set_override(state: &mut AppState, next: Override, observed: TimeSample) {
+    state.engine.handle(Input::OverrideChanged {
+        override_state: next,
+        observed,
+    });
+    state.override_state = next;
+}
+
 /// ⚠️ **`CoreMsg` carries the `TimeSample` in EVERY variant**, for the same reason `Input` does:
 /// `src/core/engine.rs` records that "there is no arm that can be dispatched without one". A variant
 /// with no sample would be a variant whose handler must read a clock, and that is how a second clock
@@ -1441,6 +1506,42 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             // own is that a stale callback yields `out.transition_timer == None`, which is why the
             // shadow cannot be dropped by a stale timer even if this check were removed.
             let was_current = generation == state.generation;
+
+            // 🔴 **09-01 / CONTROL-5: A STANDING `Disabled` OVERRIDE SWALLOWS A LATE FIRE.**
+            //
+            // The source is removed when the override arrives, but a message already in the
+            // channel (or a ping already written to the eventfd) can still be delivered after it.
+            // CONTROL-5's "no deadline may fire" is a promise about the DAEMON, not only about
+            // the engine, so the late fire must advance nothing and move nothing: the engine is
+            // not touched at all.
+            //
+            // ⚠️ THIS EARLY RETURN IS DELIBERATE AND IT IS SAFE. The only statement after the
+            // match is `publish_fade_boundary`, and this arm changed nothing for it to observe —
+            // `last_fade` was already advanced by the call that made the current state current.
+            // What is being refused is touching the ENGINE, not the boundary check.
+            //
+            // ⚠️ THE `Disabled` STATE IS STANDING: only the user lifts it (`Toggle`/`SetEnabled`
+            // or `On`), and a scheduled instant must never do it for them.
+            if state.override_state == Override::Disabled {
+                return;
+            }
+
+            // 🔴 **09-01: AN `OffForNow` OVERRIDE IS EPHEMERAL — IT ENDS AT THE NEXT SCHEDULED
+            // TRANSITION.** `Disabled` is STANDING and does not: the user said "stop" and only the
+            // user says "start again". `OffForNow` means "tint held neutral until the next
+            // scheduled transition", and the schedule resumes HERE.
+            //
+            // The engine is told BEFORE the transition is delivered, so the phase-dependent
+            // target table 09-02 lands in `TransitionTimerFired` sees `None` — the schedule's own
+            // side of the boundary — rather than the exception's. The engine holds a MIRROR of
+            // the override (`src/core/engine.rs`), and this is the only path that changes it
+            // outside `SetOverride`.
+            //
+            // ⚠️ GATED ON `was_current`: a STALE fire must not clear a live override.
+            if was_current && state.override_state == Override::OffForNow {
+                set_override(state, Override::None, observed);
+            }
+
             let out = state.engine.handle(Input::TransitionTimerFired {
                 generation,
                 observed,
@@ -1510,13 +1611,11 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             reply,
         } => {
             // 🔴 04-04. `apply` is 04-01's PURE function: no clock, no channel, no
-            // `&mut AppState`. Everything that mutates goes through the engine.
+            // `&mut AppState`. Everything that mutates goes through the engine — and through the
+            // ONE writer (`set_override`), which is what keeps the loop's copy and the engine's
+            // mirror from ever being two answers.
             let next = control::apply(state.override_state, verb, arg);
-            state.engine.handle(Input::OverrideChanged {
-                override_state: next,
-                observed,
-            });
-            state.override_state = next;
+            set_override(state, next, observed);
             // ⚠️ A REFUSED transition is INVISIBLE here and that is DELIBERATE. The
             // forbidden `off-for-now -> disabled` returns `current` unchanged, so
             // `reply` says what IS true rather than inventing an error. `Status()` is
@@ -2116,28 +2215,43 @@ pub const REPLY_TIMEOUT: StdDuration = StdDuration::from_millis(250);
 
 /// Arm CORE-11's single transition timer, returning the ping and the source to insert.
 ///
-/// ⚠️ Called from EXACTLY ONE place — [`tick`] is the only caller — so "exactly one timer" is a
-/// property of the call graph rather than of a review. A test asserts this is the only writer of the
-/// transition slot.
+/// ⚠️ Called from EXACTLY ONE place — [`apply_transition_timer`], the single writer of the
+/// transition slot — so "exactly one timer" is a property of the call graph rather than of a
+/// review. A test asserts the slot is written from exactly one site.
 ///
-/// The one-shot wakeup is a `Ping` plus its `PingSource` (measured: `calloop` 0.14.5 has no `Timeout`
-/// and no `TimerHandle`). The returned pair is inserted into the loop by the caller; the `Ping` is
-/// stored in the slot.
+/// The one-shot wakeup is a `Ping` plus its `PingSource` (measured: `calloop` 0.14.5 has no
+/// `Timeout` and no `TimerHandle`). The returned pair is inserted into the loop by the caller; the
+/// `Ping` is stored in the slot.
+///
+/// ## 🔴 THE DEADLINE IS NOT HANDED TO THE PING, AND IT CANNOT BE
+///
+/// A `Ping` is an eventfd, not a timer: it has no notion of an instant, so there is nothing to
+/// hand a delay TO. The armed instant is therefore kept by the CALLER —
+/// [`AppState::transition_armed`] holds the deadline and its generation — and the loop's 20 Hz
+/// fade tick compares that deadline against its own sample and re-pings when it has passed. That
+/// is the recorded mechanism, and it is why a missed deadline fires on the next tick rather than
+/// being silently dropped.
+///
+/// `at` is still USED here for the one decision this function can make with it: a deadline that
+/// has ALREADY passed is pinged now, so the source's first dispatch delivers it rather than
+/// waiting for the tick that would notice. (The call site's own comparison covers this too, and
+/// the ping is idempotent — an eventfd coalesces repeated writes into one readable event.)
 pub fn arm_transition(at: DateTime<Utc>) -> Result<(Ping, PingSource), std::io::Error> {
     let (ping, source) = make_ping()?;
-    // Absolute deadline -> a delay. A deadline already in the past fires on the next dispatch, which is
-    // what a missed transition should do rather than being silently dropped.
+    // Absolute deadline -> "has it already passed". A deadline already in the past fires on the
+    // next dispatch, which is what a missed transition should do rather than being silently
+    // dropped.
     //
-    // ⚠️ The clock goes through `now_utc()`, so the raw read appears ONCE in this file. Measured: with
-    // the read spelled out here the count was 2, and a test asserts exactly 1 — which then failed on
-    // THIS COMMENT until it was reworded. That is the trap one level up from the usual: not only the
-    // code, but the sentence explaining the code.
+    // ⚠️ The clock goes through `now_utc()`, so the raw read appears ONCE in this file. Measured:
+    // with the read spelled out here the count was 2, and a test asserts exactly 1 — which then
+    // failed on THIS COMMENT until it was reworded. That is the trap one level up from the usual:
+    // not only the code, but the sentence explaining the code.
     let delay = (at - now_utc())
         .to_std()
         .unwrap_or(StdDuration::from_millis(0));
-    // Arm by handing the delay to the ping: calloop's Ping has no timer of its own, so the daemon's
-    // loop re-pings on its own schedule. The VALUE is kept so the schedule is observable and testable.
-    let _ = delay;
+    if delay.is_zero() {
+        ping.ping();
+    }
     Ok((ping, source))
 }
 
@@ -2146,6 +2260,123 @@ pub fn arm_transition(at: DateTime<Utc>) -> Result<(Ping, PingSource), std::io::
 /// This is the ONLY writer of the `fade_tick` slot.
 pub fn arm_fade_tick() -> Result<(Ping, PingSource), std::io::Error> {
     make_ping()
+}
+
+/// 🔴 **09-01 / AUDIT F1 + CORE-11: THE SINGLE WRITER OF THE TRANSITION SLOT, AND THE FIRE PATH.**
+///
+/// Called from EXACTLY ONE place — the fade-tick callback in [`run_code`] — and it is the one
+/// function that turns the engine's armed intent (`Snapshot::schedule.{armed_at_utc, generation}`)
+/// into a live one-shot source on the loop. Three properties, each one a requirement:
+///
+/// * **Exactly one live deadline at any moment.** The slot is written ONCE, here; a deadline that
+///   MOVED removes the previous source through `LoopHandle::remove` before inserting its
+///   replacement, so two sources can never be armed for one schedule.
+/// * **A deadline fires ONCE.** `transition_fired` latches the ping, so the ticks that run before
+///   the fired message has been handled cannot ping again.
+/// * **CONTROL-5: while the override is `Disabled`, NOTHING is armed.** The desired deadline is
+///   `None` and a previously armed source is removed — "no deadline may fire" is enforced on the
+///   daemon side, not merely on the engine's.
+///
+/// The fired source sends [`CoreMsg::TransitionFired`] into a CLONE of the ONE channel built at
+/// [`run_code`]'s single `calloop::channel::channel()` call — a `ChannelSender` clone is a handle
+/// clone, never a second channel — carrying the ARMED generation (Copy) and a sample read at fire
+/// time. The message travels inward through the real channel source, so the loop, not this
+/// function, is what advances the engine.
+///
+/// Returns `true` when this call ARMED a fresh source or FIRED a due deadline; `false` otherwise
+/// (including the DISARM that a `Disabled` override performs — that is a removal, not an arming).
+///
+/// `sample` is the caller's one clock read, threaded in: this function reads no clock of its own,
+/// and the one exception is [`arm_transition`]'s immediate-ping decision, which goes through the
+/// same single [`now_utc`] site.
+pub fn apply_transition_timer(
+    state: &mut AppState,
+    handle: &LoopHandle<AppState>,
+    sender: &ChannelSender<CoreMsg>,
+    sample: TimeSample,
+) -> bool {
+    // The engine's single intent, mapped to the slot's own type. `armed_at_utc` is `None` for a
+    // schedule with nothing to arm (no location, a polar day/night), and that is a REAL answer
+    // rather than an error.
+    let snapshot = state.engine.snapshot();
+    let desired = if state.override_state == Override::Disabled {
+        None
+    } else {
+        snapshot
+            .schedule
+            .armed_at_utc
+            .map(|at_utc| TransitionTimer {
+                at_utc,
+                generation: snapshot.schedule.generation,
+            })
+    };
+
+    let mut armed_now = false;
+    if desired != state.transition_armed {
+        // A moved (or cleared) deadline must leave no source behind: the previous token is removed
+        // BEFORE the replacement is inserted, so the loop never holds two.
+        if let Some(token) = state.transition_token.take() {
+            handle.remove(token);
+        }
+        let mut ping: Option<Ping> = None;
+        let mut token: Option<RegistrationToken> = None;
+        if let Some(armed) = desired {
+            match arm_transition(armed.at_utc) {
+                Ok((p, source)) => {
+                    // The callback captures the ARMED generation (`Copy`) and a CLONE of the
+                    // channel sender. The clone is taken from the ONE channel — this file must
+                    // never build a second one, and `tests/location_thread.rs` counts it.
+                    let sender = sender.clone();
+                    let generation = armed.generation;
+                    match handle.insert_source(source, move |_, _, state| {
+                        // One clock read per fire, through the file's single clock site. The
+                        // offset is the engine's, exactly as the fade-tick callback reads it.
+                        let observed = sample_now(state.engine.snapshot().offset);
+                        let _ = sender.send(CoreMsg::TransitionFired {
+                            generation,
+                            observed,
+                        });
+                    }) {
+                        Ok(t) => {
+                            ping = Some(p);
+                            token = Some(t);
+                            armed_now = true;
+                        }
+                        Err(e) => {
+                            eprintln!("meredian: cannot attach the schedule transition ({e})")
+                        }
+                    }
+                }
+                Err(e) => eprintln!("meredian: cannot arm the schedule transition ({e})"),
+            }
+        }
+        // 🔴 THE ONE WRITE OF THE SLOT. Everything above computed; this assigns — and the
+        // assignment is what `tests/daemon_lifecycle.rs` counts (exactly one).
+        state.transition_timer = ping;
+        state.transition_token = token;
+        state.transition_armed = desired;
+        state.transition_fired = false;
+        if let Some(armed) = desired {
+            // The loop's local copy follows the engine's intent, so the message this source is
+            // about to deliver can never be rejected as stale because the loop lagged a handler
+            // that bumped the generation.
+            state.generation = armed.generation;
+        }
+    }
+
+    // A deadline that has passed fires now, ONCE. `Ping::ping` takes `&self`; the latch is what
+    // makes "once" true across the ticks that run before the fired message is handled.
+    let fired = match state.transition_armed {
+        Some(armed) if !state.transition_fired && sample.utc_now >= armed.at_utc => {
+            if let Some(ping) = state.transition_timer.as_ref() {
+                ping.ping();
+            }
+            state.transition_fired = true;
+            true
+        }
+        _ => false,
+    };
+    armed_now || fired
 }
 
 /// Build the event loop, install the sources, and run until a signal or a shutdown message.
@@ -2228,11 +2459,31 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // Cloned BEFORE the closure takes the original, because `move` would otherwise move it and the
     // kick below would have nothing to ping with.
     let kicker = fade_ping.clone();
+    // 🔴 09-01 / F1: THE TRANSITION SOURCE'S HANDLES, CLONED BEFORE THE FADE-TICK CLOSURE
+    // CAPTURES THEM.
+    //
+    // * `transition_sender` is a clone of `_outward` — a `ChannelSender` clone is a HANDLE clone,
+    //   so this is the SAME channel, never a second `calloop::channel::channel()`. It is taken
+    //   HERE, before `start_secondary_thread(_outward, ..)` moves the original, which is the same
+    //   discipline the `location_sender` clone below follows.
+    // * `transition_handle` is a clone of the loop handle, because `apply_transition_timer`
+    //   inserts (and removes) sources: `LoopHandle` is `Clone` with no bound on `Data` (measured,
+    //   `loop_logic.rs:84`), so the closure can hold one without `AppState: Clone`.
+    let transition_sender = _outward.clone();
+    let transition_handle = loop_handle.clone();
     let _fade_token: RegistrationToken =
         match loop_handle.insert_source(fade_source, move |_, _, state| {
             // Re-ping FIRST, so a slow tick does not silently become a slower one.
             fade_ping.ping();
-            let _ = tick(state, sample_now(state.engine.snapshot().offset));
+            // ONE sample for both consumers, exactly as `tick`'s own doc requires.
+            let sample = sample_now(state.engine.snapshot().offset);
+            let _ = tick(state, sample);
+            // 🔴 09-01 / F1: THE SCHEDULE'S TRANSITION IS ARMED AND FIRED HERE. The 20 Hz fade
+            // tick IS the timer CORE-11 describes: a `Ping` cannot carry a deadline, so this
+            // callback compares the armed instant against the sample above and re-pings the
+            // one-shot when it has passed. `apply_transition_timer` is the single writer of the
+            // transition slot; the fired message reaches the engine through the channel source.
+            let _ = apply_transition_timer(state, &transition_handle, &transition_sender, sample);
             // `PingSource`'s `Ret` is `()`.
         }) {
             Ok(t) => t,
