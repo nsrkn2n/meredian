@@ -87,6 +87,41 @@ fn a_written_fix_reads_back_field_for_field() {
     );
 }
 
+/// 🔴 **THE MISSING STATE DIRECTORY IS CREATED BY THE WRITE ITSELF — THE `os error 2` WITNESS.**
+///
+/// MEASURED defect: on a host where `~/.local/state/meredian/` did not exist, the first
+/// accepted fix failed with `No such file or directory (os error 2)` and the cache never
+/// came into existence. LOCATION-6 tier 4 was dead until a human created the directory,
+/// and every restart re-acquired — which is also why the daemon's `status` block could
+/// never fill in from the cache.
+///
+/// The path is nested TWO levels below the tempdir, so this exercises `create_dir_all`'s
+/// recursive half, not just a single `mkdir`.
+#[test]
+fn the_fix_write_creates_a_missing_parent_directory() {
+    let dir = temp();
+    let path = dir
+        .path()
+        .join("state")
+        .join("meredian")
+        .join("location.toml");
+    assert!(
+        !path.parent().expect("the path has a parent").exists(),
+        "PLANTED POSITIVE: the state directory really is absent before the write"
+    );
+
+    write_fix_to(&path, &a_fix(), 1_791_666_400)
+        .expect("the write must create the missing state directory, not fail with os error 2");
+
+    let back = read_fix_at(&path).expect("and the record is readable back immediately");
+    assert_eq!(back.lat(), a_fix().lat());
+    assert_eq!(
+        on_disk_mode(&path),
+        0o600,
+        "creating the directory must not relax the file's 0600 discipline"
+    );
+}
+
 /// The file is a TOML document, not an opaque blob: a human can read it, and the `kind` field is
 /// what makes the forward-compatible vocabulary visible on disk.
 #[test]

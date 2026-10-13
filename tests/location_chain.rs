@@ -392,9 +392,17 @@ fn a_cache_seed_precedes_and_a_geoclue_fix_supersedes_it() {
 fn a_cache_write_failure_never_drops_a_fix() {
     let (tx, rx) = calloop::channel::channel::<CoreMsg>();
     let dir = tempfile::tempdir().expect("a temp dir");
-    // A path whose PARENT does not exist: `write_private` reports a missing parent rather than
-    // creating one (that is its own recorded behaviour), which is the cheapest real failure.
-    let unwritable = dir.path().join("absent-dir").join("location.toml");
+    // 🔴 **A REAL OBSTRUCTION, NOT A MISSING PARENT — AND THE DISTINCTION IS THE POINT.**
+    //
+    // This fixture used to be `dir/absent-dir/location.toml`, on the reasoning that "a path whose
+    // parent does not exist" is the cheapest real failure. It no longer is: the cache writers now
+    // CREATE their state directory (`ensure_cache_parent`), so a missing parent is a SUCCESS and
+    // this witness would silently stop witnessing anything. A regular file where the directory
+    // belongs cannot be created over, so `create_dir_all`/the open report the OS's own
+    // `NotADirectory` and the warn-once path is exercised for real.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").expect("seed the obstruction");
+    let unwritable = blocker.join("location.toml");
     let fix = Fix {
         lat: LONDON.0,
         lon: LONDON.1,

@@ -312,6 +312,45 @@ pub mod location_cache {
         Ok(())
     }
 
+    /// 🔴 **THE MISSING PARENT, CREATED ON THE WAY TO THE WRITE — AND WHY IT IS THIS MODULE'S JOB.**
+    ///
+    /// MEASURED on a host whose `~/.local/state/meredian/` did not exist yet: the first accepted
+    /// GeoClue fix produced
+    ///
+    /// ```text
+    /// meredian: could not cache the last fix to /home/<user>/.local/state/meredian/location.toml:
+    /// No such file or directory (os error 2); the schedule is unaffected, but the last fix will not
+    /// survive a restart
+    /// ```
+    ///
+    /// The schedule WAS unaffected, exactly as the message says — but the cache never came into
+    /// existence, so every restart re-acquired and LOCATION-6's tier 4 was dead until a human ran
+    /// `mkdir -p`. The state directory is this daemon's own by convention (`CACHE_DIR_NAME`), so
+    /// creating it is part of writing the file, not an environmental precondition the user is
+    /// expected to satisfy.
+    ///
+    /// ⚠️ **THIS IS NOT [`write_private`] GAINING A MKDIR.** That primitive's contract — "reports a
+    /// missing parent rather than creating one" — is asserted by its own test and stays true; it is
+    /// the right contract for a general-purpose opener and the wrong one for a state-directory
+    /// writer. This helper exists only here, and only the two cache writers call it.
+    ///
+    /// `AlreadyExists` is mapped to `Ok(())` for the race where another writer (a second daemon, or
+    /// the advisory path) creates the directory between the check and the call. When the existing
+    /// entry is a FILE rather than a directory the write below still fails with the OS's own error,
+    /// so a real obstruction is never silently swallowed — it is merely reported by the syscall that
+    /// actually needed the path.
+    fn ensure_cache_parent(path: &Path) -> io::Result<()> {
+        let Some(parent) = path.parent() else {
+            // A bare filename has no parent to create; the write's own error is the honest one.
+            return Ok(());
+        };
+        match std::fs::create_dir_all(parent) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Persist an accepted fix. The path is resolved from the environment; use
     /// [`write_fix_to`] to choose it.
     pub fn write_fix(fix: &CacheFix, now_s: u64) -> io::Result<()> {
@@ -344,6 +383,7 @@ pub mod location_cache {
                 format!("refusing to cache {key} = {got}: not a usable coordinate"),
             ));
         }
+        ensure_cache_parent(path)?;
         let body = render(fix, now_s);
         // Removing a file that is not there is the normal case, and every other failure surfaces on
         // the write below with its own error — so the result here is deliberately discarded.
@@ -403,6 +443,10 @@ pub mod location_cache {
     /// `tests/location_status.rs::reason_survives_quoting` pins the round trip on the literal
     /// denial example.
     pub fn write_advisory_to(path: &Path, reason: &str, now_s: u64) -> io::Result<()> {
+        // The same missing-parent creation the fix write performs, through the same helper: an
+        // advisory is written on exactly the machines where no fix has ever landed, so it is the
+        // WRITE MORE LIKELY to meet an absent state directory, not less.
+        ensure_cache_parent(path)?;
         let body = render_advisory(reason, now_s);
         // Removing a file that is not there is the normal case, and every other failure surfaces on
         // the write below with its own error — so the result here is deliberately discarded.
@@ -840,6 +884,96 @@ mod tests {
             err.kind(),
             io::ErrorKind::NotFound,
             "silently creating parent directories would make the write path able to scatter state"
+        );
+    }
+
+    // ---- The CACHE writers, unlike `write_private`, create the state directory they need.
+
+    /// 🔴 **THE MEASURED `os error 2`, CLOSED.** On a host whose
+    /// `~/.local/state/meredian/` did not exist, the first accepted fix failed with "No such file
+    /// or directory (os error 2)" and the cache never came into existence — LOCATION-6 tier 4 was
+    /// dead until a human ran `mkdir -p`. The write must create its own state directory.
+    #[test]
+    fn write_fix_to_creates_a_missing_parent_directory() {
+        let dir = temp();
+        let path = dir.path().join("meredian").join("location.toml");
+        assert!(
+            !path.parent().expect("the path has a parent").exists(),
+            "PLANTED POSITIVE: the state directory really is absent before the write"
+        );
+        let fix = location_cache::CacheFix::from_fix(
+            51.5074,
+            -0.1278,
+            3_000.0,
+            1_700_000_000,
+            1_700_000_000,
+        );
+        location_cache::write_fix_to(&path, &fix, 1_700_000_000)
+            .expect("the first fix on a fresh host must create the state directory, not fail");
+        let back = location_cache::read_fix_at(&path).expect("the record is readable back");
+        assert_eq!(back.lat(), 51.5074);
+        assert_eq!(back.lon(), -0.1278);
+        assert_eq!(
+            on_disk_mode(&path),
+            0o600,
+            "the created parent does not relax the file's 0600 discipline"
+        );
+    }
+
+    /// The advisory writer needs the same treatment for a stronger reason: an advisory is written
+    /// on exactly the machines where no fix has ever landed, so it is MORE likely to meet the
+    /// absent directory, and it is the record `meredian status` reads to explain the silence.
+    #[test]
+    fn write_advisory_to_creates_a_missing_parent_directory() {
+        let dir = temp();
+        let path = dir
+            .path()
+            .join("state-home")
+            .join("meredian")
+            .join("location.toml");
+        assert!(
+            !path.parent().expect("the path has a parent").exists(),
+            "PLANTED POSITIVE: the state directory really is absent before the write"
+        );
+        location_cache::write_advisory_to(
+            &path,
+            "org.freedesktop.DBus.Error.AccessDenied",
+            1_700_000_000,
+        )
+        .expect("an advisory must be writable on a host with no state directory yet");
+        match location_cache::read_record_at(&path) {
+            Some(location_cache::CacheRecord::Advisory { reason, updated_s }) => {
+                assert_eq!(reason, "org.freedesktop.DBus.Error.AccessDenied");
+                assert_eq!(updated_s, 1_700_000_000);
+            }
+            other => panic!("the advisory did not read back: {other:?}"),
+        }
+    }
+
+    /// 🔴 **THE OTHER HALF OF "IGNORE `AlreadyExists`": A REAL OBSTRUCTION IS STILL LOUD.**
+    ///
+    /// A regular FILE where the state DIRECTORY belongs is not an `AlreadyExists` to shrug at — if
+    /// the helper swallowed it, the write would fail with a less specific error or, worse, some
+    /// future fallback would rename the user's file. The OS error survives to the caller, and the
+    /// obstruction is not touched.
+    #[test]
+    fn an_obstruction_where_the_state_directory_belongs_is_still_reported() {
+        let dir = temp();
+        let blocker = dir.path().join("meredian");
+        std::fs::write(&blocker, b"a user's file, not a directory").expect("seed the obstruction");
+        let path = blocker.join("location.toml");
+        let fix = location_cache::CacheFix::from_fix(0.0, 0.0, 1.0, 1, 1);
+        let err = location_cache::write_fix_to(&path, &fix, 1)
+            .expect_err("a file where the state directory belongs must not be a success");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::NotADirectory,
+            "the OS's own error must reach the caller and the existing warn-once message: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&blocker).expect("the obstruction is still readable"),
+            b"a user's file, not a directory",
+            "the write path must not remove or replace what is standing in its way"
         );
     }
 }
