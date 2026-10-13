@@ -203,17 +203,17 @@ pub struct AppState {
     /// the ENGINE ignores it silently, so the shadow hand-off compares against this explicitly rather
     /// than inferring "a transition happened" from an emitted frame.
     pub generation: TimerGeneration,
-    /// LIFECYCLE-5's watchdog: the ping and the cadence systemd asked for.
+    /// LIFECYCLE-5's watchdog: the cadence systemd asked for, and the instant of the last ping.
     ///
-    /// ⚠️ **THE THIRD PERIODIC SLOT, NAMED APART ON PURPOSE, and this is not CORE-11's violation.**
-    /// CORE-11's "exactly one timer" is about `Output.transition_timer` — the schedule transition — and
-    /// that slot is `Option<Ping>` because it must be ABSENT between transitions. `fade_tick` is a bare
-    /// `Ping` because the outer-owned 20 Hz wakeup is always present. This one is `Option<(Duration,
-    /// Ping)>` because it exists only when systemd exported an interval. Three slots, three types, three
-    /// purposes; `Input::FadeTick`'s own doc warns that "conflating the two is how 'exactly one timer'
-    /// turns into two", and a reviewer seeing three `Ping`-shaped fields should find that explanation
-    /// here rather than having to ask.
-    pub watchdog: Option<(StdDuration, Ping)>,
+    /// ⚠️ **NOT A THIRD `Ping` SLOT, AND THIS IS NOT CORE-11's violation.** CORE-11's "exactly one
+    /// timer" is about `Output.transition_timer` — the schedule transition — and that slot is
+    /// `Option<Ping>` because it must be ABSENT between transitions. `fade_tick` is a bare `Ping`
+    /// because the outer-owned 20 Hz wakeup is always present. This one carries no wakeup at all: it
+    /// is an interval and an instant, the notification is `notify::watchdog_ping()` — an sd_notify
+    /// datagram, not an eventfd — and the cadence is observed by the 20 Hz fade tick, which hands its
+    /// own already-read sample to [`service_watchdog`]. `None` means systemd exported no interval, and
+    /// then NOTHING is pinged: a fabricated cadence would report liveness nobody asked about.
+    pub watchdog: Option<(StdDuration, DateTime<Utc>)>,
     /// Set when a shutdown has been requested. The loop reads it and exits; nothing else may.
     pub stopping: bool,
     /// 🔴 **05-05 / LOCATION-8: THE COORDINATES OF THE LAST FIX THAT WAS FORWARDED TO THE ENGINE.**
@@ -340,9 +340,10 @@ pub struct AppState {
     ///
     /// It is a plain `u64` read ONCE by [`run_code`] when it arms the loop's re-assert source; the
     /// TIMER itself lives in the loop, not on this struct. That is deliberate and it is the
-    /// distinction the field docs above exist to keep legible: `transition_timer`, `fade_tick` and
-    /// `watchdog` are `Ping`-shaped SLOTS the daemon owns and re-pings, whereas this is the
-    /// configuration the loop's own `calloop::timer::Timer` is built from. Adding a fourth
+    /// distinction the field docs above exist to keep legible: `transition_timer` and `fade_tick`
+    /// are the `Ping`-shaped SLOTS the daemon owns and re-pings, whereas this is the configuration
+    /// the loop's own `calloop::timer::Timer` is built from — and `watchdog` is neither, because it
+    /// carries an interval and an instant and no wakeup at all. Adding a fourth
     /// `Ping`-shaped field here would be a second wakeup mechanism for one cadence, and CORE-11's
     /// "exactly one timer turns into two" is the shape that mistake wears.
     ///
@@ -433,16 +434,24 @@ impl AppState {
             WarningTarget::Startup,
         );
         let outputs_snapshot = backend.outputs().iter().map(|o| o.registry_name).collect();
+        // ⚠️ A `Ping` OVER A SOURCE THAT IS DROPPED RIGHT HERE, and the drop is the point:
+        // `AppState` is built before any loop exists, `make_ping()` is the only constructor for a
+        // `Ping`, and closing the read end means a ping before `run_loop` installs the real handle
+        // finds nobody listening rather than waking a source that is not there. `run_loop` replaces
+        // the slot with the real fade tick's handle; until then it is inert by construction.
+        let (fade_tick, _) =
+            make_ping().expect("make_ping opens an eventfd, which cannot fail here");
         AppState {
             engine,
             backend,
             reconciler: Reconciler::s24_8(),
             shadow: None,
             fade_duration,
-            // Both start with a ping that has NEVER FIRED and a source that is not inserted, so no
-            // wakeup can happen before a loop exists.
+            // `fade_tick` starts as a ping over a dropped source (built just above, so no wakeup can
+            // happen before a loop exists); `transition_timer` starts ABSENT and is armed only when
+            // a deadline exists.
             transition_timer: None,
-            fade_tick: Ping::never_fired(),
+            fade_tick,
             generation: TimerGeneration(0),
             watchdog: None,
             stopping: false,
@@ -666,20 +675,14 @@ pub fn start_after_hydration(
         );
     }
     // The watchdog, armed ONLY when systemd exported an interval. On this host it is unset (measured),
-    // so there is no timer at all — see `notify.rs` on why no default is invented.
+    // so the slot stays `None` — see `notify.rs` on why no default is invented.
     //
-    // ⚠️ **THE PING IS NOT SENT FROM HERE, AND THAT IS RECORDED RATHER THAN IMPLEMENTED.** Arming the
-    // slot is what LIFECYCLE-5 requires of the startup path; the cadence requires a source that FIRES,
-    // and `calloop` 0.14.5 has no periodic timer (`Ping` is an eventfd, not a deadline — measured in
-    // 03-04). The honest shape today is that the existing 20 Hz fade tick observes the elapsed time and
-    // pings when the interval has passed, which is a 50 ms-granularity ping rather than an exact one and
-    // is well inside the one-third rule. A true timer arrives with the loop's deadline handling.
-    //
-    // The keyword itself is deliberately NOT spelled in this file, so a count over this file reads zero:
-    // the ping lives in `src/notify.rs`, which owns the wire format, exactly as the plan's "one place a
-    // test can count the protocol" note requires. Writing the keyword here — even to say it is absent —
-    // is what `src/adapters/mod.rs:32` and `src/main.rs:153` exist to prevent.
-    state.watchdog = notify::watchdog_interval().map(|interval| (interval, Ping::never_fired()));
+    // ⚠️ **THE PING IS SENT FROM THE TICK, NOT FROM HERE.** This arms the slot: the interval
+    // `WATCHDOG_USEC / 3` (the one-third rule) and the instant the clock was last read. The 20 Hz
+    // fade tick services it — [`service_watchdog`] compares the tick's own already-read sample
+    // against the stored instant and pings when the interval has passed — so the granularity is
+    // 50 ms rather than exact, which is well inside the one-third rule.
+    state.watchdog = notify::watchdog_interval().map(|interval| (interval, now_utc()));
     if state.watchdog.is_none() {
         eprintln!(
             "meredian: no WATCHDOG_USEC in the environment, so no watchdog timer is armed — a \
@@ -687,6 +690,38 @@ pub fn start_after_hydration(
         );
     }
     ExitCode::from(run_code(state, startup))
+}
+
+/// 🔴 LIFECYCLE-5 / AUDIT F4: SERVE THE WATCHDOG FROM THE FADE TICK.
+///
+/// The interval is `WATCHDOG_USEC / 3` (the one-third rule), so a ping is due when the sample's
+/// civil instant is at least that far past the last one. `None` means systemd exported no
+/// interval: NOTHING is pinged, because a fabricated cadence would report liveness nobody asked
+/// about. `sample` is the caller's already-read clock — this reads no clock of its own, which is
+/// what lets [`tick`] call it without breaking "`tick` reads no clock".
+///
+/// Returns `true` exactly when a ping was due and attempted, so a caller (or a test) can count the
+/// cadence without watching the transport.
+pub fn service_watchdog(state: &mut AppState, sample: TimeSample) -> bool {
+    let Some((interval, last)) = state.watchdog else {
+        return false;
+    };
+    let due = sample
+        .utc_now
+        .signed_duration_since(last)
+        .to_std()
+        .map(|elapsed| elapsed >= interval)
+        .unwrap_or(false);
+    if !due {
+        return false;
+    }
+    if let Err(e) = notify::watchdog_ping() {
+        // The interval HAS passed and systemd is listening (NOTIFY_SOCKET was set, or the send
+        // would have been a no-op) — a failed datagram is news, never silence.
+        eprintln!("meredian: could not ping the watchdog ({e}); the daemon keeps running");
+    }
+    state.watchdog = Some((interval, sample.utc_now));
+    true
 }
 
 /// Seed the startup shadow from a post-hydration snapshot, so a restarted daemon's FIRST frame is the
@@ -1206,6 +1241,13 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     // (`let _ = tick(...)`), so growing the struct would widen every construction site for a field
     // nobody reads.
     publish_fade_boundary(state);
+    // 🔴 10-02 / LIFECYCLE-5 + AUDIT F4: THE WATCHDOG IS SERVED FROM THIS TICK.
+    //
+    //    Not from a timer: the slot is an interval and an instant, not a deadline, and `calloop`
+    //    has no periodic timer object for this — the 20 Hz fade tick IS the crate's existing
+    //    cadence observer, and a second wakeup mechanism for one cadence is the shape CORE-11's
+    //    doc warns about. The ping's granularity is 50 ms, well inside the one-third rule.
+    let _ = service_watchdog(state, sample);
     TickOutcome {
         committed,
         shadow_dropped,
@@ -2692,26 +2734,5 @@ mod unreachable_seam {
         // `queue` is an `EventQueue<State>` and `state` is an `AppState`. `dispatch_pending` needs them
         // to be the SAME type, so this call cannot compile — and that is the seam, in one line.
         let _ = queue.dispatch_pending(state);
-    }
-}
-
-/// A `Ping` that has never been fired and has no source inserted.
-///
-/// ⚠️ `AppState` must be constructible BEFORE any loop exists, and `ping::make_ping()` is the only way
-/// to make a real `Ping`. So the field is filled with a ping over a fresh `PingSource` that is never
-/// inserted: waking it writes to an eventfd nobody polls, which is inert and harmless.
-trait NeverFiredPing {
-    fn never_fired() -> Ping;
-}
-
-impl NeverFiredPing for Ping {
-    fn never_fired() -> Ping {
-        // A fresh ping plus a source that is immediately DROPPED. The drop closes the eventfd, so any
-        // later `ping()` finds it gone and logs — and, measured, `Ping::ping` swallows the error
-        // rather than panicking, so the worst case is a log line, never a crash.
-        match make_ping() {
-            Ok((ping, _source)) => ping,
-            Err(_) => unreachable!("make_ping opens an eventfd, which cannot fail here"),
-        }
     }
 }
