@@ -914,3 +914,90 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
          dropped shadow would be handed to an engine that never started a fade"
     );
 }
+
+/// 🔴 **THE SHADOW RESUMES ON THE DURATION OF THE FADE IT MIRRORS — `warm_secs` or `cool_secs`,
+/// never a hard-coded base.**
+///
+/// Criterion 5's shadow is rebuilt from the post-`Startup` snapshot, and the boundary that governs
+/// it is named by the stored phase: `Night` ⇒ the `on` boundary ⇒ a WARMING fade (warm 3600 s
+/// here), `Day` ⇒ the `off` boundary ⇒ a COOLING fade (cool 300 s). The base is 1800 s, so a
+/// direction-blind resolver shows the wrong progress in BOTH rows: the Night row reads 900/1800 =
+/// 0.5 instead of 900/3600 = 0.25, and the Day row reads 120/1800 ≈ 0.0667 instead of 120/300 = 0.4.
+///
+/// ⚠️ **ONLY THE DURATION IS UNDER TEST HERE.** `reconstruct` retargets `snapshot.target` (the tint)
+/// on both rows; that the Day-phase shadow's TARGET is the tint rather than the identity is a
+/// pre-existing property of `startup_fade`, untouched by this test and by this change.
+#[test]
+fn the_shadow_resumes_on_the_duration_of_its_fades_direction() {
+    // The fixture's manual `on` = 18:00 / `off` = 06:00, base 1800 s; the two overrides. Built
+    // afresh per row because `hydrate` consumes its `CoreConfig`.
+    let directional_cfg = || {
+        let mut cfg = manual_cfg();
+        cfg.fade.warm_secs = Some(3600);
+        cfg.fade.cool_secs = Some(300);
+        cfg
+    };
+    let fade = directional_cfg().fade;
+
+    // ROW 1 — NIGHT: 18:15 local, 900 s into the `on`-boundary fade, which is WARMING.
+    let night_sample = mid_fade_sample();
+    let mut backend = two_outputs();
+    let mut sink = meredian::hydration::RecordingSink::default();
+    let hydrated =
+        meredian::hydration::hydrate(&mut sink, directional_cfg(), &mut backend, night_sample)
+            .expect("hydrates");
+    let mut night = meredian::daemon::AppState::new(
+        hydrated.engine,
+        Box::new(backend),
+        chrono::Duration::seconds(1800),
+    );
+    night.generation = night.engine.snapshot().schedule.generation;
+    assert!(
+        meredian::daemon::seed_shadow(&mut night, night_sample.utc_now, fade),
+        "the Night snapshot is 900 s into its fade, well inside warm_secs = 3600"
+    );
+    let shadow = night.shadow.as_mut().expect("the shadow is live");
+    assert!(
+        shadow.poll(night_sample.utc_now).is_some(),
+        "a live mid-fade shadow emits a frame"
+    );
+    assert!(
+        (shadow.progress_at(night_sample.utc_now) - 0.25).abs() < 1e-12,
+        "900 s into warm_secs = 3600 s is t = 0.25; got {} — 0.5 would mean duration_secs was used",
+        shadow.progress_at(night_sample.utc_now)
+    );
+
+    // ROW 2 — DAY: 06:02 local, 120 s into the `off`-boundary fade, which is COOLING.
+    let day_sample = TimeSample {
+        utc_now: chrono::DateTime::parse_from_rfc3339("2026-10-06T10:02:00Z")
+            .expect("a fixed instant")
+            .with_timezone(&chrono::Utc),
+        ..mid_fade_sample()
+    };
+    let mut backend = two_outputs();
+    let mut sink = meredian::hydration::RecordingSink::default();
+    let hydrated =
+        meredian::hydration::hydrate(&mut sink, directional_cfg(), &mut backend, day_sample)
+            .expect("hydrates");
+    let mut day = meredian::daemon::AppState::new(
+        hydrated.engine,
+        Box::new(backend),
+        chrono::Duration::seconds(1800),
+    );
+    assert_eq!(
+        day.engine.snapshot().schedule.phase,
+        meredian::core::phase::Phase::Day,
+        "sanity: 06:02 local is inside the Day half (the `off` boundary was at 06:00)"
+    );
+    day.generation = day.engine.snapshot().schedule.generation;
+    assert!(
+        meredian::daemon::seed_shadow(&mut day, day_sample.utc_now, fade),
+        "the Day snapshot is 120 s into its fade, well inside cool_secs = 300"
+    );
+    let shadow = day.shadow.as_mut().expect("the shadow is live");
+    assert!(
+        (shadow.progress_at(day_sample.utc_now) - 0.4).abs() < 1e-12,
+        "120 s into cool_secs = 300 s is t = 0.4; got {} — ~0.0667 would mean duration_secs was used",
+        shadow.progress_at(day_sample.utc_now)
+    );
+}

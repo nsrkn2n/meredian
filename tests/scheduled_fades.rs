@@ -839,3 +839,132 @@ fn the_manual_phase_inversion_is_gone_at_the_daemon_level() {
         "🔴 and 19:00 local aims warm — the positive control that makes the Day row meaningful"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 11. The two directions can carry their own durations
+// ---------------------------------------------------------------------------
+
+/// The shared fixture with BOTH directional durations set: warm 600 s, cool 300 s, on a base of
+/// `FADE_SECS` (1800). Every number differs from the base AND from its sibling, so a resolver that
+/// ignored a key — or ignored the direction — cannot pass the two witnesses below.
+fn directional_config() -> CoreConfig {
+    let mut cfg = core_config();
+    cfg.fade.warm_secs = Some(600);
+    cfg.fade.cool_secs = Some(300);
+    cfg
+}
+
+/// A real [`Engine`] with `directional_config()`, started at `now`.
+fn directional_engine_at(now: DateTime<Utc>) -> Engine {
+    let mut engine = Engine::new(directional_config());
+    engine.handle(Input::Startup(sample(now)));
+    engine
+}
+
+/// 🔴 **A SCHEDULED `on` TRANSITION WARMS AT `warm_secs`.**
+///
+/// The same armed `on` deadline as test 1, on a config whose warming duration is 600 s while the
+/// base is 1800 s: 300 s into the fade the raw ramp parameter must be EXACTLY 0.5, and at 600 s the
+/// fade must be terminal — on `warm_secs`, NOT on the twice-as-long `duration_secs`, whose
+/// mutation would measure 1/6 at the first probe and would still be mid-flight (1/3) at the second.
+#[test]
+fn a_scheduled_on_transition_warms_at_warm_secs() {
+    let mut engine = directional_engine_at(noon_local());
+    let on_at = fire_the_armed_deadline(&mut engine);
+    assert_eq!(on_at, on_local(), "sanity: the fire is the `on` boundary");
+
+    // HALF of warm_secs in: exactly t = 0.5.
+    tick(&mut engine, on_at + Duration::seconds(300));
+    let mid = engine.snapshot();
+    assert_eq!(
+        mid.fade,
+        FadeState::FadingIn,
+        "the fade heads toward the tint"
+    );
+    assert!(
+        (mid.progress - 0.5).abs() < 1e-12,
+        "300 s into warm_secs = 600 s is t = 0.5; got {} — 1/6 would mean duration_secs was used",
+        mid.progress
+    );
+    assert_ne!(
+        mid.current,
+        Mat3::IDENTITY,
+        "the fade has left the neutral end"
+    );
+    assert_ne!(
+        mid.current, mid.target,
+        "and has not arrived at the tint yet"
+    );
+
+    // AT warm_secs: the warming fade is terminal on ITS OWN duration.
+    tick(&mut engine, on_at + Duration::seconds(600));
+    let arrived = engine.snapshot();
+    assert_eq!(
+        arrived.progress, 1.0,
+        "the warming fade completes at warm_secs, not at duration_secs"
+    );
+    assert_eq!(
+        arrived.fade,
+        FadeState::Night,
+        "an arrived fade-in is Night"
+    );
+    assert_eq!(arrived.current, arrived.target, "endpoint exactness");
+}
+
+/// 🔴 **A SCHEDULED `off` TRANSITION COOLS AT `cool_secs`.**
+///
+/// The mirror of the test above, on the other boundary: after the screen has warmed (on
+/// `warm_secs`), the `off` fire retargets toward the IDENTITY, and its ramp is `cool_secs` = 300 s.
+/// 150 s in must be exactly t = 0.5, and at 300 s the screen must be neutral and terminal — under
+/// the `duration_secs` mutation the first probe would read 1/12 and the second would still be
+/// fading.
+#[test]
+fn a_scheduled_off_transition_cools_at_cool_secs() {
+    let mut engine = directional_engine_at(noon_local());
+
+    // Warm first, so the cooling leg starts from a real tint rather than the identity.
+    let on_at = fire_the_armed_deadline(&mut engine);
+    tick(&mut engine, on_at + Duration::seconds(600));
+    let warm = engine.snapshot();
+    assert_eq!(
+        warm.current, warm.target,
+        "precondition: the on-fade has arrived at the tint"
+    );
+    assert_ne!(
+        warm.current,
+        Mat3::IDENTITY,
+        "sanity: the tint is not the identity"
+    );
+
+    let off_at = fire_the_armed_deadline(&mut engine);
+    assert_eq!(
+        off_at,
+        off_local(),
+        "sanity: the next fire is the `off` boundary"
+    );
+
+    // HALF of cool_secs in: exactly t = 0.5.
+    tick(&mut engine, off_at + Duration::seconds(150));
+    let mid = engine.snapshot();
+    assert_eq!(
+        mid.fade,
+        FadeState::FadingOut,
+        "the fade heads toward the identity"
+    );
+    assert!(
+        (mid.progress - 0.5).abs() < 1e-12,
+        "150 s into cool_secs = 300 s is t = 0.5; got {} — 1/12 would mean duration_secs was used",
+        mid.progress
+    );
+
+    // AT cool_secs: cooled and terminal.
+    tick(&mut engine, off_at + Duration::seconds(300));
+    let after = engine.snapshot();
+    assert_eq!(
+        after.current,
+        Mat3::IDENTITY,
+        "the cooling fade completes at cool_secs, not at duration_secs"
+    );
+    assert_eq!(after.fade, FadeState::Idle, "and the fade is terminal");
+    assert_eq!(after.progress, 1.0);
+}
