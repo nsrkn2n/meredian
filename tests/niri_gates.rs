@@ -30,10 +30,13 @@
 //! Two of the phase's constraints cannot honestly be enforced from inside a test binary, and their
 //! recorded half is named rather than faked:
 //!
-//! * **`daemon_lifecycle` stays 9.** The mechanical half is
-//!   [`daemon_lifecycle_declares_exactly_nine_tests`], a source witness over the target's own
-//!   `#[test]` attributes. The run itself (`cargo test --test daemon_lifecycle` → `9 passed`) is
-//!   recorded in `08-04-SUMMARY.md` and `08-VERIFICATION.md`.
+//! * **`daemon_lifecycle` moves 9 → 10, and only for the F1 inversion.** The mechanical half is
+//!   [`daemon_lifecycle_declares_exactly_ten_tests`], a source witness over the target's own
+//!   `#[test]` attributes. The run itself (`cargo test --test daemon_lifecycle` → `10 passed`) is
+//!   recorded in `09-01-SUMMARY.md` and `08-04-SUMMARY.md`. **09-01 is the only plan in phases
+//!   9–11 permitted to change this count**: the +1 is the inverted witness re-homed as its own
+//!   test (the old one asserted ZERO transition-slot assignments — audit F1 as the expected
+//!   state), and nothing else may touch this binary.
 //! * **`cargo fmt --all -- --check` rc 0.** The plan forbids a test binary shelling out for this
 //!   one, so the run and its rc are recorded in `08-04-SUMMARY.md` and `08-VERIFICATION.md`.
 //!
@@ -454,29 +457,37 @@ fn the_niri_adapter_spawns_no_process_and_no_thread() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 5 — daemon_lifecycle stays 9 (mechanical half)
+// Gate 5 — daemon_lifecycle moves 9 -> 10, and only for the F1 inversion
 // ---------------------------------------------------------------------------
 
-/// `tests/daemon_lifecycle.rs` declares exactly nine tests.
+/// `tests/daemon_lifecycle.rs` declares exactly ten tests.
 ///
 /// The honest split: THIS witness is mechanical (it counts the target's own `#[test]` attributes),
-/// while the run that proves all nine still PASS — `cargo test --test daemon_lifecycle` → `9
-/// passed` — is recorded in `08-04-SUMMARY.md`. A count cannot be asserted from inside another test
+/// while the run that proves all ten still PASS — `cargo test --test daemon_lifecycle` → `10
+/// passed` — is recorded in `09-01-SUMMARY.md`. A count cannot be asserted from inside another test
 /// binary; a source count can, and the two agree only if the recorded run is re-measured.
 ///
-/// Mutation it springs: adding a tenth test to the lifecycle target, or deleting one — the count is
-/// the phase's promise that this target was not used as a dumping ground.
+/// ⚠️ **THE COUNT MOVED 9 → 10 IN 09-01, AND NOTHING ELSE MAY MOVE IT.** The +1 is the F1 witness
+/// INVERSION: `tests/daemon_lifecycle.rs` used to assert that the transition slot had ZERO
+/// assignments — it encoded the milestone audit's critical gap as the expected state — and 09-01
+/// inverted that assertion into its own test
+/// (`daemon_writes_the_transition_timer_slot_from_exactly_one_place`) while the slot-TYPE test kept
+/// only the types and names. Phase 8's "not a dumping ground" promise is preserved because the +1
+/// IS the inversion, and no other plan in phases 9–11 touches this binary.
+///
+/// Mutation it springs: an eleventh test added to the lifecycle target, or one deleted — the count
+/// is the record that this target changed only for the inversion.
 #[test]
-fn daemon_lifecycle_declares_exactly_nine_tests() {
+fn daemon_lifecycle_declares_exactly_ten_tests() {
     let count = code_lines(DAEMON_LIFECYCLE)
         .iter()
         .filter(|l| l.trim() == "#[test]")
         .count();
     assert_eq!(
-        count, 9,
-        "🔴 mutation: a tenth (or fewer) `#[test]` in tests/daemon_lifecycle.rs. The phase's \
-         constraint is EXACTLY 9, and the recorded run (`cargo test --test daemon_lifecycle`) must \
-         agree with this source count"
+        count, 10,
+        "🔴 mutation: an eleventh (or fewer) `#[test]` in tests/daemon_lifecycle.rs. The count is \
+         EXACTLY 10 — the F1 witness inversion (9 → 10) and nothing else — and the recorded run \
+         (`cargo test --test daemon_lifecycle`) must agree with this source count"
     );
 }
 

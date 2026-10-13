@@ -325,12 +325,12 @@ fn daemon_has_exactly_two_timer_slots_named_apart() {
     );
     // Each slot is written in exactly one assignment. `state.transition_timer =` and
     // `state.fade_tick =`.
-    assert_eq!(
-        daemon_src.matches("state.transition_timer = ").count()
-            + daemon_src.matches("state.transition_timer=").count(),
-        0,
-        "no call site assigns the transition slot; `arm_transition` returns the ping and `run` stores it"
-    );
+    //
+    // ⚠️ **09-01 MOVED THE TRANSITION HALF OF THIS ASSERTION OUT, AND THAT IS THE FIX.** It used to
+    // demand ZERO assignments of the transition slot — encoding audit F1 (no caller of
+    // `arm_transition`, no production `TransitionFired` producer) as the EXPECTED state. The
+    // inverted count lives in `daemon_writes_the_transition_timer_slot_from_exactly_one_place`
+    // below, so this test keeps only what it is named for: the slot TYPES and NAMES.
     assert_eq!(
         daemon_src.matches("state.fade_tick = ").count(),
         1,
@@ -354,6 +354,43 @@ fn daemon_has_exactly_two_timer_slots_named_apart() {
     );
     // The fade tick's ping is always present.
     let _ = &state.fade_tick;
+}
+
+/// 🔴 **THE INVERTED WITNESS — audit F1's defect, asserted the other way round.**
+///
+/// ⚠️ **THIS TEST EXISTS BECAUSE THE ASSERTION IT REPLACES PROTECTED THE DEFECT.** Until 09-01, the
+/// test above asserted that the transition slot had **ZERO** assignments, and that was the audit's
+/// critical gap written down as the expected state: `arm_transition` had no callers, no production
+/// `CoreMsg::TransitionFired` producer existed, and the milestone's central runtime promise — warm
+/// on schedule — could not happen. The assertion was moved here and inverted: the slot is written
+/// from EXACTLY ONE place, `apply_transition_timer`, which is what makes "exactly one timer" a
+/// property of the call graph rather than of a review.
+///
+/// ⚠️ **THE NEEDLE MUST NOT BE SATISFIED BY PROSE.** `src/daemon.rs` deliberately spells around the
+/// counted substring in every doc comment (a sentence that wrote it would satisfy this count on its
+/// own), and the two spellings below are counted TOGETHER because a compact assignment
+/// (`slot=value`) is still an assignment.
+#[test]
+fn daemon_writes_the_transition_timer_slot_from_exactly_one_place() {
+    let daemon_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/daemon.rs"));
+    let spaced = "state.transition_timer = ";
+    let compact = "state.transition_timer=";
+    let count = daemon_src.matches(spaced).count() + daemon_src.matches(compact).count();
+    assert_eq!(
+        count, 1,
+        "audit F1: `apply_transition_timer` must be the SINGLE writer of the transition slot, and \
+         the pre-09-01 assertion here demanded ZERO assignments — it encoded the defect as expected. \
+         The inverted witness demands exactly ONE. Found {count}."
+    );
+
+    // ⚠️ THE PLANTED POSITIVE, built the same way `daemon_state_is_owned_by_value_and_never_behind_a_mutex`
+    // builds its needle: a counter that can only ever report 1 proves nothing.
+    let planted = format!("fn _arm(s: &mut AppState) {{ {spaced}None; }}");
+    assert_eq!(
+        planted.matches(spaced).count(),
+        1,
+        "the PLANTED POSITIVE must match exactly once, or the count above is measuring nothing"
+    );
 }
 
 // ---------------------------------------------------------------------------
