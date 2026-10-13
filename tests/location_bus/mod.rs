@@ -929,6 +929,10 @@ pub fn fix_through_the_receiver(
     // it, and `&AtomicBool` is `Copy` where `AtomicBool` is not.
     let arrived = std::sync::atomic::AtomicBool::new(false);
     let arrived = &arrived;
+    // The receiver's attempt-end flag, the same shape `serve` uses: stored `true` BEFORE the close
+    // below, so a closed connection's error spin stands down instead of wedging the join.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = &done;
 
     let mut last_read: Option<String> = None;
     let mut collected: Option<Fix> = None;
@@ -939,7 +943,7 @@ pub fn fix_through_the_receiver(
         // `src/location.rs`, a locally re-spelled closure posting `args.new` still passes, because it
         // runs its own code. Calling [`forward_updates`] is what makes LOCATION-3's mutation
         // (`args.new` → `args.old`) fail these tests.
-        let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
+        let receiver = scope.spawn(move || forward_updates(updates, &path_tx, done));
 
         // 🔴 THE ONLY WAY OUT. This watchdog owns the ONE stop sender, so `drop(stop_tx)` disconnects
         // the channel and `pump` returns on its `Disconnected` arm — the same discipline
@@ -970,8 +974,11 @@ pub fn fix_through_the_receiver(
             },
         );
 
-        // The pump returned, so break the receiver out of its blocked `next()`. ⚠️ The ORDER is the
-        // whole point: without the close below, the join waits for a signal that may never arrive.
+        // The pump returned, so break the receiver out of its blocked `next()` — and mark the
+        // attempt DONE FIRST, exactly as `serve` orders it, so the receiver stands down rather
+        // than spinning on the closed connection's errors. ⚠️ The ORDER is the whole point:
+        // without the close below, the join waits for a signal that may never arrive.
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = closer.close();
         report.dropped = receiver.join().unwrap_or(0);
         watchdog.join().unwrap_or(());

@@ -28,14 +28,29 @@
 //! because that file spawns no thread, and Rust 2024 makes `set_var` unsafe. So the bus-address
 //! decision is a **pure function** (`parse_bus_address`) and this file never calls `set_var` and
 //! never spawns a thread that outlives a test.
+//!
+//! # 🔴 THE STOP-AWARE RECEIVER'S WITNESSES ARE BUS-DRIVEN, AND SKIP WITHOUT `dbus-daemon`
+//!
+//! Section 8 drives the REAL [`forward_updates`] against the private-bus harness shared by every
+//! bus-driven target (`tests/location_bus/mod.rs`, included by path — a second copy would drift).
+//! The fixture spawns a real `dbus-daemon`; on a machine without one, those tests print and
+//! return, matching `tests/location_geoclue.rs`'s convention. Nothing else in this file needs a
+//! bus.
 
+#[path = "location_bus/mod.rs"]
+mod bus;
+
+use bus::*;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::time::{Duration as StdDuration, Instant};
 
 use meredian::location::{
     Fix, GEOCLUE_BUS_ADDRESS_VAR, LOCATION_THREAD_NAME, PATH_QUEUE_CAPACITY, PUMP_POLL, PumpReport,
-    default_gate_config, geoclue_bus_address, offer_path, parse_bus_address, pump,
-    spawn_location_thread,
+    acquire_and_start, default_gate_config, forward_updates, geoclue_bus_address, offer_path,
+    parse_bus_address, pump, spawn_location_thread,
 };
 
 /// Generous enough that no slow CI box flakes it, short enough that a genuinely blocked loop still
@@ -699,4 +714,132 @@ fn strip_comments(src: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 8. The receiver stands down when the attempt ends
+// ---------------------------------------------------------------------------
+
+/// 🔴 **A DONE ATTEMPT ENDS `forward_updates` BEFORE THE NEXT SIGNAL IS TOUCHED.**
+///
+/// The defect this holds fixed: on the first-fix watchdog's timeout the connection is closed, the
+/// pump returns and `serve_with` stores `pump_done` — but a zbus blocking signal iterator on a
+/// closed connection does not terminate, it yields errors in a tight loop, so `forward_updates`
+/// spun at 100% of a core and `receiver.join()` never returned (measured: the spin began exactly
+/// at the run's 60 s first-fix timeout). The receiver now checks `done` at the top of its loop
+/// body. This test pre-sets the flag on a LIVE stream and proves the first yielded signal is
+/// dropped WITHOUT being offered — the check is before `signal.args()` and `offer_path`.
+#[test]
+fn forward_updates_stands_down_immediately_when_the_attempt_is_done() {
+    let Some(fx) = Fixture::start(
+        "forward_updates_stands_down_immediately_when_the_attempt_is_done",
+        false,
+        Recipe::Default,
+    ) else {
+        return;
+    };
+    let conn = fx.client();
+    let acquired =
+        acquire_and_start(&conn).expect("the settled sequence succeeds against the fake");
+
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
+    // The signal is emitted BEFORE the call, so the iterator has something to yield: the stream
+    // is LIVE, and the done flag is the ONLY reason the loop stops.
+    fx.emit(NO_FIX, LOCATION_PATH);
+
+    // The worker plus the bounded receive make a hang an observable failure instead of a wedged
+    // test binary: without the check, the loop would offer this path and then park on the next
+    // signal forever.
+    let done = Arc::new(AtomicBool::new(true));
+    let worker_done = Arc::clone(&done);
+    let (finished_tx, finished_rx) = channel::<usize>();
+    let worker = std::thread::spawn(move || {
+        let dropped = forward_updates(acquired.updates, &path_tx, &worker_done);
+        let _ = finished_tx.send(dropped);
+    });
+
+    let dropped = finished_rx.recv_timeout(patience()).expect(
+        "🔴 the receiver did not stand down after `done` was set: on a closed connection a zbus \
+         iterator does not terminate on its own, which is the 100%-CPU spin this check ends",
+    );
+    worker.join().expect("the receiver thread must not panic");
+
+    assert_eq!(
+        dropped, 0,
+        "the done check comes FIRST: the yielded signal must be dropped WITHOUT being offered, \
+         so nothing can have been refused at the queue"
+    );
+    assert!(
+        path_rx.try_recv().is_err(),
+        "and the path must NOT have reached the queue — a check placed after `offer_path` would \
+         leave it here"
+    );
+}
+
+/// 🔴 **THE STREAM IS LIVE, `done` GOES UP, AND THE RECEIVER STANDS DOWN PROMPTLY.**
+///
+/// This is the watchdog's own sequence in miniature: the attempt ends while the subscription is
+/// alive and delivering. The first signal is the POSITIVE CONTROL — it proves the receiver really
+/// was running and reading (a receiver that never started would make the stand-down vacuous) —
+/// and the second is the wakeup that must hit the `done` check at the top of the loop body.
+/// Without the check the loop consumes the wakeup, offers it, and blocks again: the worker never
+/// sends its count and the bounded receive fails.
+#[test]
+fn forward_updates_stands_down_when_the_attempt_ends_mid_stream() {
+    let Some(fx) = Fixture::start(
+        "forward_updates_stands_down_when_the_attempt_ends_mid_stream",
+        false,
+        Recipe::Default,
+    ) else {
+        return;
+    };
+    let conn = fx.client();
+    let acquired =
+        acquire_and_start(&conn).expect("the settled sequence succeeds against the fake");
+
+    let (path_tx, path_rx): (SyncSender<String>, Receiver<String>) =
+        sync_channel(PATH_QUEUE_CAPACITY);
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = Arc::clone(&done);
+    let (finished_tx, finished_rx) = channel::<usize>();
+    let worker = std::thread::spawn(move || {
+        let dropped = forward_updates(acquired.updates, &path_tx, &worker_done);
+        let _ = finished_tx.send(dropped);
+    });
+
+    // The stream is LIVE: a real signal crosses the bus and the receiver offers its path.
+    fx.emit(NO_FIX, LOCATION_PATH);
+    let first = path_rx.recv_timeout(patience()).expect(
+        "🔴 the live stream must deliver its first path: a receiver that never ran would make the \
+         stand-down below vacuous",
+    );
+    assert_eq!(
+        first, LOCATION_PATH,
+        "the receiver offered the signal's `new` path"
+    );
+
+    // The attempt ends WHILE THE STREAM IS LIVE, exactly as the watchdog's timeout ends it: the
+    // flag goes up first. The second signal is the wakeup for the blocking iterator — the loop
+    // must see `done` at its top and stand down instead of offering it.
+    done.store(true, Ordering::SeqCst);
+    fx.emit(NO_FIX, LOCATION_PATH);
+
+    let dropped = finished_rx.recv_timeout(patience()).expect(
+        "🔴 the receiver did not stand down after `done` was set while its stream was live: \
+         dropping the done-check leaves it consuming signals forever (and, on a closed \
+         connection, spinning at 100% of a core)",
+    );
+    worker.join().expect("the receiver thread must not panic");
+
+    assert_eq!(
+        dropped, 0,
+        "the done check comes FIRST in the body: the wakeup signal must be dropped WITHOUT being \
+         offered, so no refusal can have been counted"
+    );
+    assert!(
+        path_rx.try_recv().is_err(),
+        "and the post-done signal must NOT have been offered — a check placed after `offer_path` \
+         would leave a second path here"
+    );
 }

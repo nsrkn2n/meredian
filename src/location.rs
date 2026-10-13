@@ -1637,6 +1637,12 @@ mod geoclue {
             let watchdog_arrived = Arc::clone(&arrived);
             let pump_done = Arc::new(AtomicBool::new(false));
             let watchdog_done = Arc::clone(&pump_done);
+            // 🔴 THE RECEIVER'S OWN HANDLE ON THE SAME FLAG, and it is the fix for the closed-
+            // connection spin: the watchdog's close makes a zbus blocking signal iterator yield
+            // errors in a tight loop rather than terminate, so the receiver must be able to see
+            // that the attempt is over. `pump_done` is stored `true` BEFORE `closer.close()` in
+            // the scope below, and this clone rides into `forward_updates`.
+            let receiver_done = Arc::clone(&pump_done);
             // A fresh inward handle per attempt: the closure that posts is consumed by the pump,
             // and the next attempt needs one too.
             let attempt_inward = inward.clone();
@@ -1660,8 +1666,10 @@ mod geoclue {
                     // 🔴 THE RECEIVER, and **PD-4 + D3 IN ITS ENTIRETY** — [`forward_updates`], called
                     // rather than inlined. For each signal it takes the `new` argument and `offer_path`s
                     // it. No method call, no read, no loop body of its own. A blocking read here would
-                    // stall the D-Bus dispatch loop for every client on the bus.
-                    let receiver = scope.spawn(move || forward_updates(updates, &path_tx));
+                    // stall the D-Bus dispatch loop for every client on the bus. It also takes the
+                    // attempt's `done` flag, so the watchdog's close ends it rather than spinning.
+                    let receiver =
+                        scope.spawn(move || forward_updates(updates, &path_tx, &receiver_done));
 
                     // 🔴 THE WATCHDOG: the attempt's first-fix window AND its stop translator.
                     //
@@ -2047,15 +2055,33 @@ mod geoclue {
     /// the control plane included — which is a worse outage than a missed fix.
     ///
     /// Returns the number of paths the bounded queue **refused**, which is D3's drop count.
+    ///
+    /// 🔴 **`done` IS THE ATTEMPT'S END, AND IT IS CHECKED FIRST EVERY ITERATION.** When the
+    /// first-fix watchdog times out it closes the connection and the pump returns; `serve_with`
+    /// stores `pump_done` BEFORE that close, and this receiver shares the flag. Without the
+    /// check, a zbus blocking signal iterator on a closed connection does not terminate — it
+    /// yields errors in a tight loop, so `forward_updates` spun at 100% of a core and
+    /// `receiver.join()` never returned, wedging the attempt scope (and the whole `serve_with`
+    /// loop) forever and silently. The check is at the TOP of the body, because that is where a
+    /// spinning iterator comes back around; with `done == false` the loop is the old one.
     pub fn forward_updates(
         updates: LocationUpdatedIterator,
         path_tx: &SyncSender<String>,
+        done: &AtomicBool,
     ) -> usize {
         let mut dropped = 0usize;
         // `for`, not `while let … = updates.next()`: clippy's `while_let_on_iterator` fires under the
         // gate's `-D warnings`, and the `for` is also the honest spelling — this is a loop over an
         // iterator, not a manual polling protocol.
         for signal in updates {
+            // 🔴 THE ATTEMPT IS OVER: stand down BEFORE touching the signal. This is what bounds
+            // `receiver.join()` after the watchdog's close, instead of a 100%-CPU spin on the
+            // closed connection's errors. `Relaxed` is enough for a stop flag: the only ordering
+            // that matters is "the store happened-before the close that wakes this iterator", and
+            // that is already ordered by the connection's own synchronization.
+            if done.load(Ordering::Relaxed) {
+                break;
+            }
             // A malformed signal is SKIPPED, not fatal and not propagated: one undecodable message
             // must not end the subscription that LOCATION-1's ordering bought.
             let Ok(args) = signal.args() else { continue };
