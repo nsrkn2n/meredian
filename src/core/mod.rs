@@ -58,6 +58,13 @@ pub struct TintConfig {
     pub intensity: f64,
     pub multipliers: Option<Multipliers>,
     pub preserve_luminance: bool,
+    /// The full-matrix override, row-major — the same plain-data shape
+    /// [`crate::core::mat3::Mat3`] flattens to at the tint seam. When `Some`, it
+    /// OVERRIDES both [`Self::kelvin`] and [`Self::multipliers`]; validation
+    /// (finite, non-negative per coefficient) lives in `src/config.rs`, and
+    /// [`crate::core::tint::TintSpec::with_matrix`] re-sanitises so no path can
+    /// hand core a negative coefficient (CORE-4).
+    pub matrix: Option<[[f64; 3]; 3]>,
 }
 
 impl TintConfig {
@@ -74,6 +81,7 @@ impl Default for TintConfig {
             intensity: Self::DEFAULT_INTENSITY,
             multipliers: None,
             preserve_luminance: Self::DEFAULT_PRESERVE_LUMINANCE,
+            matrix: None,
         }
     }
 }

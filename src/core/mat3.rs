@@ -34,10 +34,35 @@ impl Mat3 {
         c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
     };
 
-    /// A diagonal (band-)matrix — the only shape the tint model ever produces.
+    /// A diagonal (band-)matrix — the shape the Kelvin and multipliers paths produce.
     pub fn diagonal(r: f64, g: f64, b: f64) -> Self {
         Mat3 {
             c: [r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b],
+        }
+    }
+
+    /// The nine coefficients from a row-major `[[f64; 3]; 3]`, with NO transformation.
+    ///
+    /// This is the ONE bridge between the config-facing nested-array spelling and the
+    /// wire-facing flat `[f64; 9]`, so a future full-matrix source (the `[tint] matrix`
+    /// override) has a single, reviewable place to land. Plain data in, plain data out:
+    /// no clamp, no normalisation, no protocol. Callers that need CORE-4's non-negativity
+    /// apply [`clamp_non_negative`] themselves — [`crate::core::tint`] does, at the one
+    /// production path to a `Mat3`.
+    pub fn from_rows(rows: [[f64; 3]; 3]) -> Self {
+        let c = std::array::from_fn(|i| rows[i / 3][i % 3]);
+        Mat3 { c }
+    }
+
+    /// Every coefficient multiplied by the same scalar — elementwise, no other change.
+    ///
+    /// CORE-3's `intensity` is exactly this operation, and it is total: any `f64`,
+    /// including a zero or an adversarial one, produces a plain `Mat3`. The result's
+    /// representability (finite, non-negative) is the caller's contract, stated where
+    /// the scalar comes from.
+    pub fn scaled(&self, k: f64) -> Self {
+        Mat3 {
+            c: self.c.map(|c| c * k),
         }
     }
 
@@ -154,6 +179,46 @@ mod tests {
     fn diagonal_puts_values_on_the_leading_diagonal_only() {
         let d = Mat3::diagonal(0.1, 0.2, 0.3);
         assert_eq!(d.c, [0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3]);
+    }
+
+    /// `from_rows` is ROW-major, one coefficient per position, and it must not transpose
+    /// or reorder: the nine positions are pinned against a matrix whose rows are all
+    /// distinct, so a `rows[j][i]` slip cannot pass.
+    #[test]
+    fn from_rows_is_row_major_and_verbatim() {
+        let rows = [[0.2126, 0.7152, 0.0722], [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        assert_eq!(
+            Mat3::from_rows(rows).c,
+            [0.2126, 0.7152, 0.0722, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "flat index i must be rows[i / 3][i % 3]"
+        );
+        assert_eq!(
+            Mat3::from_rows(rows),
+            Mat3::from_rows(rows),
+            "a pure constructor is deterministic"
+        );
+        // The rounding-trip check: a diagonal written as rows is `diagonal(..)` exactly.
+        assert_eq!(
+            Mat3::from_rows([[0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3]]),
+            Mat3::diagonal(0.1, 0.2, 0.3)
+        );
+    }
+
+    /// `scaled` multiplies ALL NINE coefficients — off-diagonals included, which is where
+    /// a diagonal-only implementation would silently leave them untouched.
+    #[test]
+    fn scaled_multiplies_every_coefficient_including_off_diagonals() {
+        let m = Mat3::from_rows([[0.5, 0.25, 0.125], [1.0, 0.0, 2.0], [0.75, 0.5, 0.25]]);
+        assert_eq!(
+            m.scaled(0.5).c,
+            [0.25, 0.125, 0.0625, 0.5, 0.0, 1.0, 0.375, 0.25, 0.125]
+        );
+        assert_eq!(m.scaled(1.0), m, "a unit scalar is the identity");
+        assert_eq!(
+            m.scaled(0.0),
+            Mat3::from_rows([[0.0; 3]; 3]),
+            "a zero scalar zeroes every position, off-diagonals included"
+        );
     }
 
     /// Endpoint exactness — the property that makes `endpoints_are_exact` in

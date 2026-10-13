@@ -267,6 +267,20 @@ pub struct TintSection {
     pub intensity: f64,
     #[serde(default)]
     pub multipliers: Option<MultipliersSection>,
+    /// 🔴 **THE FULL 3×3 OVERRIDE, ROW-MAJOR: `matrix = [[a,b,c],[d,e,f],[g,h,i]]`.**
+    ///
+    /// A fixed `[[f64; 3]; 3]` rather than a `Vec<Vec<f64>>`: the shape is checked by
+    /// serde at parse time, so a ragged or short row is a TOML error naming the line
+    /// rather than a runtime length test nobody can reach. `Option` so absence keeps
+    /// the pre-existing temperature/multipliers behaviour byte for byte.
+    ///
+    /// When present it REPLACES [`Self::temperature`] (and
+    /// [`Self::multipliers`]) at the spec level — see
+    /// [`crate::core::tint::TintSpec::matrix`] for the precedence and for what happens
+    /// to `intensity` and `preserve_luminance` under it. Validation below rejects a
+    /// negative or non-finite coefficient instead of clamping it.
+    #[serde(default)]
+    pub matrix: Option<[[f64; 3]; 3]>,
     #[serde(default)]
     pub preserve_luminance: bool, // CORE-5: default false
 }
@@ -508,6 +522,7 @@ impl Default for TintSection {
             temperature: d_temps(),
             intensity: d_one(),
             multipliers: None,
+            matrix: None,
             preserve_luminance: TintConfig::DEFAULT_PRESERVE_LUMINANCE,
         }
     }
@@ -652,6 +667,25 @@ pub enum ConfigError {
         channel: &'static str,
         got: f64,
     },
+    /// 🔴 **A `[tint] matrix` COEFFICIENT THAT IS NOT A FINITE, NON-NEGATIVE NUMBER —
+    /// NAMED BY ITS POSITION.**
+    ///
+    /// One variant for both rules rather than two, because the position (`row`/`col`)
+    /// and the value are the whole actionable payload and the failing rule is one
+    /// phrase either way. The alternative — clamping silently, or accepting the value
+    /// and letting core floor it — would make a typo (a minus sign, or `nan` pasted
+    /// from a tool that emits it) produce a matrix that is not the one in the file,
+    /// with no message saying so.
+    ///
+    /// `reason` is the rule's own phrase, chosen at the comparison that failed
+    /// (`"is negative"` / `"is not finite"`), so the two cases cannot be confused in
+    /// either the thrown variant or the rendered message.
+    MatrixCoefficientInvalid {
+        row: usize,
+        col: usize,
+        got: f64,
+        reason: &'static str,
+    },
     KelvinNotFinite {
         got: f64,
     },
@@ -738,6 +772,22 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "tint.multipliers.{channel} = {got} is negative: every multiplier must \
                  be a finite number >= 0 (CORE-4 forbids a negative coefficient)"
+            ),
+            // The position is the identifier for all nine coefficients, so it is printed as
+            // the key: `tint.matrix[1][2]` is the name a user can search their own file
+            // for, where a bare "tint.matrix" would leave them counting rows.
+            Self::MatrixCoefficientInvalid {
+                row,
+                col,
+                got,
+                reason,
+            } => write!(
+                f,
+                "tint.matrix[{row}][{col}] = {got} {reason}: every coefficient of a \
+                 [tint] matrix must be a finite number >= 0, and it is used as \
+                 written — not clamped — so the file and the screen cannot disagree \
+                 silently. [tint] matrix replaces temperature/multipliers; remove it \
+                 to go back to the Kelvin path"
             ),
             Self::KelvinNotFinite { got } => write!(
                 f,
@@ -964,6 +1014,39 @@ impl ConfigFile {
             }
         }
 
+        // 3b. Every coefficient of a custom `[tint] matrix`: finite and >= 0, and a
+        //     failure names the element by position (`tint.matrix[1][2]`). The rule is
+        //     separate from the multipliers rule above because the failing KEY is
+        //     different and the message has to point into the 3×3 — a user with a
+        //     transposed or sign-flipped matrix needs the row and column, not a
+        //     generic "the matrix is invalid".
+        //
+        //     ⚠️ REJECT, NEVER CLAMP. Core would floor a negative to zero (CORE-4) and
+        //     the screen would then differ from the file with no diagnostic; CORE-14's
+        //     "rejected with a specific message" is the contract this rule serves.
+        if let Some(rows) = &self.tint.matrix {
+            for (row, values) in rows.iter().enumerate() {
+                for (col, got) in values.iter().enumerate() {
+                    // Non-finite and negative are one disjunction: `NaN` fails both
+                    // `is_finite` and `< 0.0`, and the first phrase is the honest one
+                    // for it, so the check order decides the message.
+                    let reason = if !got.is_finite() {
+                        "is not finite"
+                    } else if *got < 0.0 {
+                        "is negative"
+                    } else {
+                        continue;
+                    };
+                    return Err(ConfigError::MatrixCoefficientInvalid {
+                        row,
+                        col,
+                        got: *got,
+                        reason,
+                    });
+                }
+            }
+        }
+
         // 4. Fade floor (CORE-14). Core clamps anyway; this is the rejection.
         if self.fade.duration_secs < MIN_FADE_SECS {
             return Err(ConfigError::FadeTooShort {
@@ -1084,6 +1167,11 @@ impl ConfigFile {
                 kelvin: self.tint.temperature,
                 intensity: self.tint.intensity,
                 multipliers,
+                // The full-matrix override travels verbatim: `validate` step 3b has
+                // already rejected every negative and non-finite coefficient, and core
+                // re-sanitises on the way in (`TintSpec::with_matrix`) so CORE-4 holds
+                // regardless of which caller reached `from_config`.
+                matrix: self.tint.matrix,
                 preserve_luminance: self.tint.preserve_luminance,
             },
             fade: FadeConfig {
@@ -1599,6 +1687,173 @@ mod tests {
             matches!(err, ConfigError::OffMissing),
             "manual with only `on` gave the wrong variant: {err:?}"
         );
+    }
+
+    /// 🔴 **THE FULL-MATRIX OVERRIDE, FROM THE FILE'S POINT OF VIEW.**
+    ///
+    /// The red-mono matrix is the doc's own example: everything routed into the red
+    /// column with Rec.709 luma weights, so the pass-through is checkable as
+    /// arithmetic. The matrix is NON-DIAGONAL, which is the whole point of the key —
+    /// this parse must survive a model that used to be diagonal-only.
+    #[test]
+    fn a_red_mono_matrix_parses_and_reaches_core() {
+        let cfg = parse_str(
+            "[tint]\nmatrix = [[0.2126, 0.7152, 0.0722], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]\n",
+            Path::new("<test>"),
+        )
+        .expect("the red-mono matrix must parse");
+        assert_eq!(
+            cfg.tint.matrix,
+            Some([[0.2126, 0.7152, 0.0722], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            "the matrix must survive the parse->core seam unchanged, row for row"
+        );
+        // It reaches a TintSpec verbatim and beats the default 4500 K diagonal.
+        let spec_matrix = crate::core::tint::TintSpec::from_config(cfg.tint).matrix();
+        assert_eq!(
+            spec_matrix.c,
+            [0.2126, 0.7152, 0.0722, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "the spec's matrix must be the file's matrix, flat and row-major"
+        );
+        assert_ne!(
+            spec_matrix,
+            crate::core::tint::TintSpec::kelvin(TintConfig::DEFAULT_KELVIN).matrix(),
+            "sanity: the override must differ from the default-temperature tint"
+        );
+        // ⚠️ Deliberately NOT asserted above: that `temperature` is absent. The key
+        // keeps its `d_temps` default, which is exactly why the precedence test below
+        // is about a matrix PLUS an explicit temperature.
+    }
+
+    /// 🔴 **A MATRIX ALONGSIDE A TEMPERATURE PARSES, AND THE MATRIX WINS.**
+    ///
+    /// The two keys are not mutually exclusive on the page — a user adding `matrix`
+    /// to an existing file leaves `temperature = 2700` in place — so the file must
+    /// load and the spec must resolve the configured matrix, not a hybrid.
+    #[test]
+    fn a_matrix_alongside_a_temperature_parses_and_the_matrix_wins() {
+        let cfg = parse_str(
+            "[tint]\ntemperature = 2700.0\nintensity = 0.5\nmultipliers = { r = 0.9, g = 0.6, b = 0.3 }\n\
+             matrix = [[0.2126, 0.7152, 0.0722], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]\n",
+            Path::new("<test>"),
+        )
+        .expect("a matrix plus a temperature must parse; matrix is the override, not an error");
+        assert_eq!(cfg.tint.kelvin, 2700.0, "the temperature is still parsed");
+        assert_eq!(
+            cfg.tint.multipliers,
+            Some(Multipliers {
+                r: 0.9,
+                g: 0.6,
+                b: 0.3
+            }),
+            "and the multipliers are still parsed"
+        );
+        let spec = crate::core::tint::TintSpec::from_config(cfg.tint);
+        // Intensity 0.5 still scales the MATRIX (it is not ignored), while the
+        // temperature and multipliers are — the precedence is `matrix > multipliers
+        // > kelvin`, and intensity is orthogonal to all three.
+        assert_eq!(
+            spec.matrix().c,
+            [0.1063, 0.3576, 0.0361, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "the matrix, halved by intensity, must be the result"
+        );
+        assert_ne!(
+            spec.matrix(),
+            crate::core::tint::TintSpec::kelvin(2700.0)
+                .with_intensity(0.5)
+                .matrix(),
+            "sanity: the 2700 K diagonal would have been a different matrix"
+        );
+    }
+
+    /// 🔴 **A BAD MATRIX COEFFICIENT IS REJECTED BY POSITION — NEVER SILENTLY CLAMPED.**
+    ///
+    /// The message must be searchable in the user's own file, so it prints the element
+    /// as `tint.matrix[row][col]` beside the offending value and the rule it broke.
+    #[test]
+    fn a_negative_or_non_finite_matrix_coefficient_is_rejected_by_position() {
+        // A negative in the SECOND row, THIRD column: the row/col pair is what proves
+        // the message is not counting from somewhere else.
+        let err = parse_str(
+            "[tint]\nmatrix = [[1.0, 0.0, 0.0], [0.0, 1.0, -0.5], [0.0, 0.0, 1.0]]\n",
+            Path::new("<test>"),
+        )
+        .expect_err("a negative coefficient must be rejected");
+        assert!(
+            matches!(
+                err,
+                ConfigError::MatrixCoefficientInvalid {
+                    row: 1,
+                    col: 2,
+                    reason: "is negative",
+                    ..
+                }
+            ),
+            "expected row 1, column 2 and the negative rule; got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tint.matrix[1][2] = -0.5 is negative"),
+            "the message must name the element and its value: {msg}"
+        );
+        assert!(
+            msg.contains("finite number >= 0"),
+            "the message must state the rule: {msg}"
+        );
+        // Not silently clamped: the rejection IS the handling, so nothing here reduced
+        // -0.5 to 0 and carried on.
+        assert!(
+            parse_str(
+                "[tint]\nmatrix = [[1.0, 0.0, 0.0], [0.0, 1.0, -0.5], [0.0, 0.0, 1.0]]\n",
+                Path::new("<test>")
+            )
+            .is_err(),
+            "a negative entry must stay an error, not become a clamp"
+        );
+
+        // Non-finite, at a different position for each spelling, so the check is over
+        // every element rather than over a remembered one.
+        for (row, col, bad) in [(0usize, 0usize, "nan"), (2, 1, "inf"), (1, 1, "-inf")] {
+            let mut rows: [[String; 3]; 3] = [
+                ["1.0".to_string(), "0.0".to_string(), "0.0".to_string()],
+                ["0.0".to_string(), "1.0".to_string(), "0.0".to_string()],
+                ["0.0".to_string(), "0.0".to_string(), "1.0".to_string()],
+            ];
+            rows[row][col] = bad.to_string();
+            let doc = format!(
+                "[tint]\nmatrix = [[{}, {}, {}], [{}, {}, {}], [{}, {}, {}]]\n",
+                rows[0][0],
+                rows[0][1],
+                rows[0][2],
+                rows[1][0],
+                rows[1][1],
+                rows[1][2],
+                rows[2][0],
+                rows[2][1],
+                rows[2][2]
+            );
+            let err = parse_str(&doc, Path::new("<test>"))
+                .expect_err("a non-finite coefficient must be rejected");
+            assert!(
+                matches!(err, ConfigError::MatrixCoefficientInvalid { .. }),
+                "{bad} at [{row}][{col}] gave the wrong variant: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("tint.matrix[{row}][{col}]")),
+                "the message must name element [{row}][{col}]: {msg}"
+            );
+            assert!(
+                msg.contains("is not finite"),
+                "the message must state the non-finite rule for {bad}: {msg}"
+            );
+        }
+
+        // Zero and a positive value are legal — the rule is ">= 0", not "> 0".
+        parse_str(
+            "[tint]\nmatrix = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]\n",
+            Path::new("<test>"),
+        )
+        .expect("zeros and ones are legal coefficients");
     }
 
     /// `mode = "auto"` with `on`/`off` present: ACCEPTED AND IGNORED (judgement

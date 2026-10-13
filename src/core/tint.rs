@@ -293,11 +293,20 @@ pub struct TintSpec {
     /// Whether [`clamp_kelvin`] had to move `kelvin`. CORE-2 requires the clamp to be
     /// *announced*, not silent.
     kelvin_clamped: bool,
-    /// CORE-3 scalar in `[0, 1]`. The target is `diag(r, g, b) * intensity`.
+    /// CORE-3 scalar in `[0, 1]`. The target is `diag(r, g, b) * intensity`, or
+    /// `matrix * intensity` when [`TintSpec::with_matrix`] supplied a full 3×3.
     intensity: f64,
     /// CORE-3 escape hatch. When `Some`, it **OVERRIDES** the Kelvin result rather
     /// than scaling it. Always non-negative (see [`TintSpec::with_multipliers`]).
     multipliers: Option<Multipliers>,
+    /// The full-matrix override, row-major, stored exactly as validated.
+    ///
+    /// 🔴 **PRECEDENCE: `matrix` > `multipliers` > `kelvin`.** When present it wins
+    /// over BOTH of the other two, and it is the one path whose off-diagonals are
+    /// not identically zero — see [`TintSpec::matrix`] for the two documented
+    /// consequences (`preserve_luminance` is ignored, and the Kelvin-path
+    /// `MAX_RED_BOOST` cap does not apply).
+    matrix: Option<[[f64; 3]; 3]>,
     /// CORE-5. Defaults to `false`.
     preserve_luminance: bool,
 }
@@ -305,8 +314,9 @@ pub struct TintSpec {
 impl TintSpec {
     /// Build a spec for `k`, clamping `k` to the accepted band.
     ///
-    /// Defaults: `intensity = 1.0`, no multipliers, `preserve_luminance = false`
-    /// (the CORE-5 default, matching `TintConfig::default()`).
+    /// Defaults: `intensity = 1.0`, no multipliers, no custom matrix,
+    /// `preserve_luminance = false` (the CORE-5 default, matching
+    /// `TintConfig::default()`).
     pub fn kelvin(k: f64) -> Self {
         let (kelvin, kelvin_clamped) = clamp_kelvin(k);
         TintSpec {
@@ -314,6 +324,7 @@ impl TintSpec {
             kelvin_clamped,
             intensity: 1.0,
             multipliers: None,
+            matrix: None,
             // CORE-5: off by default.
             preserve_luminance: false,
         }
@@ -324,10 +335,16 @@ impl TintSpec {
     /// This is the exact spelling plan 01-03's `Engine::new` calls. It consumes the
     /// serde-free `TintConfig` so the TOML parser's types never leak into the tint
     /// model.
+    ///
+    /// The builder order is `kelvin -> intensity -> multipliers -> matrix ->
+    /// preserve_luminance`. Because every `with_*` sets one independent field,
+    /// order is irrelevant to the result; `from_config_is_faithful` pins the
+    /// equivalence against an explicitly chained spec.
     pub fn from_config(c: TintConfig) -> Self {
         Self::kelvin(c.kelvin)
             .with_intensity(c.intensity)
             .with_multipliers(c.multipliers)
+            .with_matrix(c.matrix)
             .with_preserve_luminance(c.preserve_luminance)
     }
 
@@ -346,6 +363,25 @@ impl TintSpec {
             g: m.g.max(0.0),
             b: m.b.max(0.0),
         });
+        self
+    }
+
+    /// The full 3×3 override, row-major: `[[a, b, c], [d, e, f], [g, h, i]]` maps to
+    /// the flat `[a, b, c, d, e, f, g, h, i]` of the wire types.
+    ///
+    /// 🔴 **THIS OUTRANKS BOTH OTHER SOURCES.** `Some` here makes [`TintSpec::matrix`]
+    /// ignore `multipliers` AND the Kelvin result entirely — the same
+    /// "override, never scale" rule `with_multipliers` states one level down, applied
+    /// to all nine coefficients. `None` restores the diagonal path exactly.
+    ///
+    /// Every coefficient is pushed through `.max(0.0)` exactly as
+    /// `with_multipliers`' channels are: `src/config.rs` is what REJECTS a negative or
+    /// non-finite `[tint] matrix` entry with a message naming the element, but core
+    /// never trusts a caller — a negative coefficient is unrepresentable in a `Mat3`
+    /// (CORE-4), and `f64::max` maps `NaN` to the other operand, so no NaN survives
+    /// either.
+    pub fn with_matrix(mut self, m: Option<[[f64; 3]; 3]>) -> Self {
+        self.matrix = m.map(|rows| rows.map(|row| row.map(|v| v.max(0.0))));
         self
     }
 
@@ -399,17 +435,44 @@ impl TintSpec {
 
     /// The single production path from this spec to a `Mat3`.
     ///
-    /// The off-diagonals are literal `0.0` and always will be: the tint model is
+    /// 🔴 **THE PRECEDENCE IS `matrix` > `multipliers` > `kelvin`.** A custom matrix
+    /// from [`TintSpec::with_matrix`] short-circuits everything below it in that list:
+    /// the Kelvin approximation is not consulted, the multipliers are not consulted,
+    /// and — stated here because it is the surprising one — **CORE-5's
+    /// `preserve_luminance` compensation is IGNORED**. `compensate_red_luminance`
+    /// exists to undo the luminance a *diagonal* warm tint removes; on a full matrix
+    /// there is no "removed" term to put back, and silently adding a red boost would
+    /// rewrite coefficients the user specified. The same reasoning retires the
+    /// `MAX_RED_BOOST` cap here: it bounds what the compensation may do, and the
+    /// compensation does not run. A user-supplied matrix is used as given (modulo
+    /// `intensity`, below), exactly as a user-supplied multiplier set already is.
+    ///
+    /// `intensity` multiplies all NINE coefficients of the custom matrix — every
+    /// off-diagonal too, because `intensity` is defined as a scalar on the target
+    /// matrix and a custom matrix is nothing but nine coefficients.
+    ///
+    /// The diagonal path keeps its documented shape: the off-diagonals are literal
+    /// `0.0` and always will be, because without `matrix` the tint model is
     /// constrained at the spec level to a (band-)diagonal, so negativity is
     /// *unrepresentable* rather than merely clamped away (CORE-4). This is also why
-    /// CORE-7's per-coefficient distinctness claim is impossible at any duration —
-    /// for a diagonal tint those six coefficients are identically `0` on every frame
-    /// (see `01-CONTEXT.md`'s CORE-7 section).
+    /// CORE-7's per-coefficient distinctness claim is impossible at any duration
+    /// for that path.
     ///
-    /// Every diagonal coefficient goes through `clamp_non_negative`, which is the
-    /// "clamped before encoding" half of CORE-4/CORE-5: anything within `NEGLIGIBLE`
-    /// of zero, and anything non-finite, collapses to exactly `0`.
+    /// Every coefficient of either path goes through `clamp_non_negative`, which is
+    /// the "clamped before encoding" half of CORE-4/CORE-5: anything within
+    /// `NEGLIGIBLE` of zero, and anything non-finite, collapses to exactly `0`. For
+    /// the custom matrix this is the LAST of two gates — `with_matrix` is the first —
+    /// so no path can deliver a coefficient outside `[0, ∞)`.
     pub fn matrix(&self) -> Mat3 {
+        if let Some(rows) = self.matrix {
+            // Scale first, then clamp: exactly the order the diagonal path uses
+            // (`channels()` scales by intensity, `matrix()` clamps), so the two
+            // paths cannot disagree about what the near-zero threshold means.
+            let scaled = Mat3::from_rows(rows).scaled(self.intensity);
+            return Mat3 {
+                c: scaled.c.map(clamp_non_negative),
+            };
+        }
         let (r, g, b) = self.channels();
         Mat3 {
             c: [
@@ -434,6 +497,19 @@ impl TintSpec {
 mod tests {
     use super::*;
 
+    /// The red-mono matrix used by both the config tests and the units below: every
+    /// coefficient of every channel routed into the red column, so the result is the
+    /// Rec.709 luma of the input in the red channel and zero elsewhere.
+    ///
+    /// Its defining property for these tests is that it is NON-DIAGONAL with exact
+    /// zeros on two diagonals — a diagonal-only implementation of `with_matrix` fails
+    /// on sight — and that its red entry (0.2126) sits far below what
+    /// `compensate_red_luminance` would produce, so `preserve_luminance` being ignored
+    /// is observable as a number.
+    pub(super) fn red_mono() -> [[f64; 3]; 3] {
+        [[LUMA_R, LUMA_G, LUMA_B], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    }
+
     /// The representative config set CORE-4 is verified over. Built with the REAL
     /// builder methods from Task 1 - a struct literal would bypass the clamps and the
     /// tests would prove nothing.
@@ -457,6 +533,10 @@ mod tests {
                 g: 0.0,
                 b: 0.0,
             })), // all-zero edge
+            // 🔴 The FULL-MATRIX path, so the exhaustive sweeps below cover the only
+            // shape whose off-diagonals are not forced to zero: lerp(identity, target)
+            // then exercises nine independently-moving coefficients.
+            TintSpec::kelvin(4500.0).with_matrix(Some(red_mono())),
         ]
     }
 }
@@ -783,6 +863,7 @@ mod proptests {
                 b: 0.6,
             }),
             preserve_luminance: true,
+            matrix: None,
         };
         let spec = TintSpec::from_config(cfg);
         assert!(spec.kelvin_clamped(), "a 300 K request must be flagged");
@@ -846,6 +927,252 @@ mod proptests {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The full-matrix override (the `[tint] matrix` config key's core half)
+//
+// Its own module rather than more arms in `proptests`, because every claim here is
+// about the THIRD precedence arm — and the precedent the other two arms set (an
+// override is used verbatim, not scaled onto the model's defaults) is exactly what
+// these tests pin for the nine coefficients.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod matrix_tests {
+    use super::*;
+
+    use super::tests::red_mono;
+
+    /// A non-diagonal matrix with nine DISTINCT entries, so a transposition, a
+    /// dropped off-diagonal or a diagonal-only implementation cannot pass any
+    /// assertion below by coincidence.
+    fn varied() -> [[f64; 3]; 3] {
+        [[0.10, 0.20, 0.30], [0.40, 0.50, 0.60], [0.70, 0.80, 0.90]]
+    }
+
+    /// 🔴 THE VERBATIM CLAIM. A custom matrix comes out of `matrix()` as the same
+    /// nine coefficients in the same positions — not overwritten by the Kelvin
+    /// result, not reordered, not zeroed off the diagonal.
+    #[test]
+    fn with_matrix_returns_it_verbatim_from_matrix() {
+        let rows = varied();
+        let spec = TintSpec::kelvin(4500.0).with_matrix(Some(rows));
+        assert_eq!(
+            spec.matrix(),
+            Mat3::from_rows(rows),
+            "the nine coefficients must pass through unchanged"
+        );
+        assert_eq!(
+            spec.matrix().c,
+            [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90],
+            "row-major: flat index i is rows[i / 3][i % 3]"
+        );
+        // A red-mono matrix's identity on a real colour: R_out = 0.2126 R + 0.7152 G
+        // + 0.0722 B, G_out = B_out = 0. That is the doc's "re-routed" example,
+        // checked as arithmetic rather than as prose.
+        let red = TintSpec::kelvin(4500.0).with_matrix(Some(red_mono()));
+        let m = red.matrix();
+        assert_eq!((m.c[0], m.c[1], m.c[2]), (LUMA_R, LUMA_G, LUMA_B));
+        assert_eq!([m.c[3], m.c[4], m.c[5], m.c[6], m.c[7], m.c[8]], [0.0; 6]);
+    }
+
+    /// 🔴 THE PRECEDENCE, ALL THREE ARMS IN ONE PLACE. `matrix` > `multipliers` >
+    /// `kelvin`: the custom matrix wins over BOTH of the others, and clearing it
+    /// restores the NEXT arm (`multipliers`), not the Kelvin result — the staircase
+    /// is what tells "override" apart from "replace every source".
+    #[test]
+    fn a_custom_matrix_outranks_multipliers_and_kelvin() {
+        let rows = varied();
+        let with_all = TintSpec::kelvin(1900.0) // deliberately NOT 4500, so a Kelvin
+            // fallback would land on a different matrix than the default would
+            .with_multipliers(Some(Multipliers {
+                r: 0.9,
+                g: 0.6,
+                b: 0.3,
+            }))
+            .with_matrix(Some(rows));
+        assert_eq!(
+            with_all.matrix(),
+            Mat3::from_rows(rows),
+            "the matrix must win over multipliers AND kelvin"
+        );
+        assert_ne!(
+            with_all.matrix(),
+            Mat3::diagonal(0.9, 0.6, 0.3),
+            "sanity: the multipliers alone would have produced a different matrix"
+        );
+
+        // Clearing the matrix drops to `multipliers`, not to `kelvin`.
+        assert_eq!(
+            with_all.with_matrix(None).matrix(),
+            Mat3::diagonal(0.9, 0.6, 0.3),
+            "with_matrix(None) must restore the multipliers arm exactly"
+        );
+        // ...and clearing that too restores the Kelvin arm.
+        let kelvin_only = TintSpec::kelvin(1900.0);
+        assert_eq!(
+            with_all.with_matrix(None).with_multipliers(None).matrix(),
+            kelvin_only.matrix(),
+            "clearing both overrides restores the Kelvin result"
+        );
+        assert_ne!(
+            kelvin_only.matrix(),
+            Mat3::from_rows(rows),
+            "sanity: the Kelvin result is a different matrix than the override"
+        );
+
+        // The same precedence through the CONFIG seam: `from_config` must be exactly
+        // the builder chain, so a `TintConfig` carrying all three reaches the matrix.
+        let from_cfg = TintSpec::from_config(TintConfig {
+            kelvin: 1900.0,
+            intensity: 1.0,
+            multipliers: Some(Multipliers {
+                r: 0.9,
+                g: 0.6,
+                b: 0.3,
+            }),
+            matrix: Some(rows),
+            preserve_luminance: true,
+        });
+        assert_eq!(from_cfg.matrix(), Mat3::from_rows(rows));
+    }
+
+    /// CORE-3's scalar applies to the custom path too, and to ALL NINE positions.
+    /// The red-mono matrix makes an implementation that scales only the diagonal
+    /// produce visibly wrong zeros (0.1063 where 0.2126 was expected, and 0.3576
+    /// instead of 0.7152).
+    #[test]
+    fn intensity_scales_all_nine_coefficients_of_a_custom_matrix() {
+        let full = TintSpec::kelvin(4500.0).with_matrix(Some(red_mono()));
+        let half = full.with_intensity(0.5);
+        let expected = [
+            LUMA_R * 0.5,
+            LUMA_G * 0.5,
+            LUMA_B * 0.5,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        assert_eq!(
+            half.matrix().c,
+            expected,
+            "0.5 must halve every one of the nine coefficients"
+        );
+        // Every non-zero coefficient must be exactly half its full-intensity
+        // counterpart, which is the assertion a diagonal-only scaling fails.
+        for (n, (h, f)) in half
+            .matrix()
+            .c
+            .iter()
+            .zip(full.matrix().c.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                *h,
+                f * 0.5,
+                "coefficient {n}: 0.5 intensity must halve it exactly"
+            );
+        }
+        // 0.0 is the documented edge and must produce an all-zero matrix, not a panic
+        // or a partial scale.
+        assert_eq!(
+            full.with_intensity(0.0).matrix().c,
+            [0.0; 9],
+            "zero intensity zeroes all nine positions"
+        );
+    }
+
+    /// 🔴 CORE-5 IS IGNORED UNDER A CUSTOM MATRIX, AND THE IGNORING IS OBSERVABLE.
+    /// The red entry here is 0.2126; the diagonal path with `preserve_luminance`
+    /// boosts red well above its raw channel value, so if the compensation ran on
+    /// the custom matrix the two calls below would differ. They must not.
+    #[test]
+    fn a_custom_matrix_ignores_preserve_luminance_and_the_red_cap() {
+        let plain = TintSpec::kelvin(4500.0)
+            .with_matrix(Some(red_mono()))
+            .with_preserve_luminance(false);
+        let compensated = plain.with_preserve_luminance(true);
+        assert_eq!(
+            compensated.matrix(),
+            plain.matrix(),
+            "preserve_luminance must be ignored under a custom matrix: there is no \
+             Kelvin-model luminance to put back, and re-writing the user's coefficients \
+             would be the bug"
+        );
+        assert_eq!(
+            compensated.matrix().c[0],
+            LUMA_R,
+            "red stays verbatim at the matrix's own 0.2126"
+        );
+
+        // The DIAGONAL path in the same configuration DOES boost red — the positive
+        // control that stops the equality above from being a tautology of an unused
+        // flag.
+        let diagonal = TintSpec::kelvin(4500.0).with_multipliers(Some(Multipliers {
+            r: LUMA_R,
+            g: 0.0,
+            b: 0.0,
+        }));
+        let diagonal_boosted = diagonal.with_preserve_luminance(true);
+        assert_ne!(
+            diagonal_boosted.matrix(),
+            diagonal.matrix(),
+            "sanity: on the diagonal path preserve_luminance must still change the matrix"
+        );
+        assert!(
+            diagonal_boosted.matrix().c[0] > LUMA_R,
+            "and it must raise red, which is what the custom path refuses to do"
+        );
+
+        // A coefficient above 1.0 is honoured verbatim too: the MAX_RED_BOOST cap
+        // bounds the COMPENSATION, and a user's own 1.5 is not a compensation.
+        let strong = TintSpec::kelvin(4500.0).with_matrix(Some([
+            [1.5, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]));
+        assert_eq!(strong.matrix().c[0], 1.5);
+        assert!(strong.matrix().c[0] > MAX_RED_BOOST);
+    }
+
+    /// CORE-4's backstop at the spec level: config rejects negatives first, but a
+    /// direct caller (a future programmatic API, a test) must not be able to smuggle
+    /// a negative or non-finite coefficient into a `Mat3` through `with_matrix`.
+    #[test]
+    fn hostile_custom_coefficients_cannot_reach_a_mat3() {
+        let hostile = [
+            [-0.5, f64::NAN, -1.0e-300],
+            [f64::INFINITY, f64::NEG_INFINITY, -0.0],
+            [1.0e6, f64::MIN, 1.0],
+        ];
+        let m = TintSpec::kelvin(4500.0)
+            .with_matrix(Some(hostile))
+            .with_intensity(0.5)
+            .with_preserve_luminance(true)
+            .matrix();
+        for (n, &co) in m.c.iter().enumerate() {
+            assert!(
+                co.is_finite(),
+                "coefficient {n} = {co} is not finite after with_matrix sanitising"
+            );
+            assert!(co >= 0.0, "coefficient {n} = {co} < 0");
+        }
+        // The two explicitly negative entries are floored at zero, and the two
+        // non-finite ones are floored there too — never carried through.
+        assert_eq!(m.c[0], 0.0, "-0.5 must floor to zero");
+        assert_eq!(m.c[2], 0.0, "-1e-300 must floor to zero");
+        assert_eq!(m.c[3], 0.0, "+inf must floor to zero");
+        assert_eq!(m.c[4], 0.0, "-inf must floor to zero");
+        // A huge but finite value survives the floor; the 0.5 intensity halves it.
+        assert_eq!(
+            m.c[6], 0.5e6,
+            "finite values are kept and scaled, not clamped"
+        );
     }
 }
 

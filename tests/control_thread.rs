@@ -61,6 +61,7 @@ fn core_config() -> CoreConfig {
             intensity: 1.0,
             multipliers: None,
             preserve_luminance: false,
+            matrix: None,
         },
         fade: FadeConfig {
             duration_secs: 1800,

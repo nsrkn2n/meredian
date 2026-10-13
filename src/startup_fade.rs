@@ -328,6 +328,7 @@ mod tests {
             intensity: 1.0,
             multipliers: None,
             preserve_luminance: false,
+            matrix: None,
         }
     }
 
