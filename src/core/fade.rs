@@ -272,6 +272,31 @@ impl Fade {
         self.last_emitted = None; // a new target invalidates the dedup baseline
     }
 
+    /// The matrix the current leg is heading toward (or resting at) — the `to`
+    /// endpoint of the ramp.
+    ///
+    /// 🔴 **WHY THIS READ EXISTS, AND WHY A CALLER MUST USE IT INSTEAD OF CALLING
+    /// [`Fade::retarget`] UNCONDITIONALLY.** Retargeting to the SAME target is NOT a
+    /// clean no-op, and the difference is observable:
+    ///
+    ///   * `from` is re-seeded from the current interpolated matrix — which equals
+    ///     the target, so the matrix is stable — but
+    ///   * `anchor` becomes `Some(now)`, so [`Fade::state`] reports `FadingIn` (or
+    ///     `FadingOut`) for the whole duration instead of resting at `Night`
+    ///     (`Idle`), and `progress` restarts at `0.0` from a fade with nowhere to
+    ///     go;
+    ///   * `last_emitted` is cleared, so the next poll — and every tick until the
+    ///     duration elapses — emits a frame that repeats the already-applied
+    ///     matrix, which CORE-7's dedup exists to suppress.
+    ///
+    /// `Engine::handle`'s `LocationAccepted` arm is the caller: a recompute can flip
+    /// the phase, and the fade must be re-aimed only when the intended target
+    /// actually changed. The comparison needs the endpoint, and this machine is the
+    /// single owner of it.
+    pub fn target(&self) -> Mat3 {
+        self.to
+    }
+
     /// CORE-13's primitive (01-05 drives it): abandon any in-flight fade and be at
     /// one end or the other, immediately.
     ///

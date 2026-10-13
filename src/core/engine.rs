@@ -848,6 +848,46 @@ impl Engine {
                 );
                 self.drain_schedule_notices();
                 out_timer = self.schedule.transition();
+                // 🔴 **09-02's PHASE TABLE, REACHED FROM THE LOCATION PATH — AND THE
+                // LIVE BUG THIS CLOSES.**
+                //
+                // MEASURED on a real daemon: meredian started with no location, so the
+                // schedule rested on its stored `Phase::Night` and the startup snap
+                // warmed the screen. The first GeoClue fix arrived seconds later;
+                // `recompute` flipped the phase to Day, `desired` became `neutral` —
+                // and the screen stayed WARM, because nothing re-aimed the fade. The
+                // user saw a night tint persist through a sunlit morning until the
+                // next scheduled boundary, hours away.
+                //
+                // The table is `TransitionTimerFired`'s, EXACTLY — `(None, Night) =>
+                // tint_target`, everything else identity — and `night` is read the
+                // same way: the phase TRUE AT the observed instant, AFTER the
+                // recompute above, never the stored phase the location just changed
+                // the meaning of. A location change can cross a solar boundary in
+                // either direction, so both rows are live here, not just the flip
+                // toward identity.
+                let night = self.schedule.phase_at(observed.utc_now) == Phase::Night;
+                let target = match (self.override_state, night) {
+                    (Override::None, true) => self.tint_target,
+                    _ => Mat3::IDENTITY,
+                };
+                // ⚠️ **THE COMPARISON IS LOAD-BEARING — `retarget` TO THE SAME TARGET
+                // IS NOT A NO-OP.** It re-anchors the fade (`state` becomes
+                // `FadingIn`, `progress` restarts at 0.0) and clears the
+                // `last_emitted` baseline, so a routine fix that does NOT move the
+                // phase would emit redundant frames and report a fade in flight for a
+                // matrix that never moves. `Fade::target()` is the read of the
+                // machine's own endpoint; see its doc for the three observables.
+                //
+                // CORE-9 shape, mirrored from `Input::OverrideChanged`: `retarget`
+                // reads the CURRENT INTERPOLATED MATRIX as `from`, so a fix that
+                // arrives mid-fade turns smoothly from wherever the ramp is instead
+                // of jumping. The frame below still re-asserts the reconcile state
+                // either way, which is the pre-existing behaviour.
+                if self.fade.target() != target {
+                    self.fade
+                        .retarget(target, observed.utc_now, self.config.fade.duration());
+                }
                 out_frame = Some(self.snap_frame(observed.utc_now));
             }
             Input::OverrideChanged {
@@ -1874,6 +1914,240 @@ mod schedule_tests {
             "the accepted location is reported"
         );
         assert!(recomputed_for(&out, RecomputeReason::LocationAccepted));
+    }
+
+    /// 🔴 **THE LIVE BUG'S WITNESS: A DAY LOCATION ACCEPTED WHILE THE SCREEN IS WARM
+    /// MUST RE-AIM THE FADE, AND THE SCREEN MUST SETTLE NEUTRAL.**
+    ///
+    /// The state is constructed exactly as the daemon reaches it: no location, so the
+    /// schedule's stored phase is `Night`, so the startup snap warms the screen. The
+    /// first fix then arrives where it is DAY, `recompute` flips the phase — and
+    /// before this fix nothing re-aimed the fade, so the warm matrix stayed applied
+    /// until the next scheduled boundary.
+    ///
+    /// Three observables, each of which a different wrong implementation fails:
+    /// the acceptance frame is continuous (a snap would jump), the fade is heading
+    /// toward identity afterwards (no re-aim leaves it resting warm), and the ramp
+    /// SETTLES at identity (a re-aim that never converges fails here).
+    #[test]
+    fn a_day_location_accepted_while_warm_retargets_the_fade_toward_identity() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+
+        // The startup reconstruction, in one call: `Resumed` snaps to the phase the
+        // schedule believes, and with no location that is the stored `Night`.
+        let out = e.handle(Input::Resumed {
+            observed: at(t0, Duration::zero(), utc_off()),
+        });
+        let warm = out.frame.expect("a resume emits a snapped frame").matrix;
+        assert_ne!(
+            warm,
+            Mat3::IDENTITY,
+            "PLANTED POSITIVE: the screen must be WARM for this test to be about anything"
+        );
+        assert_eq!(
+            e.snapshot().fade,
+            FadeState::Night,
+            "PLANTED POSITIVE: resting at the warm endpoint"
+        );
+
+        // Sydney at 2025-01-01T00:00Z is 11:00 local: DAY. The recompute flips the
+        // phase and the intended target becomes identity. The one-second gap keeps
+        // the sample monotonic without a skew.
+        let out = e.handle(Input::LocationAccepted {
+            location: sydney(),
+            observed: at(t0, Duration::seconds(1), utc_off()),
+        });
+        let frame = out.frame.expect("the acceptance re-asserts a frame");
+        assert_eq!(
+            frame.matrix, warm,
+            "CORE-9: the retarget instant must not move the matrix — the new leg's \
+             `from` is the current interpolated value"
+        );
+        assert_eq!(
+            frame.progress, 0.0,
+            "the new leg starts at t = 0; a reported 1.0 would mean no retarget happened"
+        );
+        assert_eq!(
+            e.snapshot().fade,
+            FadeState::FadingOut,
+            "after the fix the fade must be heading toward identity"
+        );
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Day,
+            "PLANTED POSITIVE: the location really did flip the computed phase"
+        );
+
+        // Halfway through the 10 s leg: strictly between warm and identity.
+        let mid = t0 + Duration::seconds(1) + Duration::seconds(5);
+        let out = e.handle(Input::FadeTick {
+            observed: at(t0, Duration::seconds(6), utc_off()),
+        });
+        let mid_matrix = out.frame.expect("a fade in flight emits frames").matrix;
+        assert_ne!(mid_matrix, warm, "the ramp has started moving");
+        assert_ne!(mid_matrix, Mat3::IDENTITY, "and has not arrived yet");
+        assert_eq!(
+            mid_matrix,
+            Mat3::lerp(&warm, &Mat3::IDENTITY, 0.5),
+            "smoothstep(0.5) = 0.5, so the halfway matrix is the exact lerp: {mid}"
+        );
+
+        // One full duration after the acceptance: identity, and the machine at rest.
+        let out = e.handle(Input::FadeTick {
+            observed: at(t0, Duration::seconds(11), utc_off()),
+        });
+        assert_eq!(
+            out.frame.expect("the arriving tick emits a frame").matrix,
+            Mat3::IDENTITY,
+            "the fade must SETTLE at identity, not stop part-way"
+        );
+        assert_eq!(
+            e.snapshot().fade,
+            FadeState::Idle,
+            "and the machine is at rest at the neutral endpoint"
+        );
+    }
+
+    /// 🔴 **THE OTHER DIRECTION OF THE SAME TABLE: A NIGHT LOCATION WHILE WARM CHANGES
+    /// NOTHING — NO SPURIOUS RE-ANCHOR, NO REDUNDANT FRAMES.**
+    ///
+    /// This is the negative half that makes the re-aim a comparison rather than an
+    /// unconditional call. `Fade::retarget` to the SAME target is not a no-op (it
+    /// re-anchors, restarts `progress`, and clears the dedup baseline), so an
+    /// unconditional retarget here would report `FadingIn`/`progress = 0.0` and emit
+    /// a frame on the next tick for a matrix that never moves. Both are asserted as
+    /// ABSENT.
+    #[test]
+    fn a_night_location_accepted_while_warm_does_not_disturb_the_resting_fade() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+        let out = e.handle(Input::Resumed {
+            observed: at(t0, Duration::zero(), utc_off()),
+        });
+        let warm = out.frame.expect("a resume emits a snapped frame").matrix;
+
+        // London at 2025-01-01T00:00Z: NIGHT (the same 08:06Z sunrise
+        // `startup_arms_exactly_one_timer` pins). The target is already warm.
+        let out = e.handle(Input::LocationAccepted {
+            location: london(),
+            observed: at(t0, Duration::seconds(1), utc_off()),
+        });
+        let frame = out.frame.expect("the acceptance re-asserts a frame");
+        assert_eq!(frame.matrix, warm, "the screen stays warm");
+        assert_eq!(
+            frame.progress, 1.0,
+            "still RESTING at the warm endpoint: an unconditional retarget would \
+             restart progress at 0.0 and report a fade that has nowhere to go"
+        );
+        assert_eq!(
+            e.snapshot().fade,
+            FadeState::Night,
+            "and the machine stays at rest, not FadingIn"
+        );
+        assert_eq!(
+            e.snapshot().phase,
+            Phase::Night,
+            "PLANTED POSITIVE: London at this instant resolves to Night, so the \
+             unchanged-target branch is the one being exercised"
+        );
+
+        // And the follow-up tick emits NOTHING. A resting fade has no anchor, so
+        // `poll` returns `None`; an unconditional retarget would have installed an
+        // anchor and this tick would carry a frame repeating the same matrix.
+        let tick = e.handle(Input::FadeTick {
+            observed: at(t0, Duration::seconds(2), utc_off()),
+        });
+        assert!(
+            tick.frame.is_none(),
+            "a no-op location acceptance must not start a redundant fade; got {:?}",
+            tick.frame
+        );
+    }
+
+    /// 🔴 **A LOCATION THAT FLIPS NIGHT TO DAY MID-FADE RETARGETS FROM THE CURRENT
+    /// MATRIX — CORE-9's no-jump property applied to the location path.**
+    ///
+    /// The setup walks the phase through both sides with real locations (Sydney is
+    /// Day, London is Night at the same instant), so this is not a synthetic
+    /// retarget: it is the daemon receiving an accepted fix while the screen is
+    /// mid-way into a warm fade, and the fix says the schedule was wrong.
+    #[test]
+    fn a_location_that_flips_night_to_day_mid_fade_retargets_from_the_current_matrix() {
+        let t0 = base();
+        let mut e = Engine::new(cfg());
+
+        // Sydney first: the schedule resolves to DAY and the fade idles at identity.
+        e.handle(Input::LocationAccepted {
+            location: sydney(),
+            observed: at(t0, Duration::zero(), utc_off()),
+        });
+        assert_eq!(
+            e.snapshot().fade,
+            FadeState::Idle,
+            "a day location with an identity target leaves the fade at rest"
+        );
+
+        // London one second later: NIGHT, so the fade begins toward the warm target.
+        let warm_target = TintSpec::kelvin(4500.0).matrix();
+        let out = e.handle(Input::LocationAccepted {
+            location: london(),
+            observed: at(t0, Duration::seconds(1), utc_off()),
+        });
+        let frame = out.frame.expect("the acceptance re-asserts a frame");
+        assert_eq!(
+            frame.matrix,
+            Mat3::IDENTITY,
+            "the retarget instant is the START of the warm leg, so the matrix is \
+             still identity"
+        );
+        assert_eq!(frame.progress, 0.0, "and the leg starts at t = 0");
+        assert_eq!(
+            e.snapshot().fade,
+            FadeState::FadingIn,
+            "PLANTED POSITIVE: the fade is now heading toward the warm target"
+        );
+
+        // Tick to 3 s: two seconds into the 10 s leg, so the interpolated matrix is
+        // strictly between the endpoints. This tick ALSO makes `last_utc` the instant
+        // we are about to retarget at, so `snapshot().current` is the honest
+        // "matrix just before the call".
+        let mid_elapsed = Duration::seconds(3);
+        let out = e.handle(Input::FadeTick {
+            observed: at(t0, mid_elapsed, utc_off()),
+        });
+        let before = out.frame.expect("a fade in flight emits frames").matrix;
+        assert_ne!(before, Mat3::IDENTITY, "the ramp left the endpoint");
+        assert_ne!(before, warm_target, "and has not arrived");
+        assert_eq!(e.snapshot().current, before);
+
+        // Sydney again — it is still DAY — accepted at the SAME instant. The
+        // recompute flips the phase back and the fade must turn around from
+        // `before`, not from either endpoint.
+        let out = e.handle(Input::LocationAccepted {
+            location: sydney(),
+            observed: at(t0, mid_elapsed, utc_off()),
+        });
+        let frame = out.frame.expect("the acceptance re-asserts a frame");
+        assert_eq!(
+            frame.matrix, before,
+            "CORE-9: a mid-fade retarget must be continuous — the matrix at the \
+             retarget instant is the interpolated one"
+        );
+        assert_eq!(frame.progress, 0.0, "and the new leg restarts at t = 0");
+        assert_eq!(e.snapshot().fade, FadeState::FadingOut);
+        assert_eq!(e.snapshot().phase, Phase::Day);
+
+        // The turnaround leg terminates exactly at identity one duration later.
+        let out = e.handle(Input::FadeTick {
+            observed: at(t0, mid_elapsed + Duration::seconds(10), utc_off()),
+        });
+        assert_eq!(
+            out.frame.expect("the arriving tick emits a frame").matrix,
+            Mat3::IDENTITY,
+            "the retarget leg runs from the mid-fade matrix to identity in one duration"
+        );
+        assert_eq!(e.snapshot().fade, FadeState::Idle);
     }
 
     /// CORE-12(c) — and this is the test that makes the offset trigger **non-dead code**.
