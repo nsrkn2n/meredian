@@ -75,9 +75,27 @@ compile_error!(
 /// `error: calls to push immediately after creation`. The fix the lint wants (a `vec![…]`
 /// literal) is precisely the one the paragraph above rules out, so the allowance records a
 /// false positive rather than a preference.
+///
+/// 🔴 08-02 — **THE FIFTH ENTRY HAS NO `#[cfg]`, AND THAT IS THE POINT RATHER THAN AN OMISSION.**
+/// `src/adapters/niri.rs` imports `crate::backend`, `crate::core::mat3` and `serde_json` and no
+/// protocol crate at all, so no Cargo feature compiles it in — it is present in EVERY
+/// configuration, which is why the list cannot disagree with the binary about it. Each of the four
+/// entries above is behind its own feature because the feature is what decides its existence;
+/// niri's existence is a property of the source, so a `#[cfg(not(any(...)))]` guard here would be
+/// decoration that could only ever be wrong.
+///
+/// ⚠️ **IT IS PUSHED LAST, AND THE POSITION IS NOT ARBITRARY.** The four cfg'd entries keep the
+/// declaration order the file documents (and that
+/// `backend_gate_reports_hyprland_in_the_default_build` pins on the FIRST element), while niri has
+/// no cfg position to sit in. Appending it after the feature-ordered prefix is the only arrangement
+/// that leaves both properties true at once.
+///
+/// ⚠️ **THE ZERO-BACKEND `compile_error!` ABOVE IS UNAFFECTED**, and deliberately: niri adds no
+/// feature, so it cannot satisfy the gate and the four-backend requirement still means four
+/// features. A build with none of them remains unbuildable on purpose.
 #[allow(clippy::vec_init_then_push)]
 pub fn compiled_backends() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = Vec::with_capacity(4);
+    let mut v: Vec<&'static str> = Vec::with_capacity(5);
     #[cfg(feature = "backend-hyprland")]
     v.push("hyprland");
     #[cfg(feature = "backend-gnome")]
@@ -86,6 +104,8 @@ pub fn compiled_backends() -> Vec<&'static str> {
     v.push("kwin");
     #[cfg(feature = "backend-x11")]
     v.push("x11");
+    // 08-02 / D19: ungated, unconditional, last. See the doc above.
+    v.push("niri");
     v
 }
 
@@ -126,5 +146,72 @@ mod tests {
             "a build with no compiled backends cannot exist: the module-scope compile error above \
              rejects it first"
         );
+    }
+}
+
+/// 🔴 **08-02 / D19: the UNGATED half, and it is deliberately NOT inside the feature-gated module
+/// above.**
+///
+/// The claim under test is that `niri` survives EVERY feature combination — including the ones that
+/// do not compile the Hyprland backend. Gating this module on `backend-hyprland` would make the
+/// witness absent in exactly the builds where it is worth something: a `#[cfg]` on the entry itself
+/// would be invisible to a hyprland-only build, which is the shape 08-01's M9 measured (gating
+/// `niri` on `backend-hyprland` was green under that gate and red under a source-shape witness).
+#[cfg(test)]
+mod ungated_tests {
+    use super::compiled_backends;
+
+    /// The entry exists in every build, so `select(Some(Niri))` can be honoured rather than
+    /// refused as "not compiled in".
+    #[test]
+    fn backend_gate_reports_niri_unconditionally() {
+        let got = compiled_backends();
+        assert!(
+            got.contains(&"niri"),
+            "niri is ungated — the adapter is always compiled, so the list cannot disagree with \
+             the binary; got {got:?}"
+        );
+        // …and the four cfg'd entries keep their order ahead of it, which is what makes the
+        // hyprland-first assertion in the gated module still true.
+        assert_eq!(
+            got.last().copied(),
+            Some("niri"),
+            "niri is pushed last: {got:?}"
+        );
+        assert_eq!(
+            crate::detect::select(Some(crate::detect::CompositorKind::Niri)),
+            Ok(crate::detect::CompositorKind::Niri),
+            "a `backend = \"niri\"` selection must be honourable"
+        );
+    }
+
+    /// The zero-backend `compile_error!` still means four FEATURES: niri contributes none, so the
+    /// gate's own text is unchanged and a zero-backend build is still unbuildable on purpose.
+    #[test]
+    fn niri_adds_no_feature_so_the_zero_backend_gate_is_unchanged() {
+        assert_eq!(
+            crate::detect::CompositorKind::Niri.feature_key(),
+            None,
+            "niri needs no rebuild, so a `--features` hint for it would be a lie"
+        );
+        assert!(
+            detect_compile_error_names_four_features(),
+            "the compile_error! above still names exactly the four backend features"
+        );
+    }
+
+    /// The gate's own text, read from this file rather than restated: a fifth backend in the error
+    /// message would claim a feature that does not exist.
+    fn detect_compile_error_names_four_features() -> bool {
+        let src = include_str!("backend_gate.rs");
+        let gate = src
+            .split("compile_error!(")
+            .nth(1)
+            .expect("the compile error is present");
+        gate.contains("backend-hyprland")
+            && gate.contains("backend-gnome")
+            && gate.contains("backend-kwin")
+            && gate.contains("backend-x11")
+            && !gate.contains("backend-niri")
     }
 }

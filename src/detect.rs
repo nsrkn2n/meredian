@@ -20,14 +20,17 @@
 //!
 //! # WHY EVERY SIGNAL IS BEHIND A TRAIT
 //!
-//! [`Environment`], [`ProcessTree`], [`NameSource`] and [`SurfaceProbe`] are the four seams. The
-//! real implementations — [`ProcEnvironment`], [`ProcTree`], [`BusctlNames`] and
-//! [`HyprlandSurfaceProbe`] — are thin wrappers with no logic in them, so every decision in this
-//! file is unit-testable with no filesystem walk, no bus connection and no compositor. That is the
-//! whole reason the traits exist, and it is what BACKEND-12's and BACKEND-13's "unit-tested" clause
-//! requires.
+//! [`Environment`], [`ProcessTree`], [`NameSource`], [`SurfaceProbe`] and [`NiriSocket`] are the
+//! seams. The real implementations — [`ProcEnvironment`], [`ProcTree`], [`BusctlNames`],
+//! [`HyprlandSurfaceProbe`] and [`SocketVersion`] — are thin wrappers with no logic in them, so
+//! every decision in this file is unit-testable with no filesystem walk, no bus connection and no
+//! compositor. That is the whole reason the traits exist, and it is what BACKEND-12's and
+//! BACKEND-13's "unit-tested" clause requires.
 //!
-//! # WHY THE PROBE IS THE DECIDER, AND WHY IT IS LAST
+//! No count is spelled above and none should be: 08-01 added [`NiriSocket`] and the sentence that
+//! used to enumerate the seams went stale the moment it did. The list is the enumeration.
+//!
+//! # WHY THE PROBE IS THE DECIDER, AND WHY IT IS LAST — AND WHERE NIRI SITS INSTEAD
 //!
 //! BACKEND-12's order is environment, then an authoritative `ListNames`, then a read-only probe.
 //! [`detect`] implements exactly that order and gives the third pass the last word: a
@@ -35,23 +38,38 @@
 //! ordering would be decorative — an environment variable could produce a confident answer that
 //! the compositor then contradicts.
 //!
+//! 🔴 **THE NIRI TIER IS THE ONE DECISION THAT SITS *ABOVE* THAT ARM (D5), and the module doc's
+//! second measurement is why.** niri implements the Mutter compatibility interfaces, so every
+//! `org.gnome.*` D-Bus name is present on a niri session and a Linux-First path through ListNames
+//! would call it GNOME. It also advertises no `hyprland_ctm_control_manager_v1`, so the
+//! read-only probe answers `Absent` — which, before 08-02, forced [`CompositorKind::Unknown`] on
+//! a host that was running a perfectly good compositor and answering on its own socket. The niri
+//! decision is therefore taken from a variable **plus a roundtrip on the compositor's own socket**,
+//! and it is placed above the probe's negative because a probe that cannot bind a global this
+//! compositor never had is not evidence against it.
+//!
 //! The Hyprland read-only probe is [`crate::adapters::hyprland::HyprlandBackend::connect`], REUSED.
 //! There is no second liveness mechanism here, deliberately: the adapter already owns
 //! presence-before-bind against the registry (see `02-CONTEXT.md` correction 7), and a second
-//! probe would be a second thing to keep in agreement with it.
+//! probe would be a second thing to keep in agreement with it. The niri read is the same shape one
+//! surface over — [`crate::adapters::niri::NiriBackend::connect`], which owns the fork's
+//! `$NIRI_SOCKET` framing. Two reuse sites, one per protocol, and no third spelling of either.
 //!
 //! # WHAT THIS MODULE DELIBERATELY DOES NOT DO
 //!
 //! * It does not spawn anything except one `busctl` read. There is exactly **one** subprocess
 //!   construction site in this file, in [`BusctlNames`], and the count is a standing gate — see the
 //!   plan's verification. [`HyprlandSurfaceProbe`] reuses the adapter's connection, it does not
-//!   open its own.
+//!   open its own. [`SocketVersion`] likewise dials the niri socket through the adapter's own
+//!   [`crate::adapters::niri::NiriBackend::connect`] and spawns nothing.
 //! * It does not wire the refusal into a daemon. [`refuse_if_nested`] is a one-line call that
 //!   Phase 3 makes at startup; 02-CONTEXT.md defers the event loop, and this plan does not
 //!   re-open it.
 //! * It does not decide `XDG_CURRENT_DESKTOP`. That variable is parsed into [`Detection::hint`],
 //!   which is explicitly **not** [`Detection::kind`]. BACKEND-12 forbids trusting it alone, and
 //!   splitting the two fields is what makes "not alone" checkable rather than merely asserted.
+//!   🔴 08-02 extends that rule to niri: a desktop name cannot conclude niri either. A roundtrip
+//!   on the socket cannot lie; a variable inherited from a wrong shell can.
 
 /// The interface name the Hyprland read-only probe looks for.
 ///
@@ -61,7 +79,7 @@
 use crate::adapters::probe::CTM_MANAGER_INTERFACE;
 
 // ---------------------------------------------------------------------------
-// The four seams
+// The injected seams — one per signal, all of them thin over the real world
 // ---------------------------------------------------------------------------
 
 /// The process environment, injected. Phase 3 supplies the real one once, at startup; tests supply
@@ -98,6 +116,23 @@ pub trait SurfaceProbe {
     fn hyprland_surface(&self) -> ProbeOutcome;
 }
 
+/// 🔴 **08-02 / D5: the niri reachability seam — the fifth signal, and the one that is NOT a
+/// Wayland probe.**
+///
+/// The fork's colour surface is the compositor's own newline-framed JSON over `$NIRI_SOCKET`
+/// (08-CONTEXT D1/D2), so there is no global to look for and no `wl_registry` to look in. What
+/// there is instead is an ordinary request, `{"Version":null}`, that needs no handshake and no
+/// state change — which is exactly what makes it a safe reachability probe.
+///
+/// ⚠️ **`ProbeOutcome` IS DELIBERATELY NOT REUSED HERE.** Its `Present` variant is documented as
+/// *"the compositor exposes Hyprland's CTM global"*, and reusing it for a niri socket roundtrip
+/// would make that doc false. This crate's convention in that situation is to fix the type rather
+/// than the prose.
+pub trait NiriSocket {
+    /// The answer to one `Version` roundtrip on `socket`.
+    fn version(&self, socket: &str) -> NiriOutcome;
+}
+
 // ---------------------------------------------------------------------------
 // The vocabulary
 // ---------------------------------------------------------------------------
@@ -119,6 +154,22 @@ pub trait SurfaceProbe {
 /// probe has to be able to say so by name. The variant changes nothing about what meredian writes:
 /// [`crate::status::chosen_capability`] maps it to `Gamma` + `WritePath::ProbeOnly`, and it is
 /// absent from [`AUTO_PRIORITY`] because nothing in v0.1 can drive an X11 colour matrix.
+///
+/// 🔴 **`NIRI` (08-02 / D5) IS THE FIRST KIND IN THIS FILE WHOSE SURFACE IS THE COMPOSITOR'S OWN
+/// IPC RATHER THAN A WAYLAND PROTOCOL** — the fork's newline-framed `ColorMatrix` request over
+/// `$NIRI_SOCKET`. Three properties that follow from that and are load-bearing:
+///
+/// * **UNGATED.** No Cargo feature names the adapter (`src/adapters/mod.rs` records why: it
+///   imports `crate::backend`, `crate::core::mat3` and `serde_json`, and no protocol crate at
+///   all), so [`CompositorKind::feature_key`] returns `None`. That is not a capability claim — it
+///   is the reason a `--features …` rebuild hint would be a lie on this arm.
+/// * **SECOND TINTABLE KIND.** After Hyprland, this is the second kind `v0.1` can actually warm a
+///   screen with, which is why it reaches `WritePath::Available` in
+///   [`crate::status::chosen_capability`].
+/// * **DECIDED BY A ROUNDTRIP, NEVER BY A NAME.** `XDG_CURRENT_DESKTOP` cannot conclude niri —
+///   the variable is inherited by anything launched from a wrong shell, and this very host proves
+///   the point from the other side (niri owns the Mutter D-Bus names, so a name cannot conclude
+///   GNOME either). See [`niri_pass`] and the module doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompositorKind {
     Hyprland,
@@ -126,6 +177,8 @@ pub enum CompositorKind {
     Kde,
     /// An X11-only session: `DISPLAY` set with no `WAYLAND_DISPLAY`. Reportable, never writable.
     X11,
+    /// 08-02 / D5: the niri fork. Decided by `NIRI_SOCKET` plus a `Version` roundtrip.
+    Niri,
     Sway,
     Wlroots,
     Unknown,
@@ -140,6 +193,7 @@ impl CompositorKind {
             Self::Gnome => "gnome",
             Self::Kde => "kwin",
             Self::X11 => "x11",
+            Self::Niri => "niri",
             Self::Sway => "sway",
             Self::Wlroots => "wlroots",
             Self::Unknown => "unknown",
@@ -157,6 +211,10 @@ impl CompositorKind {
             // kind instead of `Unknown`. Before it existed, naming X11 was indistinguishable from
             // naming a compositor nobody has heard of.
             "x11" => Self::X11,
+            // 🔴 08-02 / D19: the same reason, and it is what makes `backend = "niri"` a policy
+            // the build can HONOUR — `backend_gate::compiled_backends()` carries the short name
+            // unconditionally, so the two have to agree or the selection would refuse itself.
+            "niri" => Self::Niri,
             "sway" => Self::Sway,
             "wlroots" => Self::Wlroots,
             _ => Self::Unknown,
@@ -181,6 +239,11 @@ impl CompositorKind {
             // `None`. A feature key is not a capability claim: it names a rebuild flag, and
             // rebuilding with `--features backend-x11` adds no code that can tint a screen.
             Self::X11 => Some("backend-x11"),
+            // 🔴 08-02 / D5: `None`, and it is the SUBSTANTIVE answer rather than a gap. The niri
+            // adapter is ungated — it imports no protocol crate — so there is no rebuild flag that
+            // adds it. Spelling a hint here would tell a user to rebuild for something every build
+            // already has.
+            Self::Niri => None,
             Self::Sway | Self::Wlroots | Self::Unknown => None,
         }
     }
@@ -199,6 +262,24 @@ pub enum ProbeOutcome {
     /// exposes no CTM protocol" are not the same thing to a user reading a report.
     Absent { detail: String },
     /// Could not look — no Wayland connection, no compositor feature compiled in, or a bind refusal.
+    Unavailable { reason: String },
+}
+
+/// What the niri seam answered. **Three states, and the third is load-bearing.**
+///
+/// [`NiriOutcome::Unavailable`] exists for exactly the reason [`ProbeOutcome::Unavailable`] does:
+/// "I could not look" and "I looked and it is not there" must never be the same answer. Collapsing
+/// them is how a variable inherited from a dead session starts naming a compositor that is not
+/// running — which is the whole content of D5's guard clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NiriOutcome {
+    /// The socket answered `{"Version":"…"}`. `version` is the served banner, carried verbatim so
+    /// the evidence trail quotes the compositor's own words.
+    Reachable { version: String },
+    /// Looked, and the niri IPC is not usable there. `detail` is the adapter's own explanation.
+    Absent { detail: String },
+    /// Could not look: the socket could not be dialled, the reply timed out, or the frame was
+    /// malformed. `reason` says which.
     Unavailable { reason: String },
 }
 
@@ -296,14 +377,26 @@ impl std::error::Error for DetectError {}
 /// The name is public because callers should spell it once rather than as a literal each time.
 pub const HYPRLAND_SIGNATURE_VAR: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 
-/// The five variables BACKEND-12 names, in the order it names them. Collected and **reported**;
-/// only [`HYPRLAND_SIGNATURE_VAR`] decides anything.
+/// 🔴 **08-02 / D5: the variable that names niri's socket.**
+///
+/// Public so the constant is spelled once: `env_pass` reports it, [`niri_pass`] reads it, the real
+/// seam in [`SocketVersion`] uses it, and `src/main.rs` reads it to build the backend. A second
+/// spelling is how a detector and a backend start disagreeing about where niri lives.
+pub const NIRI_SOCKET_VAR: &str = "NIRI_SOCKET";
+
+/// The five variables BACKEND-12 names, in the order it names them, plus 08-02's
+/// [`NIRI_SOCKET_VAR`]. Collected and **reported**; only [`HYPRLAND_SIGNATURE_VAR`] and a
+/// successful niri roundtrip decide anything.
+///
+/// ⚠️ The socket variable is APPENDED, not interleaved, so the five BACKEND-12 names keep the
+/// documented order a reader of the requirement expects.
 pub const REPORTED_VARS: &[&str] = &[
     HYPRLAND_SIGNATURE_VAR,
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
     "WAYLAND_DISPLAY",
     "DISPLAY",
+    NIRI_SOCKET_VAR,
 ];
 
 /// What pass 1 found.
@@ -333,6 +426,13 @@ pub struct EnvReport {
     /// constant, and it is the half that cannot be faked by XWayland: XWayland sets `DISPLAY`, it
     /// does not unset the Wayland display its host is already on.
     pub x11_only: bool,
+    /// 🔴 08-02 / D5: the value of [`NIRI_SOCKET_VAR`], when it is set.
+    ///
+    /// 💡 **PRESENT IS NOT DECISIVE.** The variable only says a socket path was advertised; the
+    /// niri decision needs a roundtrip on it (see [`niri_pass`]). Carrying the value here is what
+    /// lets the evidence trail show the socket that was or was not dialled, and what lets a
+    /// fixture drive the whole decision without touching a real one.
+    pub niri_socket: Option<String>,
 }
 
 /// Pass 1: read the environment.
@@ -341,6 +441,10 @@ pub struct EnvReport {
 /// with no Wayland display means an X11-only session". Everything else is collected and handed back
 /// as [`EnvReport::reported`] so a caller can print why a decision went the way it did — a detector
 /// that cannot explain itself is a detector nobody trusts.
+///
+/// ⚠️ `NIRI_SOCKET` is collected and NOT interpreted, exactly like `XDG_CURRENT_DESKTOP`:
+/// 08-CONTEXT D5 forbids concluding niri from the variable alone, because a stale path inherited
+/// from a dead session would then name a compositor that is not running.
 pub fn env_pass(env: &dyn Environment) -> EnvReport {
     let reported: Vec<(&'static str, Option<String>)> =
         REPORTED_VARS.iter().map(|k| (*k, env.var(k))).collect();
@@ -352,12 +456,14 @@ pub fn env_pass(env: &dyn Environment) -> EnvReport {
         .var("XDG_CURRENT_DESKTOP")
         .and_then(|v| hint_from_desktop(&v));
     let x11_only = env.var("DISPLAY").is_some() && env.var("WAYLAND_DISPLAY").is_none();
+    let niri_socket = env.var(NIRI_SOCKET_VAR);
 
     EnvReport {
         decisive,
         hint,
         reported,
         x11_only,
+        niri_socket,
     }
 }
 
@@ -431,13 +537,40 @@ pub fn names_pass(names: &dyn NameSource) -> NamesReport {
     }
 }
 
+/// What pass 1's niri half found, and the socket it looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NiriReport {
+    /// The path the seam was asked about, carried so every evidence and note line can name it.
+    pub socket: String,
+    /// What the roundtrip answered.
+    pub outcome: NiriOutcome,
+}
+
+/// 🔴 **08-02 / D5: THE NIRI TIER — no claim without the variable, no decision without the
+/// roundtrip.**
+///
+/// Returns `None` when [`NIRI_SOCKET_VAR`] is unset, and in that case the seam is **never called**
+/// — which is what `tests/niri_detect.rs` pins with a fake that panics on the first call. A
+/// detector that dialled a socket on every environment would be a detector that could turn a
+/// connect failure into a decision.
+///
+/// When the variable IS set, the roundtrip decides everything. 🔴 **A STALE `NIRI_SOCKET` POINTING
+/// AT A DEAD SOCKET THEREFORE STILL REACHES `Unknown`, NEVER `Niri`** — the guard clause is the
+/// roundtrip, not the variable.
+pub fn niri_pass(env: &dyn Environment, niri: &dyn NiriSocket) -> Option<NiriReport> {
+    let socket = env.var(NIRI_SOCKET_VAR)?;
+    let outcome = niri.version(&socket);
+    Some(NiriReport { socket, outcome })
+}
+
 /// The result of all three passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detection {
     /// The decided compositor. `Unknown` whenever nothing could be confirmed — and note that a
     /// probe saying `Absent` forces `Unknown` even when the environment claimed Hyprland, unless
     /// the session has no Wayland display at all, in which case the negative is vacuous and 07-04's
-    /// [`CompositorKind::X11`] arm answers instead.
+    /// [`CompositorKind::X11`] arm answers instead. 08-02 adds the one arm that sits ABOVE that
+    /// rule: a live niri socket decides [`CompositorKind::Niri`] whatever the probe said (D5).
     pub kind: CompositorKind,
     /// A desktop-name guess, for the report only. See [`EnvReport::hint`].
     pub hint: Option<CompositorKind>,
@@ -477,21 +610,34 @@ pub struct Detection {
 ///   outranks it in every arm, so a session that claims Hyprland and also carries an X display is
 ///   still Hyprland, UNCONFIRMED, exactly as before 07-04.
 ///
-/// ⚠️ **BOTH 07-04 ARMS READ `x11_only`, AND NEITHER CAN OVERRULE THE PROBE.** `x11_only`
-/// *requires* `WAYLAND_DISPLAY` to be unset, and a session that advertises a Wayland display is
-/// not an X11-only session — so the two facts are mutually exclusive by construction. That is what
-/// makes consulting the signature in the `Absent` arm safe: it never fires on a Wayland session,
-/// which is the case the probe's negative genuinely covers. The `Unavailable` arm is the same
-/// decision one step earlier, and the two are asserted side by side because an implementation that
-/// got one right and the other wrong would pass whichever test covered only the other.
+/// 🔴 **08-02 / D5: THE NIRI TIER SITS *BEFORE* ALL OF THAT, AND ITS POSITION IS THE POINT.**
+/// [`niri_pass`] runs first; a [`NiriOutcome::Reachable`] returns immediately with
+/// [`CompositorKind::Niri`] and `authoritative = true`, and the two non-Reachable arms fall
+/// through to the logic above with a note. The reason it cannot simply be another arm of the probe
+/// match is that the probe's `Absent` verdict is the thing niri has to escape: on a niri host the
+/// Wayland probe cannot bind `hyprland_ctm_control_manager_v1`, so before this tier existed
+/// `detect()` reported `Unknown` on a compositor that was running and answering. See the module
+/// doc's third heading.
+///
+/// ⚠️ **AN AMBIGUOUS HOST RESOLVES TOWARDS NIRI AND SAYS SO.** A `Present` probe *and* a live
+/// niri socket is contradictory evidence, and D11's rationale settles it: on any host running the
+/// CTM fork the Hyprland protocol is absent, so the niri answer is the substantive one. The
+/// ambiguity is recorded in `notes` rather than resolved silently.
+///
+/// ⚠️ **BOTH 07-04 ARMS READ `x11_only`, AND NEITHER CAN OVERRULE THE NIRI TIER.** `x11_only`
+/// *requires* `WAYLAND_DISPLAY` to be unset, while a niri host has one — so the two conditions are
+/// mutually exclusive by construction, and consulting `x11_only` below the niri tier cannot
+/// reclassify a niri session.
 pub fn detect(
     env: &dyn Environment,
     names: &dyn NameSource,
     probe: &dyn SurfaceProbe,
+    niri: &dyn NiriSocket,
 ) -> Detection {
     let e = env_pass(env);
     let n = names_pass(names);
     let p = probe.hyprland_surface();
+    let niri_report = niri_pass(env, niri);
 
     let mut evidence = Vec::new();
     let mut notes = Vec::new();
@@ -519,6 +665,78 @@ pub fn detect(
              former on a Wayland session, so the conjunction is the signal)"
                 .to_string(),
         );
+    }
+
+    // ---- 08-02 / D5: THE NIRI TIER, ABOVE THE PROBE'S NEGATIVE ------------------------------
+    //
+    // 🔴 WHY THIS IS AN EARLY RETURN AND NOT AN ARM OF THE MATCH BELOW. The probe's `Absent` arm
+    // forces `Unknown` "whatever the environment claimed" — that is this file's core rule and it
+    // is load-bearing. But the rule assumes the probe is the authority on the compositor, and on a
+    // niri host it is not: the compositor runs a FORK whose colour surface is its own IPC, so
+    // there is no `hyprland_ctm_control_manager_v1` to find and the probe's negative says nothing
+    // about niri. MEASURED, and it is the host this file is edited on: `detect_here()` returned
+    // `Unknown` on a live niri session that answers `Version` on its own socket. So the tier has
+    // to be able to WIN, and a tier that can win is an early return.
+    //
+    // The two non-Reachable arms deliberately record a NOTE and fall through rather than
+    // returning: a stale `NIRI_SOCKET` must reach `Unknown` through the ordinary path, and a user
+    // who inherited one deserves to be told why their compositor is not named.
+    if let Some(report) = &niri_report {
+        match &report.outcome {
+            NiriOutcome::Reachable { version } => {
+                evidence.push(format!(
+                    "[niri] DECIDER: {NIRI_SOCKET_VAR} names {} and its `Version` roundtrip \
+                     answered `{version}`",
+                    report.socket
+                ));
+                if matches!(p, ProbeOutcome::Present) {
+                    // D11: the substantive answer is niri, because on any host running the CTM
+                    // fork the Hyprland protocol is absent — so a probe that ALSO found it is
+                    // contradictory evidence, and the contradiction is recorded rather than
+                    // silently dropped.
+                    notes.push(format!(
+                        "the read-only Hyprland probe found {CTM_MANAGER_INTERFACE} AND \
+                         {NIRI_SOCKET_VAR} answered a `Version` roundtrip; niri is preferred, \
+                         because a host running the CTM fork exposes no Hyprland protocol — this \
+                         ambiguity is RECORDED rather than resolved silently (D11)"
+                    ));
+                }
+                return Detection {
+                    kind: CompositorKind::Niri,
+                    hint: e.hint,
+                    // A roundtrip on the compositor's own socket is authoritative evidence, not a
+                    // hint — which is exactly what distinguishes this from the `Unavailable` arm
+                    // below and from every `XDG_CURRENT_DESKTOP` claim in this file.
+                    authoritative: true,
+                    evidence,
+                    notes,
+                };
+            }
+            NiriOutcome::Absent { detail } => {
+                evidence.push(format!(
+                    "[niri] not decisive: the socket at {} answered and the niri IPC is not usable \
+                     there ({detail})",
+                    report.socket
+                ));
+                notes.push(format!(
+                    "{NIRI_SOCKET_VAR} is set and the niri socket at `{}` answered, but the niri \
+                     IPC is not usable there ({detail}); niri is NOT concluded and detection \
+                     continues without it",
+                    report.socket
+                ));
+            }
+            NiriOutcome::Unavailable { reason } => {
+                evidence.push(format!(
+                    "[niri] not decisive: the socket at {} could not be read ({reason})",
+                    report.socket
+                ));
+                notes.push(format!(
+                    "{NIRI_SOCKET_VAR} is set to `{}` but the niri socket could not be read \
+                     ({reason}); niri is not concluded and detection continues without it",
+                    report.socket
+                ));
+            }
+        }
     }
 
     if n.checked {
@@ -663,12 +881,20 @@ pub fn detect(
     }
 }
 
-/// Detect using the real environment, the real session bus and the real registry.
+/// Detect using the real environment, the real session bus, the real registry and the real niri
+/// socket.
 ///
 /// The bus read is best-effort by construction — [`names_pass`] records an unavailable bus as
-/// unavailable — so this cannot fail merely because `busctl` is missing.
+/// unavailable — so this cannot fail merely because `busctl` is missing. The niri read is
+/// best-effort by construction too, and for the same reason: a stale `NIRI_SOCKET` leaves a note
+/// and detection continues, rather than producing a compositor that is not running.
 pub fn detect_here() -> Detection {
-    detect(&ProcEnvironment, &BusctlNames, &HyprlandSurfaceProbe)
+    detect(
+        &ProcEnvironment,
+        &BusctlNames,
+        &HyprlandSurfaceProbe,
+        &SocketVersion,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +910,15 @@ pub fn detect_here() -> Detection {
 /// [`CompositorKind`] at all — it now has one, and the reason it is still absent is the substantive
 /// one. That is the whole point of adding the variant: the difference between "meredian cannot name
 /// this surface" and "meredian declines this surface".
+///
+/// 🔴 **08-02 / D19: NIRI IS ALSO NOT IN THIS LIST, AND ITS REASON IS THE *OPPOSITE* OF X11's.**
+/// X11 is excluded because nothing in v0.1 can drive it. niri is excluded because it CAN be driven
+/// **and needs no feature to be compiled** — so an ungated kind listed here would win on every
+/// host, Hyprland included, and `choose_auto` is a compile-time question that cannot see the
+/// compositor to know it is wrong. Two documented exclusions for two different reasons, kept
+/// separate because a reader who merges them loses both. `backend_gate::compiled_backends()`
+/// carries `"niri"` unconditionally, so a NAMED `backend = "niri"` is still honoured — `auto` is
+/// the only path that refuses it.
 ///
 /// "Documented and deterministic" is the requirement; clever is not. The order is also not arbitrary
 /// in effect: these are the compositors v0.1 can actually tint on, in the order the README names
@@ -1117,6 +1352,58 @@ impl SurfaceProbe for HyprlandSurfaceProbe {
     }
 }
 
+/// 🔴 **08-02 / D5: the real niri read — one roundtrip, REUSED from the adapter.**
+///
+/// A unit struct, for the same reason [`HyprlandSurfaceProbe`] is: there is no state to hold and
+/// the adapter owns the whole protocol. It degrades over the three states [`NiriOutcome`] has, and
+/// the mapping is the honest one:
+///
+/// * a well-formed reply ⇒ [`NiriOutcome::Reachable`], carrying the served banner VERBATIM, so the
+///   evidence trail quotes the compositor's own words rather than a constant restated here;
+/// * a well-formed `{"Err": …}` frame ⇒ [`NiriOutcome::Absent`] — the socket answered and the niri
+///   IPC is not usable there. "I looked, and it is not there";
+/// * everything else — a dial failure, a timeout, a partial line, an over-long reply, a malformed
+///   frame — ⇒ [`NiriOutcome::Unavailable`], because **"I could not look" is not "it is not there"**
+///   and collapsing the two is how a stale `NIRI_SOCKET` starts naming a compositor.
+///
+/// 🔴 **NO SUBPROCESS, AND NOT EVEN A `niri msg`.** The read is [`NiriBackend::connect`]'s own
+/// `{"Version":null}` roundtrip over the socket the variable names (08-CONTEXT D1/D2), so the one
+/// subprocess construction site in this file stays the `busctl` read in [`BusctlNames`]. The
+/// standing grep gate is unchanged.
+pub struct SocketVersion;
+
+impl NiriSocket for SocketVersion {
+    fn version(&self, socket: &str) -> NiriOutcome {
+        use crate::backend::AdapterError;
+
+        let mut backend =
+            match crate::adapters::niri::NiriBackend::connect(std::path::Path::new(socket)) {
+                Ok(backend) => backend,
+                // A dial failure, a timeout or a malformed frame: the socket is on a surface this
+                // adapter cannot drive, which is exactly `Unavailable`'s meaning.
+                Err(AdapterError::Unavailable { detail }) => {
+                    return NiriOutcome::Unavailable { reason: detail };
+                }
+                Err(other) => {
+                    return NiriOutcome::Unavailable {
+                        reason: other.to_string(),
+                    };
+                }
+            };
+        match backend.version() {
+            Ok(version) => NiriOutcome::Reachable { version },
+            // A well-formed `Err` frame from a live socket: looked, and not usable here. D18
+            // records that the frame's text is carried and NEVER matched.
+            Err(crate::adapters::niri::NiriIpcError::Refused { message }) => {
+                NiriOutcome::Absent { detail: message }
+            }
+            Err(other) => NiriOutcome::Unavailable {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1177,6 +1464,82 @@ mod tests {
         fn hyprland_surface(&self) -> ProbeOutcome {
             self.0.clone()
         }
+    }
+
+    /// 🔴 **08-02: THE DEFAULT NIRI SEAM, AND IT PANICS ON PURPOSE.**
+    ///
+    /// [`niri_pass`] answers `None` without calling the seam when [`NIRI_SOCKET_VAR`] is unset, so
+    /// every pre-existing test below reaches the seam exactly zero times. A fake that merely
+    /// answered `Unavailable` would let `detect` dial a socket on every environment and still pass
+    /// them all — the shape of 07-04's X11 fixture, which stayed green against a fake while the
+    /// real arm never ran.
+    struct MustNotCallNiri;
+
+    impl NiriSocket for MustNotCallNiri {
+        fn version(&self, _socket: &str) -> NiriOutcome {
+            panic!(
+                "the niri seam must not be called when {NIRI_SOCKET_VAR} is unset — `niri_pass` \
+                 has to answer `None` without touching the socket"
+            )
+        }
+    }
+
+    fn no_niri() -> MustNotCallNiri {
+        MustNotCallNiri
+    }
+
+    /// 🔴 08-02: the real environment with `NIRI_SOCKET` **hidden**.
+    ///
+    /// `live_adapters_agree_with_the_pure_logic` is about the bus read and the registry probe. On
+    /// a niri host the socket tier would decide BEFORE either of them, so the test would end up
+    /// measuring the roundtrip instead of the two things it names. Hiding the variable keeps the
+    /// test measuring what it measures — and the loud fake then re-asserts, in passing, that no
+    /// environment without the variable ever reaches the seam.
+    struct NoNiriEnv;
+
+    impl Environment for NoNiriEnv {
+        fn var(&self, key: &str) -> Option<String> {
+            if key == NIRI_SOCKET_VAR {
+                return None;
+            }
+            ProcEnvironment.var(key)
+        }
+    }
+
+    fn no_niri_env() -> NoNiriEnv {
+        NoNiriEnv
+    }
+
+    /// A scripted niri seam.
+    struct FakeNiriSocket(NiriOutcome);
+
+    impl NiriSocket for FakeNiriSocket {
+        fn version(&self, _socket: &str) -> NiriOutcome {
+            self.0.clone()
+        }
+    }
+
+    fn reachable(version: &str) -> FakeNiriSocket {
+        FakeNiriSocket(NiriOutcome::Reachable {
+            version: version.to_string(),
+        })
+    }
+
+    fn niri_unusable(detail: &str) -> FakeNiriSocket {
+        FakeNiriSocket(NiriOutcome::Absent {
+            detail: detail.to_string(),
+        })
+    }
+
+    fn niri_unreadable(reason: &str) -> FakeNiriSocket {
+        FakeNiriSocket(NiriOutcome::Unavailable {
+            reason: reason.to_string(),
+        })
+    }
+
+    /// The one environment a niri host presents.
+    fn niri_env(socket: &str) -> FakeEnv {
+        FakeEnv::new(&[(NIRI_SOCKET_VAR, socket), ("WAYLAND_DISPLAY", "wayland-1")])
     }
 
     /// The four `org.gnome.*` names measured on THIS machine's niri session, plus the two more that
@@ -1352,7 +1715,7 @@ mod tests {
     #[test]
     fn detect_confirms_hyprland_when_the_signature_is_present() {
         let env = FakeEnv::new(&[(HYPRLAND_SIGNATURE_VAR, "abc123")]);
-        let d = detect(&env, &names_of(&[]), &present());
+        let d = detect(&env, &names_of(&[]), &present(), &no_niri());
         assert_eq!(d.kind, CompositorKind::Hyprland);
         assert!(
             d.authoritative,
@@ -1381,7 +1744,7 @@ mod tests {
     #[test]
     fn detect_rules_hyprland_out_when_the_probe_finds_no_global_even_with_a_signature() {
         let env = FakeEnv::new(&[(HYPRLAND_SIGNATURE_VAR, "abc123")]);
-        let d = detect(&env, &names_of(&[]), &absent());
+        let d = detect(&env, &names_of(&[]), &absent(), &no_niri());
         assert_eq!(
             d.kind,
             CompositorKind::Unknown,
@@ -1404,7 +1767,7 @@ mod tests {
     #[test]
     fn detect_never_concludes_hyprland_from_xdg_current_desktop_alone() {
         let env = FakeEnv::new(&[("XDG_CURRENT_DESKTOP", "Hyprland")]);
-        let d = detect(&env, &names_of(&[]), &absent());
+        let d = detect(&env, &names_of(&[]), &absent(), &no_niri());
 
         assert_ne!(
             d.kind,
@@ -1443,7 +1806,7 @@ mod tests {
             (HYPRLAND_SIGNATURE_VAR, "abc123"),
         ]);
         assert_eq!(
-            detect(&with_sig, &names_of(&[]), &present()).kind,
+            detect(&with_sig, &names_of(&[]), &present(), &no_niri()).kind,
             CompositorKind::Hyprland,
             "the positive control must conclude Hyprland, or this test proves nothing"
         );
@@ -1452,7 +1815,12 @@ mod tests {
     #[test]
     fn detect_does_not_classify_niri_as_gnome_from_mutter_names() {
         let env = FakeEnv::new(&[("XDG_CURRENT_DESKTOP", "niri")]);
-        let d = detect(&env, &names_of(MEASURED_MUTTER_NAMES), &absent());
+        let d = detect(
+            &env,
+            &names_of(MEASURED_MUTTER_NAMES),
+            &absent(),
+            &no_niri(),
+        );
         assert_ne!(
             d.kind,
             CompositorKind::Gnome,
@@ -1473,7 +1841,7 @@ mod tests {
     #[test]
     fn detect_ignores_an_xwayland_only_display() {
         let env = FakeEnv::new(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")]);
-        let d = detect(&env, &names_of(&[]), &absent());
+        let d = detect(&env, &names_of(&[]), &absent(), &no_niri());
         assert_ne!(
             d.kind,
             CompositorKind::Hyprland,
@@ -1506,6 +1874,106 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("WAYLAND_DISPLAY=wayland-1"))
         );
+    }
+
+    // ── 08-02 / D5: the niri tier ──────────────────────────────────────────────────────────
+
+    /// 🔴 **THE TIER'S POSITION, AND THE HOST THAT MADE IT NECESSARY.** A `Present`/`Absent`/
+    /// `Unavailable` probe on a session whose socket answers must ALL lose to niri. Asserted as a
+    /// three-row table because an implementation that got one right and another wrong would pass a
+    /// test that covered only the other.
+    #[test]
+    fn a_live_niri_socket_decides_niri_in_all_three_probe_shapes() {
+        let env = niri_env("/run/user/1000/niri.wayland-1.2388.sock");
+        for probe in [present(), absent(), unavailable()] {
+            let d = detect(
+                &env,
+                &names_of(&[]),
+                &probe,
+                &reachable("unstable 2026-10-01"),
+            );
+            assert_eq!(
+                d.kind,
+                CompositorKind::Niri,
+                "the socket roundtrip decides whatever the probe said; probe={:?}",
+                probe.0
+            );
+            assert!(d.authoritative, "a roundtrip is authoritative, not a hint");
+        }
+    }
+
+    /// 🔴 **`niri_pass` RETURNS `None` WITHOUT CALLING THE SEAM.** This is the property that makes
+    /// every other test in this module meaningful, so it is asserted directly rather than inferred
+    /// from the panicking fake's silence.
+    #[test]
+    fn niri_pass_never_calls_the_seam_without_the_variable() {
+        let env = FakeEnv::empty();
+        assert_eq!(niri_pass(&env, &MustNotCallNiri), None);
+        // An EMPTY value is still PRESENT, so the seam IS asked — the same rule
+        // `env_pass_treats_an_empty_signature_as_present` records for the Hyprland signature.
+        let empty = FakeEnv::new(&[(NIRI_SOCKET_VAR, "")]);
+        let report = niri_pass(&empty, &reachable("unstable")).expect("present means asked");
+        assert_eq!(report.socket, "");
+        assert!(matches!(report.outcome, NiriOutcome::Reachable { .. }));
+    }
+
+    /// The conflict note (D11), and the fact that the ambiguity is RECORDED rather than dropped.
+    #[test]
+    fn niri_wins_over_a_present_probe_and_records_the_ambiguity() {
+        let env = niri_env("/run/user/1000/niri.wayland-1.sock");
+        let d = detect(&env, &names_of(&[]), &present(), &reachable("unstable"));
+        assert_eq!(d.kind, CompositorKind::Niri);
+        assert!(
+            !d.notes.is_empty(),
+            "the contradiction must be recorded, not resolved silently"
+        );
+    }
+
+    /// 🔴 **THE SHORT-NAME ROUND TRIP AND THE UNGATED CLAIM.** A `backend = "niri"` config key is
+    /// honourable because `backend_gate::compiled_backends()` carries the short name
+    /// unconditionally — which is why `feature_key()` returning `None` is the honest answer here.
+    #[test]
+    fn niri_round_trips_and_declares_no_feature() {
+        assert_eq!(CompositorKind::Niri.short_name(), "niri");
+        assert_eq!(
+            CompositorKind::from_short_name("niri"),
+            CompositorKind::Niri
+        );
+        assert_eq!(CompositorKind::Niri.feature_key(), None);
+        assert!(
+            crate::backend_gate::compiled_backends().contains(&"niri"),
+            "the ungated module means the list cannot disagree with the binary"
+        );
+    }
+
+    /// 07-04's `Absent`-arm rule is untouched: a niri variable that did not answer still reaches
+    /// `Unknown` through the ordinary path, and the two dead-socket notes differ.
+    #[test]
+    fn a_dead_niri_socket_reaches_unknown_through_the_ordinary_path() {
+        let env = niri_env("/run/user/1000/stale.sock");
+        for seam in [niri_unusable("refused"), niri_unreadable("connect refused")] {
+            let d = detect(&env, &names_of(&[]), &absent(), &seam);
+            assert_eq!(
+                d.kind,
+                CompositorKind::Unknown,
+                "a socket that did not answer is not a compositor"
+            );
+            assert!(
+                d.notes.iter().any(|n| n.contains("niri")),
+                "and the user must be told why: {:?}",
+                d.notes
+            );
+        }
+        // The two shapes leave DIFFERENT notes — "I looked" and "I could not look" are not the
+        // same answer, and this file has already paid once for collapsing them.
+        let looked = detect(&env, &names_of(&[]), &absent(), &niri_unusable("refused"));
+        let could_not = detect(
+            &env,
+            &names_of(&[]),
+            &absent(),
+            &niri_unreadable("connect refused"),
+        );
+        assert_ne!(looked.notes, could_not.notes);
     }
 
     // ── 07-04: the X11-ONLY signature, and everything that must NOT conclude from it ───────────
@@ -1551,7 +2019,7 @@ mod tests {
         let env = FakeEnv::new(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]);
 
         // The case that actually happens on a real X11 box.
-        let d = detect(&env, &names_of(&[]), &absent());
+        let d = detect(&env, &names_of(&[]), &absent(), &no_niri());
         assert_eq!(
             d.kind,
             CompositorKind::X11,
@@ -1578,7 +2046,7 @@ mod tests {
         );
 
         // The sibling: a build with no Hyprland backend cannot run the probe at all.
-        let also = detect(&env, &names_of(&[]), &unavailable());
+        let also = detect(&env, &names_of(&[]), &unavailable(), &no_niri());
         assert_eq!(
             also.kind,
             CompositorKind::X11,
@@ -1591,17 +2059,17 @@ mod tests {
         let wayland = FakeEnv::new(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")]);
         assert!(!env_pass(&wayland).x11_only);
         assert_eq!(
-            detect(&wayland, &names_of(&[]), &present()).kind,
+            detect(&wayland, &names_of(&[]), &present(), &no_niri()).kind,
             CompositorKind::Hyprland
         );
         assert!(
-            detect(&wayland, &names_of(&[]), &absent()).authoritative,
+            detect(&wayland, &names_of(&[]), &absent(), &no_niri()).authoritative,
             "⚠️ AND A WAYLAND SESSION'S `Absent` IS STILL AUTHORITATIVE. If this ever becomes \
              false, the X11 fix has swallowed the niri case — the most common answer this file \
              gives."
         );
         assert_eq!(
-            detect(&wayland, &names_of(&[]), &absent()).kind,
+            detect(&wayland, &names_of(&[]), &absent(), &no_niri()).kind,
             CompositorKind::Unknown
         );
     }
@@ -1628,7 +2096,7 @@ mod tests {
             "both signals really are present in this fixture"
         );
 
-        let d = detect(&env, &names_of(&[]), &unavailable());
+        let d = detect(&env, &names_of(&[]), &unavailable(), &no_niri());
         assert_eq!(
             d.kind,
             CompositorKind::Hyprland,
@@ -1639,7 +2107,7 @@ mod tests {
 
         // …and NOT when the probe answered. This is the rule that keeps Hyprland's negative from
         // being overridable, so it is asserted rather than assumed.
-        let probed = detect(&env, &names_of(&[]), &absent());
+        let probed = detect(&env, &names_of(&[]), &absent(), &no_niri());
         assert_eq!(
             probed.kind,
             CompositorKind::X11,
@@ -1728,7 +2196,7 @@ mod tests {
     fn detect_reports_a_busctl_absence_as_unavailable_and_keeps_going() {
         let env = FakeEnv::new(&[(HYPRLAND_SIGNATURE_VAR, "abc123")]);
         let broken = FakeNames(Err("busctl exited 1"));
-        let d = detect(&env, &broken, &present());
+        let d = detect(&env, &broken, &present(), &no_niri());
 
         assert!(
             d.evidence
@@ -1750,7 +2218,7 @@ mod tests {
             (HYPRLAND_SIGNATURE_VAR, "abc123"),
             ("XDG_CURRENT_DESKTOP", "Hyprland"),
         ]);
-        let d = detect(&env, &FakeNames(Err("no bus")), &unavailable());
+        let d = detect(&env, &FakeNames(Err("no bus")), &unavailable(), &no_niri());
         assert_eq!(d.kind, CompositorKind::Hyprland);
         assert!(
             !d.authoritative,
@@ -1764,7 +2232,7 @@ mod tests {
 
         // Same unavailable probe, but ONLY the desktop name: must not conclude anything.
         let weak = FakeEnv::new(&[("XDG_CURRENT_DESKTOP", "Hyprland")]);
-        let d2 = detect(&weak, &FakeNames(Err("no bus")), &unavailable());
+        let d2 = detect(&weak, &FakeNames(Err("no bus")), &unavailable(), &no_niri());
         assert_eq!(
             d2.kind,
             CompositorKind::Unknown,
@@ -1772,24 +2240,33 @@ mod tests {
         );
     }
 
+    /// 🔴 08-02: the reported set gained [`NIRI_SOCKET_VAR`], and the fixture grew it. The
+    /// assertion is still `names == REPORTED_VARS`, so a variable added to one and not the other
+    /// is visible in both directions.
     #[test]
-    fn detect_reports_all_five_variables_in_pass_order() {
+    fn detect_reports_every_variable_in_pass_order() {
         let env = FakeEnv::new(&[
             (HYPRLAND_SIGNATURE_VAR, "sig"),
             ("XDG_CURRENT_DESKTOP", "Hyprland"),
             ("XDG_SESSION_TYPE", "wayland"),
             ("WAYLAND_DISPLAY", "wayland-1"),
             ("DISPLAY", ":0"),
+            (NIRI_SOCKET_VAR, "/run/user/1000/niri.wayland-1.sock"),
         ]);
         let report = env_pass(&env);
         let names: Vec<&str> = report.reported.iter().map(|(k, _)| *k).collect();
         assert_eq!(
             names, REPORTED_VARS,
-            "BACKEND-12 names these five, in this order"
+            "BACKEND-12 names the first five, and 08-02 appends the niri socket"
         );
         assert!(report.reported.iter().all(|(_, v)| v.is_some()));
         assert_eq!(report.decisive, Some(CompositorKind::Hyprland));
         assert_eq!(report.hint, Some(CompositorKind::Hyprland));
+        // 🔴 D5: the socket is REPORTED and never decisive on its own — the roundtrip decides.
+        assert_eq!(
+            report.niri_socket.as_deref(),
+            Some("/run/user/1000/niri.wayland-1.sock")
+        );
     }
 
     /// An empty signature is PRESENT, which is not the same as absent. Trusting an empty string as
@@ -2254,7 +2731,7 @@ mod tests {
                 );
                 // BACKEND-12's headline trap, against the REAL bus: whatever `org.gnome.*` names
                 // this session happens to expose, detection must not conclude GNOME from them.
-                let d = detect(&ProcEnvironment, &BusctlNames, &absent());
+                let d = detect(&no_niri_env(), &BusctlNames, &absent(), &no_niri());
                 assert_ne!(
                     d.kind,
                     CompositorKind::Gnome,
@@ -2284,7 +2761,7 @@ mod tests {
                 // Legitimate: busctl may be absent. The point is that it degrades rather than
                 // failing, which is `names_pass`'s contract.
                 println!("bus unavailable, as the design allows: {e}");
-                let d = detect(&ProcEnvironment, &BusctlNames, &absent());
+                let d = detect(&no_niri_env(), &BusctlNames, &absent(), &no_niri());
                 assert_eq!(
                     d.kind,
                     CompositorKind::Unknown,
@@ -2325,6 +2802,11 @@ mod tests {
         // And it agrees with `detect_here`, which uses the very same probe. Stated as the
         // consistency between the two rather than as a fixed expectation, so the assertion holds on
         // a Hyprland session too: whichever way the probe went, `detect` must follow it.
+        //
+        // 🔴 08-02: on a host whose `NIRI_SOCKET` answers, `detect_here` answers `Niri` from the
+        // socket tier — which is authoritative for exactly the same reason a `Present` probe is, so
+        // the `authoritative` assertion below holds either way. The `Absent` arm's assertion is
+        // `!= Hyprland` precisely so it stays true when the tier above it has won.
         let here = detect_here();
         if !crate::backend_gate::compiled_backends().contains(&"hyprland") {
             println!("no Hyprland backend compiled in, so detect_here is necessarily unconfirmed");
@@ -2384,6 +2866,10 @@ mod tests {
             CompositorKind::Sway,
             CompositorKind::Wlroots,
             CompositorKind::Unknown,
+            // 🔴 08-02 / D5: niri joins the no-feature group, and it is the one kind in it that
+            // v0.1 can actually tint. A feature key is a REBUILD hint, not a capability claim —
+            // and niri needs no rebuild, so naming one would be a lie.
+            CompositorKind::Niri,
         ] {
             assert_eq!(kind.feature_key(), None, "{kind:?} declares no feature");
         }
