@@ -2305,8 +2305,10 @@ mod schedule_tests {
         // Manual mode needs NO location: the wall-clock rules are the schedule.
         assert_eq!(
             out.transition_timer.map(|t| t.at_utc),
-            Some(t0 + Duration::hours(20)),
-            "and it armed tonight's `on` — 20:00 local — with no solar input at all"
+            Some(t0 + Duration::hours(7)),
+            "and at 00:00 local the next boundary is `off` — 07:00, which ENDS the Night half the \
+             wall-clock rules put us in — with no solar input at all (09-02: the old `on` = 20:00 \
+             expectation encoded the inverted seed phase)"
         );
 
         // The DEFAULT config must NOT be manual, or this test proves nothing.

@@ -330,9 +330,49 @@ impl Schedule {
             ScheduleKind::Manual { on, off } => {
                 // CORE-11/P-15: manual rules stay as `NaiveTime` and are RE-RESOLVED on
                 // every recompute, including every UTC-offset change.
+                //
+                // 🔴 09-02 — THE PHASE IS DERIVED FROM THE WALL-CLOCK RULES, exactly as
+                // the Auto arm above derives it from today's solar window. Until this
+                // plan the Manual arm kept whatever stored phase it had been seeded or
+                // flipped into, and the seed (`Schedule::unresolved` starts at `Night`)
+                // plus `advance`'s flip made the stored phase INVERTED relative to the
+                // wall clock for most of the day: MEASURED in 09-02's context block, a
+                // bare `Startup` at noon local read `Night`, and after the `on`
+                // boundary fired it read `Day`. The engine's phase-dependent fade
+                // target (the same plan, `TransitionTimerFired`) reads this field, so
+                // an inverted phase would have inverted every manual fade.
+                //
+                // Half-open, exactly like `phase_at`: at `on` we are ALREADY Night (the
+                // fade begins, `t = 0`), and at `off` we are already Day.
+                let local_time = now.with_timezone(&offset).time();
+                self.phase = if on <= off {
+                    if local_time >= on && local_time < off {
+                        Phase::Night
+                    } else {
+                        Phase::Day
+                    }
+                } else if local_time >= on || local_time < off {
+                    // The wrapping rule (`on > off`): Night runs across midnight.
+                    Phase::Night
+                } else {
+                    Phase::Day
+                };
+                // BOTH HALVES ARE LOAD-BEARING. Deriving the phase while keeping the old
+                // mapping (`Night => on`) would arm the boundary that STARTS the current
+                // half — at 18:00 local it would arm tomorrow's `on` instead of today's
+                // `off`. Derived AND flipped, every already-correct deadline is
+                // identical (noon still arms `on`) and exactly the inverted instants
+                // are fixed.
+                //
+                // The Auto arm derives from today's window and the Manual arm derives
+                // from the wall-clock rules; BOTH then pick the boundary that ENDS the
+                // current half, and `advance`'s flip is OVERWRITTEN by this derivation
+                // on the same call — which is what makes a late fire self-correct: a
+                // callback delivered two hours after `on` re-derives the phase at the
+                // instant it actually landed instead of trusting the flip.
                 let time = match self.phase {
-                    Phase::Night => on,
-                    Phase::Day => off,
+                    Phase::Day => on,    // the boundary INTO Night
+                    Phase::Night => off, // the boundary INTO Day
                 };
                 for date in std::iter::once(local_date).chain(local_date.succ_opt()) {
                     let naive = date.and_time(time);
@@ -583,25 +623,32 @@ mod tests {
 
     /// CORE-11's "manual is re-resolved": the same wall-clock rule at a different civil
     /// offset is a DIFFERENT instant, and must be re-resolved rather than carried.
+    ///
+    /// ⚠️ 09-02: the expectations moved because the phase is now DERIVED from the
+    /// wall-clock rules (see `resolve_next`'s Manual arm). At 00:00 local a wrapping
+    /// rule (`on` 08:00 > `off` 07:00, so the Night half runs across midnight) is
+    /// inside the Night half, and the boundary that ENDS that half is `off` = 07:00,
+    /// not `on`. The property this test exists for — the deadline moves by exactly the
+    /// offset change — is unchanged; only the fixture's boundary is a different one.
     #[test]
     fn manual_times_are_re_resolved_after_an_offset_change() {
         let mut s = Schedule::unresolved();
-        s.set_manual(hm(8, 0), hm(7, 0)); // on = 08:00 (fade to Night), off = 07:00
+        s.set_manual(hm(8, 0), hm(7, 0)); // on = 08:00 (fade to Night), off = 07:00 (fade to Day)
 
         s.recompute(RecomputeReason::Startup, base(), utc());
         let at_utc_offset = s.transition().expect("armed").at_utc;
         assert_eq!(
             at_utc_offset,
-            base() + Duration::hours(8),
-            "08:00 at +00:00 is 08:00Z"
+            base() + Duration::hours(7),
+            "at 00:00 local the current half is Night and its END is `off`: 07:00 at +00:00 is 07:00Z"
         );
 
         s.recompute(RecomputeReason::OffsetChanged, base(), plus_one_hour());
         let at_plus_one = s.transition().expect("still armed").at_utc;
         assert_eq!(
             at_plus_one,
-            base() + Duration::hours(7),
-            "08:00 at +01:00 is 07:00Z"
+            base() + Duration::hours(6),
+            "07:00 at +01:00 is 06:00Z"
         );
 
         assert_eq!(
@@ -1020,14 +1067,18 @@ mod tests {
         assert_eq!(s.phase_at(base()), Phase::Night);
 
         // And a manual schedule has no solar window either, so its phase is whatever the
-        // schedule last decided.
+        // schedule last decided — and 09-02 derives that from the wall-clock rules.
         let mut m = Schedule::unresolved();
         m.set_manual(hm(20, 0), hm(7, 0));
         m.advance(base() + Duration::hours(20), utc());
-        assert_eq!(m.phase(), Phase::Day);
+        // At exactly 20:00 the `on` boundary has BEGUN (half-open, like `phase_at`: at
+        // `on` we are ALREADY Night), so the derivation overrides `advance`'s flip on
+        // the same call and the stored phase is Night — not Day. 09-02's measured
+        // probe recorded the pre-fix inversion here as `Day`.
+        assert_eq!(m.phase(), Phase::Night);
         assert_eq!(
             m.phase_at(base() + Duration::hours(21)),
-            Phase::Day,
+            Phase::Night,
             "a manual schedule's computed phase IS its stored phase"
         );
     }
