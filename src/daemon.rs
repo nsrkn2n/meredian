@@ -118,7 +118,7 @@ use calloop::channel::{Channel, Sender as ChannelSender};
 use calloop::ping::{Ping, PingSource, make_ping};
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, LoopHandle, RegistrationToken};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 
 use crate::backend::{AdapterError, CtmBackend, OutputInfo};
 use crate::config::SelectionSet;
@@ -132,11 +132,25 @@ use crate::core::solar::Location;
 use crate::location;
 use crate::outputs::{self, OutputWarning, ResolvedSet, WarningTarget};
 use crate::reconcile::Reconciler;
+use crate::timezone;
 use crate::topology::{Availability, Divergence, OutputTopology, validate_no_divergent_clones};
 use crate::{notify, privacy, startup_fade};
 
 /// The fade-tick period. `Input::FadeTick`'s doc calls for 20 Hz from an OUTER-OWNED periodic source.
 pub const FADE_TICK_PERIOD: StdDuration = StdDuration::from_millis(50);
+
+/// 🔴 **CORE-12(c) / LIFECYCLE-7: HOW OFTEN THE CIVIL OFFSET IS RE-READ FROM THE FILESYSTEM.**
+///
+/// One hour is comfortably "at least once per local calendar day" and bounds a DST boundary's
+/// lateness to the hour it happens in; the re-read is a few `readlink`s, never a subprocess.
+///
+/// ⚠️ **THE SAME RESOLVER THE STARTUP PATH USES, AND THAT IS WHAT MAKES THEM UNABLE TO DISAGREE
+/// ABOUT THE ZONE.** `src/main.rs` resolves the process's offset at startup through `crate::timezone`
+/// (the filesystem resolver in `src/timezone.rs`); the runtime recheck below re-reads through the
+/// SAME resolver, and neither reads the ambient local zone (chrono's `Local` oracle) nor `$TZ`. The
+/// startup value is only a seed: a DST boundary during the process lifetime is re-resolved from the
+/// filesystem, never trusted.
+pub const OFFSET_RECHECK_PERIOD: StdDuration = StdDuration::from_secs(3600);
 
 /// 🔴 **05-05 / LOCATION-8: THE MOVEMENT TRIGGER, IN METRES.**
 ///
@@ -238,6 +252,18 @@ pub struct AppState {
     /// `LocationAccepted` handler) and one reader (the same thread, on the next message). That is not
     /// shared state, so it needs no lock — and LIFECYCLE-1 forbids one.
     pub location_last: Option<(f64, f64)>,
+    /// 🔴 **11-02 / CORE-12(c) + LIFECYCLE-7: WHEN THE CIVIL OFFSET WAS LAST RE-READ.**
+    ///
+    /// `None` until the first recheck. The fade-tick callback compares it against
+    /// [`OFFSET_RECHECK_PERIOD`] and re-resolves the zone through the filesystem resolver at most
+    /// once per period — a DST boundary moves every manual wall-clock deadline by an hour, and
+    /// nothing else in the process would ever notice.
+    ///
+    /// ⚠️ **A PLAIN FIELD ON A SINGLE-OWNER STRUCT**, for the reason `location_last` is one: one
+    /// writer (the loop thread, in the fade-tick callback) and one reader (the same thread, on the
+    /// next tick). That is not shared state, so it needs no lock — and LIFECYCLE-1 forbids one.
+    /// It spells none of the interior-mutability constructors `tests/daemon_lifecycle.rs` counts.
+    pub offset_checked_utc: Option<DateTime<Utc>>,
     /// How many times the shutdown path actually destroyed a manager. Observable so LIFECYCLE-4's
     /// "destroy the manager" can be asserted as a COUNT rather than as an exit code — an
     /// exit-code-only assertion passes a shutdown that returns 0 without resetting.
@@ -465,6 +491,10 @@ impl AppState {
             // measure the first fix against — and "no reference point" is exactly why the first fix
             // always goes through.
             location_last: None,
+            // 🔴 11-02 / CORE-12(c): no recheck has run yet, so the FIRST fade tick is due — the
+            // offset the process started with is re-read against the filesystem within one tick of
+            // the loop starting, not trusted for the process lifetime.
+            offset_checked_utc: None,
             // ⚠️ APPENDED, not interleaved, so this diff reads against the field
             // order above without anyone having to re-derive it.
             override_state: Override::None,
@@ -1824,6 +1854,61 @@ pub fn post_resume_if_skewed(
     sender.send(CoreMsg::Resumed { observed: sample }).is_ok()
 }
 
+/// 🔴 **11-02 / CORE-12(c): IS THE CIVIL OFFSET DUE FOR A RE-READ?**
+///
+/// `true` when there has never been a check, or when `now` is at least [`OFFSET_RECHECK_PERIOD`]
+/// past `last`. Pure — the clock is a parameter, exactly like [`resume_skew`]'s — so the cadence is
+/// testable without a loop.
+///
+/// ⚠️ **THE `expect` IS THE CONSTANT'S OWN PROOF.** `Duration::from_std` can only fail past
+/// chrono's ~290,000-year range; degrading to `0` on that failure would turn "never due" into
+/// "always due" and re-read the filesystem every 50 ms tick. The conversion of the shipped 3600 s
+/// constant cannot fail, so it is named here rather than smoothed over.
+pub fn offset_recheck_due(last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    match last {
+        None => true,
+        Some(prev) => {
+            now - prev
+                >= Duration::from_std(OFFSET_RECHECK_PERIOD)
+                    .expect("3600 s is far inside chrono's representable range")
+        }
+    }
+}
+
+/// 🔴 **11-02 / CORE-12(c) + LIFECYCLE-7: THE `OffsetChanged` PRODUCER.**
+///
+/// Compares a freshly resolved offset against the engine's current one (`Snapshot::offset`). When
+/// they differ, posts `CoreMsg::OffsetChanged` carrying a sample whose `offset` is the NEW value —
+/// the engine's `observe()` compares `TimeSample::offset`, so a message carrying the old offset
+/// would be a no-op dressed as a re-arm. Returns whether a message was posted.
+///
+/// ⚠️ **AN UNCHANGED OFFSET POSTS NOTHING, AND THAT IS THE NEGATIVE CONTROL.** The announced
+/// `Input::OffsetChanged` arm recomputes unconditionally, so an hourly message carrying the SAME
+/// offset would re-run the schedule's resolution every hour for no reason. The comparison here is
+/// what makes "a changed offset re-arms" a statement about the change.
+///
+/// ⚠️ **ONE CLOCK READ, THREADED.** The posted sample reuses `sample.utc_now` and
+/// `sample.monotonic_elapsed` and substitutes only the resolved offset, so the caller's single
+/// clock read stays single. The sender is a handle clone of the ONE channel taken at the production
+/// call site — never a second `calloop::channel::channel()` — and `send` takes `&self`, so nothing
+/// here clones again.
+pub fn post_offset_change_if_changed(
+    state: &AppState,
+    resolved: FixedOffset,
+    sender: &ChannelSender<CoreMsg>,
+    sample: TimeSample,
+) -> bool {
+    if state.engine.snapshot().offset == resolved {
+        return false;
+    }
+    let observed = TimeSample {
+        utc_now: sample.utc_now,
+        offset: resolved,
+        monotonic_elapsed: sample.monotonic_elapsed,
+    };
+    sender.send(CoreMsg::OffsetChanged { observed }).is_ok()
+}
+
 // ---------------------------------------------------------------------------
 // The signals — three sources, ONE mechanism
 // ---------------------------------------------------------------------------
@@ -2643,6 +2728,11 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // resume-shaped jump; a `ChannelSender` clone is a HANDLE clone, so this is never a second
     // `calloop::channel::channel()`.
     let resume_sender = _outward.clone();
+    // 🔴 11-02 / CORE-12(c): THE OFFSET RECHECK'S SENDER — the same ONE channel, taken at the same
+    // place. The fade-tick callback posts `CoreMsg::OffsetChanged` into it when the filesystem
+    // resolver answers a DIFFERENT offset than the engine holds; a `ChannelSender` clone is a HANDLE
+    // clone, so this is never a second `calloop::channel::channel()`.
+    let offset_sender = _outward.clone();
     let transition_handle = loop_handle.clone();
     let _fade_token: RegistrationToken =
         match loop_handle.insert_source(fade_source, move |_, _, state| {
@@ -2666,6 +2756,28 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
                 // channel source.
                 let _ =
                     apply_transition_timer(state, &transition_handle, &transition_sender, sample);
+            }
+            // 🔴 11-02 / CORE-12(c) + LIFECYCLE-7: THE RUNTIME OFFSET RECHECK.
+            //
+            // AFTER the tick and OUTSIDE the resume skip, because the recheck is about the CIVIL
+            // ZONE, not about this iteration's fade work: a resume across a DST boundary must both
+            // snap (the branch above) and re-arm (here), and the re-read is a few `readlink`s on the
+            // loop thread once per `OFFSET_RECHECK_PERIOD` — never a subprocess, and never once per
+            // tick.
+            //
+            // ⚠️ The `eprintln` is bounded by the period itself (at most once per hour, because the
+            // instant is stamped BEFORE the resolve), so it needs no latch.
+            if offset_recheck_due(state.offset_checked_utc, sample.utc_now) {
+                state.offset_checked_utc = Some(sample.utc_now);
+                match timezone::resolve_local_offset(sample.utc_now) {
+                    Ok(resolved) => {
+                        post_offset_change_if_changed(state, resolved, &offset_sender, sample);
+                    }
+                    Err(e) => eprintln!(
+                        "meredian: could not re-read the timezone ({e}); keeping the last known \
+                         offset"
+                    ),
+                }
             }
             // `PingSource`'s `Ret` is `()`.
         }) {
