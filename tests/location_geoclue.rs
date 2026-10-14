@@ -876,6 +876,7 @@ fn the_gate_rejects_a_sixty_kilometre_fix_before_the_loop_sees_it() {
                     first_fix_timeout: FIRST_FIX_TIMEOUT,
                     log: &sink,
                     cache_path: &cache_path,
+                    watchdog_sleep: &|nap| std::thread::sleep(nap),
                 },
             )
         });
@@ -973,6 +974,7 @@ fn the_accepted_message_carries_the_fix_quality() {
                     first_fix_timeout: FIRST_FIX_TIMEOUT,
                     log: &sink,
                     cache_path: &cache_path,
+                    watchdog_sleep: &|nap| std::thread::sleep(nap),
                 },
             )
         });
@@ -1317,6 +1319,7 @@ fn an_authorising_retry_clears_the_warned_flag() {
                     first_fix_timeout: StdDuration::from_millis(400),
                     log: &sink,
                     cache_path: &cache_path,
+                    watchdog_sleep: &|nap| std::thread::sleep(nap),
                 },
             )
         });
@@ -1405,4 +1408,181 @@ fn an_authorising_retry_clears_the_warned_flag() {
             )
         ),
     }
+}
+
+/// 🔴 **THE WATCHDOG MUST NAP AFTER THE FIRST FIX, NOT SPIN PAST THE DEADLINE.**
+///
+/// This is the tombstone for a live, field-measured bug: a running daemon burned 86–100 % of one
+/// CPU core starting EXACTLY 60 s after launch (== [`FIRST_FIX_TIMEOUT`]), silently — no journal
+/// line, no reconnect, a healthy location thread with a real cached fix, and a burner visible only
+/// in `ps -L` as `meredian-geoclue`. The mechanism is that the watchdog's nap was
+/// `(deadline - now).min(WATCHDOG_POLL_NAP)`: `Instant` subtraction SATURATES (Rust 1.60+), so once
+/// the deadline passed the remainder was zero and `sleep(ZERO)` did not sleep. With `arrived == true`
+/// the timeout arm is suppressed and the connection is never closed, so the loop lived on — burning
+/// a core — for the whole life of a healthy connection. (`f526b6e` guarded a different spin: a zbus
+/// blocking signal iterator on a CLOSED connection. That guard is correct and stays; it cannot cover
+/// this one, because with a fix accepted the connection is never closed and the receiver stays
+/// parked, so `done` is never stored.)
+///
+/// The property is about the loop's SHAPE, not its output, so it can only be witnessed by reading
+/// the naps themselves — which is what [`ServeSeams::watchdog_sleep`] exists for. The test accepts a
+/// fix, waits out the deadline, then measures a fixed 200 ms window entirely past it and asserts
+/// that every nap in it was a REAL sleep (≥ 1 ms) and that there were only a FEW (≤ 20). The bug
+/// records zeros and would record tens of thousands of them.
+#[test]
+fn the_watchdog_naps_after_the_first_fix_instead_of_spinning_past_the_deadline() {
+    let Some(fx) = Fixture::start(
+        "the_watchdog_naps_after_the_first_fix_instead_of_spinning_past_the_deadline",
+        false,
+        Recipe::Fix(Fix {
+            lat: LATITUDE,
+            lon: LONGITUDE,
+            accuracy_m: GATE_GOOD_ACCURACY_M,
+            timestamp: TIMESTAMP,
+        }),
+    ) else {
+        return;
+    };
+    let fx = Arc::new(fx);
+    let (inward, rx) = calloop::channel::channel::<meredian::daemon::CoreMsg>();
+    let (stop_tx, stop_rx) = channel::<String>();
+    let log = AdvisoryLog::default();
+    let sink = log.sink();
+    let (_cache_dir, cache_path) = scratch_cache();
+
+    // ≈ FIRST_FIX_TIMEOUT, small enough that the deadline is reachable inside a test and large
+    // enough that the fixture's fix lands well before it.
+    let first_fix_timeout = StdDuration::from_millis(150);
+
+    // Every nap the watchdog actually took, in order. The seam both RECORDS and sleeps for real, so
+    // the loop's real cadence is measured rather than simulated.
+    let naps: Arc<std::sync::Mutex<Vec<StdDuration>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = Arc::clone(&naps);
+    let watchdog_sleep = move |nap: StdDuration| {
+        record.lock().expect("unpoisoned").push(nap);
+        std::thread::sleep(nap);
+    };
+
+    // 🔴 **A DETACHED WORKER, NOT `std::thread::scope`, AND THE MUTATION IS WHY.** Every assertion
+    // below runs while the loop is still live, so a failed one must FAIL rather than hang. With a
+    // scope, a panic before the stop would block on the implicit barrier — the watchdog is still
+    // looping and `stop_tx` (a local of this function, not of the scope closure) is still alive, so
+    // `try_recv` never returns `Disconnected` — and under the very bug this test catches that
+    // barrier would spin forever. Detached, a panic unwinds THIS function's stack, dropping
+    // `stop_tx`, which the watchdog reads as `Disconnected` and returns on: the failure is clean and
+    // bounded. `done_rx` gives the completion signal an estimator-bounded wait instead of a join.
+    let (done_tx, done_rx) = channel::<ServeOutcome>();
+    let factory = {
+        let fx = Arc::clone(&fx);
+        move || Ok(fx.client())
+    };
+    let cache_path_owned = cache_path.clone();
+    let worker = std::thread::spawn(move || {
+        let outcome = serve_with(
+            inward,
+            offset(),
+            default_gate_config(),
+            stop_rx,
+            factory,
+            ServeSeams {
+                schedule: fast_schedule(),
+                first_fix_timeout,
+                log: &sink,
+                cache_path: &cache_path_owned,
+                watchdog_sleep: &watchdog_sleep,
+            },
+        );
+        let _ = done_tx.send(outcome);
+    });
+
+    // The fix is emitted only after `Start()`, and its ACCEPTANCE is observed on the loop's own
+    // channel — the state the whole witness is about. With nothing accepted the timeout arm is
+    // still live and the connection is torn down at the deadline, so a witness that measured that
+    // state would be measuring the wrong loop.
+    assert!(
+        wait_until(|| fx.starts() >= 1, gate_ceiling()),
+        "🔴 the settled sequence must reach `Start()` before the signal is emitted"
+    );
+    fx.emit(NO_FIX, LOCATION_PATH);
+    let accepted_at = std::time::Instant::now();
+    assert!(
+        wait_until(
+            || matches!(
+                rx.try_recv(),
+                Ok(meredian::daemon::CoreMsg::LocationAccepted { .. })
+            ),
+            gate_ceiling()
+        ),
+        "🔴 the served fix must be ACCEPTED and posted inward — the deadline is only stood down \
+         once a fix has landed"
+    );
+
+    // 🔴 WAIT ON THE DEADLINE, NOT ON A NAP COUNT. The watchdog's deadline is
+    // `attempt_start + first_fix_timeout`, and the attempt started at or before `accepted_at`, so
+    // `accepted_at + first_fix_timeout` is at or past the real deadline. A fixed margin past that is
+    // unambiguously beyond it, and asserting on the clock this way is what makes the rate bound
+    // below a statement about the post-deadline window rather than an artefact of scheduling.
+    let margin = StdDuration::from_millis(100);
+    assert!(
+        wait_until(
+            || std::time::Instant::now() >= accepted_at + first_fix_timeout + margin,
+            gate_ceiling()
+        ),
+        "🔴 the test must be able to WAIT OUT the first-fix deadline; a clock that never reached it \
+         would leave every assertion below vacuous"
+    );
+
+    // ── THE MEASUREMENT WINDOW: a fixed 200 ms entirely past the deadline. ──
+    let mark = naps.lock().expect("unpoisoned").len();
+    let window = StdDuration::from_millis(200);
+    std::thread::sleep(window);
+    let recorded = naps.lock().expect("unpoisoned")[mark..].to_vec();
+
+    // A bounded sample, so the failure message can never become a megabytes-long dump of the
+    // spin's own output.
+    let sample = &recorded[..recorded.len().min(8)];
+    assert!(
+        !recorded.is_empty(),
+        "🔴 the watchdog napped {} times in {window:?}; a live loop must nap at LEAST once. Zero \
+         naps means the loop either exited or slept OFF the seam — and `serve_with` taking the seam \
+         on both sides is what makes the sleeping loop observable at all.",
+        recorded.len()
+    );
+    for nap in &recorded {
+        assert!(
+            *nap >= StdDuration::from_millis(1),
+            "🔴 THE BUG: a recorded nap of {nap:?} is `sleep(0)`, which does not sleep. Past the \
+             deadline `(deadline - now)` saturates to zero, so the pre-fix watchdog spun at 100 % of \
+             a core for the connection's whole life. Every nap in this window must be a REAL sleep \
+             (≥ 1 ms); {} naps were recorded, the first few: {:?}",
+            recorded.len(),
+            sample
+        );
+    }
+    // The post-fix nap is `WATCHDOG_IDLE_NAP` = 50 ms, so a 200 ms window holds ≈ 4 naps.
+    assert!(
+        recorded.len() <= 20,
+        "🔴 THE SPIN: {} naps in {window:?} is a busy loop, not a nap. With the real 50 ms post-fix \
+         nap this window holds ≈ 4; at the 1–5 ms poll cadence it would hold 40–200; the bug's \
+         zero-length nap holds tens of thousands. The first few: {:?}",
+        recorded.len(),
+        sample
+    );
+
+    // ── And the witness terminates: a real stop is still translated, which is the watchdog's only
+    // remaining duty once the deadline is moot. ──
+    let _ = stop_tx.send(String::new());
+    let ceiling = gate_ceiling();
+    match done_rx.recv_timeout(ceiling) {
+        Ok(ServeOutcome::Stopped(_)) => {}
+        Ok(other) => panic!(
+            "🔴 after the first accepted fix the watchdog still translates a real stop, so the \
+             outcome is `Stopped`; got {other:?}"
+        ),
+        Err(_) => panic!(
+            "🔴 the thread did not return within {ceiling:?} of a real stop — the watchdog must \
+             still translate it for the connection's whole life"
+        ),
+    }
+    worker.join().expect("the worker returns");
 }

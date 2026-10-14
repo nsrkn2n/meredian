@@ -760,6 +760,7 @@ pub fn serve_in_background(
                 first_fix_timeout,
                 log: &sink,
                 cache_path: &cache_path,
+                watchdog_sleep: &|nap| std::thread::sleep(nap),
             },
         );
         let _ = done_tx.send(outcome);

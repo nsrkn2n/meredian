@@ -725,6 +725,26 @@ pub const PUMP_POLL: StdDuration = StdDuration::from_millis(50);
 /// "wait forever".
 pub const FIRST_FIX_TIMEOUT: StdDuration = StdDuration::from_secs(60);
 
+/// 🔴 **THE WATCHDOG'S IN-WINDOW POLL CEILING — the cadence BEFORE the first fix, and unchanged.**
+///
+/// While the first-fix window is still open the watchdog must notice a stop promptly, and it cannot
+/// wait on the stop channel directly because it also has to watch the clock. So it naps for the
+/// smaller of what remains of the window and this ceiling, waking at least this often to re-check
+/// the stop channel and the deadline. Five milliseconds is small enough that a stop is translated
+/// almost immediately and large enough that the poll is not itself a spin.
+pub const WATCHDOG_POLL_NAP: StdDuration = StdDuration::from_millis(5);
+
+/// 🔴 **THE WATCHDOG'S POST-FIX NAP — once a fix has landed the deadline is MOOT, not merely missed.**
+///
+/// After the first ACCEPTED fix the timeout arm is suppressed for the connection's life (see
+/// [`FIRST_FIX_TIMEOUT`]: later silence is not a failure), so the watchdog has exactly one duty
+/// left — translating a real stop into the attempt's channel. Nothing about that duty is
+/// deadline-shaped, so it naps at [`PUMP_POLL`]'s cadence rather than the in-window 5 ms. The point
+/// is that it MUST be a real, non-zero nap: the bug this replaces computed `(deadline - now)`,
+/// which saturates to zero once the deadline passes, and `sleep(ZERO)` does not sleep — so the
+/// "stood down" watchdog spun at 100 % of a core for the whole life of a healthy connection.
+pub const WATCHDOG_IDLE_NAP: StdDuration = StdDuration::from_millis(50);
+
 /// 🔴 **LOCATION-5's BACKOFF SCHEDULE, AS DATA RATHER THAN AS CONTROL FLOW.**
 ///
 /// The requirement names it — "5 s → 30 min, exponentially" — and the two numbers live here once
@@ -944,7 +964,8 @@ fn park(stop_rx: &Receiver<String>) {
 mod geoclue {
     use super::{
         BackoffSchedule, FIRST_FIX_TIMEOUT, Fix, Gate, GateVerdict, PATH_QUEUE_CAPACITY, PUMP_POLL,
-        PumpReport, accept_and_cache, geoclue_bus_address, offer_path, pump,
+        PumpReport, WATCHDOG_IDLE_NAP, WATCHDOG_POLL_NAP, accept_and_cache, geoclue_bus_address,
+        offer_path, pump,
     };
     use crate::daemon::CoreMsg;
     use calloop::channel::Sender as ChannelSender;
@@ -953,7 +974,7 @@ mod geoclue {
     use std::sync::mpsc::{
         Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
     };
-    use std::time::Duration as StdDuration;
+    use std::time::{Duration as StdDuration, Instant};
     use zbus::blocking::Connection;
     use zbus::names::InterfaceName;
     use zbus::proxy;
@@ -1372,6 +1393,7 @@ mod geoclue {
                 first_fix_timeout: FIRST_FIX_TIMEOUT,
                 log: &advisory_line,
                 cache_path: &cache_path,
+                watchdog_sleep: &|nap| std::thread::sleep(nap),
             },
         ) {
             // 05-01's behaviour on the advisory paths: the advisory itself already said why, and a
@@ -1473,6 +1495,19 @@ mod geoclue {
         /// geoclue is fine. A seam that only the new tests need is not the reason to add it; the
         /// reason is that the old ones should never have been able to reach the file.
         pub cache_path: &'a std::path::Path,
+        /// 🔴 **THE WATCHDOG'S NAP, AND IT IS A SEAM BECAUSE THE BUG IT HOLDS FIXED IS *THE LOOP NOT
+        /// SLEEPING AT ALL*.**
+        ///
+        /// The failure this seam makes observable is not "the watchdog slept too long" or "too
+        /// briefly" in the ordinary sense — it is that past the deadline the loop's nap computed to
+        /// zero and `sleep(ZERO)` returned instantly, turning a thread that should wake twice a
+        /// second into a silent 100 %-of-a-core spin whose every symptom is invisible: no log line,
+        /// no reconnect, a healthy location thread, and a burner visible only in `ps -L`. A test that
+        /// wants to falsify that has to be able to READ the naps the loop actually took, which is
+        /// exactly what this records.
+        ///
+        /// The production sink is `&|nap| std::thread::sleep(nap)`.
+        pub watchdog_sleep: &'a (dyn Fn(StdDuration) + Sync),
     }
 
     /// 🔴 **ONE THREAD'S LIFE, ADDED UP.** The pump's counts, plus the attempt loop's own
@@ -1527,6 +1562,7 @@ mod geoclue {
             first_fix_timeout,
             log,
             cache_path,
+            watchdog_sleep,
         } = seams;
         // 🔴 LOCATION-4's gate, owned for the THREAD'S LIFE — not per attempt. Its `last` reference
         // and ordering watermark survive a reconnect, which is the whole point: a re-acquired
@@ -1709,11 +1745,17 @@ mod geoclue {
                                 return (WatchdogVerdict::StandDown, stop_rx);
                             }
                             let now = std::time::Instant::now();
-                            if !watchdog_arrived.load(Ordering::SeqCst) && now >= deadline {
+                            // 🔴 LOADED ONCE, AND BOTH READERS USE THE SAME SAMPLE. Reading the
+                            // atomic twice would let the timeout arm and the nap disagree about
+                            // which side of "the first fix landed" this iteration is on — a fix
+                            // landing between the two loads would have the nap take the in-window
+                            // branch for a deadline that has already been stood down.
+                            let arrived_now = watchdog_arrived.load(Ordering::SeqCst);
+                            if !arrived_now && now >= deadline {
                                 let _ = watchdog_closer.close();
                                 return (WatchdogVerdict::TimedOut, stop_rx);
                             }
-                            std::thread::sleep((deadline - now).min(StdDuration::from_millis(5)));
+                            watchdog_sleep(watchdog_nap(deadline, now, arrived_now));
                         }
                     });
 
@@ -1852,6 +1894,34 @@ mod geoclue {
                 });
             }
         }
+    }
+
+    /// 🔴 **HOW LONG THE WATCHDOG NAPS — AND THE INVARIANT IS THAT IT IS *NEVER* ZERO.**
+    ///
+    /// `sleep(ZERO)` does not sleep: it returns immediately, so a zero-length nap turns a polling
+    /// loop into a busy loop that burns a whole core silently. That is not a hypothetical — it was
+    /// a live daemon burning 86–100 % of a core from `t + FIRST_FIX_TIMEOUT` for as long as the
+    /// connection lived, and the arithmetic that produced the zero is the exact expression below.
+    ///
+    /// `Instant` subtraction has SATURATED since Rust 1.60 rather than panicking, so once the
+    /// deadline is in the past `(deadline - now)` — spelled here as the explicit
+    /// [`Instant::saturating_duration_since`] — is zero, and `min(WATCHDOG_POLL_NAP)` leaves it
+    /// zero. The `.clamp` floor is therefore the fix, not a nicety: it guarantees a floor of 1 ms
+    /// in the in-window branch, and the `arrived` branch returns a constant
+    /// [`WATCHDOG_IDLE_NAP`] that is non-zero by construction.
+    ///
+    /// The two branches are the two states the watchdog can be in, and they nap for different
+    /// reasons: past the first accepted fix the deadline is MOOT (the timeout arm is suppressed),
+    /// so the loop naps at the pump's cadence with stop-translation as its only duty; before it,
+    /// the loop naps up to [`WATCHDOG_POLL_NAP`] so it can still catch the deadline and a stop
+    /// promptly.
+    fn watchdog_nap(deadline: Instant, now: Instant, arrived: bool) -> StdDuration {
+        if arrived {
+            return WATCHDOG_IDLE_NAP;
+        }
+        deadline
+            .saturating_duration_since(now)
+            .clamp(StdDuration::from_millis(1), WATCHDOG_POLL_NAP)
     }
 
     /// The thread's return value, chosen by whether a pump ever RAN. A thread whose acquisition
@@ -2101,6 +2171,82 @@ mod geoclue {
     /// assembled by [`report_failure`], which is also where warn-once lives.
     fn advisory_line(detail: &str) {
         eprintln!("meredian: {detail}; the schedule and the fade are unaffected");
+    }
+
+    // ---------------------------------------------------------------------------
+    // The watchdog's nap — the invariant that `sleep(0)` is not a sleep
+    // ---------------------------------------------------------------------------
+    #[cfg(test)]
+    mod tests {
+        use super::{WATCHDOG_IDLE_NAP, WATCHDOG_POLL_NAP, watchdog_nap};
+        use std::time::{Duration as StdDuration, Instant};
+
+        /// 🔴 **THE INVARIANT IS "NEVER ZERO", AND IT HOLDS ON BOTH SIDES OF THE DEADLINE.**
+        ///
+        /// The pre-fix expression was `(deadline - now).min(WATCHDOG_POLL_NAP)`, and `Instant`
+        /// subtraction SATURATES (since 1.60) rather than panicking — so `now` at or past the
+        /// deadline produced a zero-length nap, and `sleep(ZERO)` returned immediately. This walks
+        /// `now` from far before the deadline to far past it, with the first fix both absent and
+        /// present, and asserts the one property every case must hold: the nap is a real sleep.
+        #[test]
+        fn the_watchdog_nap_is_never_zero_on_either_side_of_the_deadline() {
+            let deadline = Instant::now() + StdDuration::from_secs(60);
+            let cases = [
+                ("far before", deadline - StdDuration::from_secs(30)),
+                ("1 ms before", deadline - StdDuration::from_millis(1)),
+                ("exactly at", deadline),
+                ("far past", deadline + StdDuration::from_secs(30)),
+            ];
+            for (name, now) in cases {
+                for arrived in [true, false] {
+                    let nap = watchdog_nap(deadline, now, arrived);
+                    assert!(
+                        nap >= StdDuration::from_millis(1),
+                        "🔴 a {name} deadline with arrived == {arrived} napped {nap:?}; a \
+                         zero-length nap is `sleep(0)`, which does not sleep — it is the busy loop \
+                         this helper exists to forbid"
+                    );
+                }
+            }
+        }
+
+        /// The post-fix branch is a CONSTANT, not a clamped remainder: once a fix has landed the
+        /// deadline is moot, so the nap must not vary with it — and must be the pump's cadence,
+        /// since translating a stop is the watchdog's only remaining duty.
+        #[test]
+        fn an_arrived_watchdog_naps_at_the_idle_cadence_whatever_the_clock_says() {
+            let deadline = Instant::now() + StdDuration::from_secs(60);
+            for now in [
+                deadline - StdDuration::from_secs(30),
+                deadline,
+                deadline + StdDuration::from_secs(30),
+            ] {
+                assert_eq!(
+                    watchdog_nap(deadline, now, true),
+                    WATCHDOG_IDLE_NAP,
+                    "🔴 with a fix accepted the deadline cannot matter — the nap is a constant"
+                );
+            }
+        }
+
+        /// And in the window, the nap never EXCEEDS the poll ceiling: the deadline is still live,
+        /// so the watchdog must come back at least every `WATCHDOG_POLL_NAP` to catch it.
+        #[test]
+        fn an_in_window_watchdog_nap_never_exceeds_the_poll_ceiling() {
+            let deadline = Instant::now() + StdDuration::from_secs(60);
+            for now in [
+                deadline - StdDuration::from_secs(30),
+                deadline - StdDuration::from_millis(1),
+                deadline,
+                deadline + StdDuration::from_secs(30),
+            ] {
+                assert!(
+                    watchdog_nap(deadline, now, false) <= WATCHDOG_POLL_NAP,
+                    "🔴 the in-window ceil is WATCHDOG_POLL_NAP: a longer nap would let the \
+                     deadline pass unnoticed"
+                );
+            }
+        }
     }
 }
 #[cfg(feature = "dbus")]
