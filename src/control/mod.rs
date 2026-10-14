@@ -136,6 +136,12 @@ pub const SIGNAL_NAME: &str = "StateChanged";
 // `src/lib.rs` is untouched: `pub mod core;` already precedes `pub mod control;`.
 pub use crate::core::engine::Override;
 
+/// The engine's derived fade state, re-exported nowhere and used only to carry the `fade` status
+/// key's value out of the loop ([`ControlDispatch::status_times`]) and into its wire spelling
+/// ([`FadeState::as_str`], called by `dbus_iface::status`). `src/core/` declares it;
+/// `control` reaches IN for it exactly as it does for [`Override`], never the other way round.
+use crate::core::fade::FadeState;
+
 /// A state CHANGING request. `Status` is deliberately absent: a read is not a transition, and putting
 /// it in this type would invite a test that "transitions" to something on a read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,13 +204,15 @@ pub fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override {
     }
 }
 
-/// The exact key set `Status()` emits, so a test asserts the SET rather than eight separate greps.
+/// The exact key set `Status()` emits, so a test asserts the SET rather than nine separate greps.
 ///
-/// ## 🔴 `04-CONTEXT.md` FIXED FIVE NAMES. `07-CONTEXT.md` DELIBERATELY EXTENDED THE SET TO EIGHT.
+/// ## 🔴 `04-CONTEXT.md` FIXED FIVE NAMES. `07-CONTEXT.md` DELIBERATELY EXTENDED THE SET TO EIGHT,
+/// AND THE ENGINE'S FADE DIRECTION IS THE RECORDED NINTH.
 ///
 /// **RECORDED, NOT DELETED — and the reason this paragraph still exists is that the NEXT addition
 /// has to be recorded too.** The sentence this replaced read: *"A sixth key is a silent interface
-/// change."* That sentence was true when it was written and this phase is the recorded exception:
+/// change."* That sentence was true when it was written and each extension since is the recorded
+/// exception:
 ///
 /// - **07-03 / RESILIENCE-4 + RESILIENCE-5** appends `desired`, `applied` and `verified` — the
 ///   three HONEST-STATUS strings. They are appended AFTER the original five, never interleaved:
@@ -215,14 +223,22 @@ pub fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override {
 ///   `applied, not verifiable (…)` literal family, not a boolean: P-5 requires the status surface
 ///   to SAY that read-back is impossible, and a boolean can only say true or false — one of which
 ///   is the bare success this phase exists to forbid.
-/// - **What is still forbidden is an UNRECORDED key.** A ninth key added without a `07-CONTEXT.md`
-///   entry of this shape is the silent interface change this constant was built to make visible,
-///   and `tests/control_interface.rs` asserts the whole set — count AND names — so the addition
-///   cannot land quietly. The three new names travel together: the daemon producer
-///   (`CoreMsg::StatusExtras`), the D-Bus reply (`dbus_iface::status`) and the client renderer
-///   (`control::client::render_status_json`) all move in one task, because `status_json` rejects a
-///   reply missing ANY entry of this array.
-pub const STATUS_KEYS: [&str; 8] = [
+/// - **`fade` IS THE RECORDED NINTH, APPENDED AFTER `verified` AT POSITION 9.** Its values are the
+///   four strings `"idle" | "fading-in" | "night" | "fading-out"`, mapped from the engine's own
+///   derived [`FadeState`] by [`FadeState::as_str`]. **Why it exists:** `t` and `transitioning`
+///   say HOW FAR a ramp has run but never WHICH WAY it is running, so a consumer — the Noctalia
+///   plugin, any UI — could not tell an honest "warming" from an honest "cooling"; the engine has
+///   always computed that direction (`Snapshot::fade`) and the daemon fetched it for `status` and
+///   DROPPED it. Publishing it is the whole change: `ControlDispatch::status_times` carries the
+///   state out of the loop, `dbus_iface::status` maps it with `as_str`, and
+///   `control::client::render_status_json` emits it as the last field.
+/// - **What is still forbidden is an UNRECORDED key.** A TENTH key added without a `07-CONTEXT.md`
+///   (or later-phase) entry of this shape is the silent interface change this constant was built
+///   to make visible, and `tests/control_interface.rs` asserts the whole set — count AND names — so
+///   the addition cannot land quietly. Each new name travels with its producer, the D-Bus reply
+///   (`dbus_iface::status`) and the client renderer (`control::client::render_status_json`) in one
+///   task, because `status_json` rejects a reply missing ANY entry of this array.
+pub const STATUS_KEYS: [&str; 9] = [
     "enabled",
     "override",
     "t",
@@ -231,6 +247,7 @@ pub const STATUS_KEYS: [&str; 8] = [
     "desired",
     "applied",
     "verified",
+    "fade",
 ];
 
 /// What `Status()` reports.
@@ -277,11 +294,20 @@ pub struct StatusReport {
     /// success and a `true` here would be exactly that. No value this field can hold is a bare
     /// success word.
     pub verified: String,
+    /// 🔴 **THE ENGINE'S DERIVED FADE DIRECTION — THE RECORDED NINTH KEY.**
+    ///
+    /// The D-Bus reply spells it through [`FadeState::as_str`] —
+    /// `"idle" | "fading-in" | "night" | "fading-out"` — and a client needs it because `t` and
+    /// `transitioning` say only how far a ramp has run. Mid-ramp, `t` alone cannot distinguish an
+    /// honest "warming" from an honest "cooling", and a UI that guessed one would be describing a
+    /// direction it was never told. It is derived (`Snapshot::fade`), never stored, so it cannot
+    /// disagree with the ramp it describes.
+    pub fade: FadeState,
 }
 
 impl StatusReport {
-    /// The eight documented keys, in `STATUS_KEYS` order, so a serialiser cannot invent one.
-    pub fn keys(&self) -> [&'static str; 8] {
+    /// The nine documented keys, in `STATUS_KEYS` order, so a serialiser cannot invent one.
+    pub fn keys(&self) -> [&'static str; 9] {
         STATUS_KEYS
     }
 }
@@ -335,8 +361,8 @@ pub trait ControlDispatch: Send + Sync + 'static {
         (unknown(), unknown(), unknown())
     }
 
-    /// 🔴 **CONTROL-2's LIVE TRANSITION NUMBERS: `(t, transitioning, next_transition)` — READ
-    /// FROM THE LOOP, NEVER FABRICATED.**
+    /// 🔴 **CONTROL-2's LIVE TRANSITION NUMBERS PLUS THE FADE DIRECTION:
+    /// `(t, transitioning, next_transition, fade)` — READ FROM THE LOOP, NEVER FABRICATED.**
     ///
     /// `t` is `Snapshot::progress` — the RAW ramp parameter, transition-local (`0.0` at fade
     /// start, `1.0` at completion), never curve-applied and never "how much tint is applied" (the
@@ -345,19 +371,30 @@ pub trait ControlDispatch: Send + Sync + 'static {
     /// schedule's armed deadline, or `None` when it will not fire one — which is exactly what
     /// [`Override::Disabled`] means.
     ///
+    /// 🔴 **`fade` IS THE RECORDED NINTH TUPLE MEMBER, AND IT COMES OUT OF THE SAME `Snapshot`
+    /// READ.** `t` and `transitioning` say how far the ramp has run but never WHICH WAY — mid-fade
+    /// both a warming and a cooling screen read `0 < t < 1, transitioning = true`. The engine has
+    /// always derived the direction (`Snapshot::fade`); until now the daemon fetched this snapshot
+    /// for `t`/`transitioning` and dropped the direction on the floor, so no consumer could show
+    /// it. It travels TYPED — `dbus_iface::status` spells it with [`FadeState::as_str`] — and one
+    /// round trip serves all four values, so the key costs the loop nothing.
+    ///
     /// ⚠️ **THE DEFAULT IS THE ANSWER FOR "CANNOT ANSWER", NOT A PLACEHOLDER** — the same posture
     /// [`ControlDispatch::status_extras`] takes: a dispatcher with no loop to ask genuinely has no
-    /// transition to report, and `(0.0, false, None)` is the honest reading. An implementation
-    /// that CAN ask overrides this with a real round trip (`daemon::ControlPlane` does, over
-    /// `CoreMsg::Snapshot`). A fabricated number here would be the `status --json` surface lying
-    /// about the fade — the defect audit F5 recorded.
+    /// transition to report, and `(0.0, false, None, FadeState::Idle)` is the honest reading.
+    /// `Idle` is the REST state consistent with `t = 0.0, transitioning = false` and the same
+    /// "honest zeros" posture those two already take; it claims only that nothing is in flight,
+    /// exactly as they do. An implementation that CAN ask overrides this with a real round trip
+    /// (`daemon::ControlPlane` does, over `CoreMsg::Snapshot`). A fabricated number here would be
+    /// the `status --json` surface lying about the fade — the defect audit F5 recorded.
     ///
     /// 🔴 **AUDIT F5'S HISTORY, RECORDED RATHER THAN DELETED:** until 10-03 the three values were
     /// hardcoded constants inside `dbus_iface`'s `status()` while the daemon computed two of them
     /// and the control layer discarded them — so a screen mid-fade read `t = 0.0`. The constants
-    /// are gone; this method is the read that replaced them.
-    fn status_times(&self) -> (f64, bool, Option<chrono::DateTime<chrono::Utc>>) {
-        (0.0, false, None)
+    /// are gone; this method is the read that replaced them, and the ninth key extended it rather
+    /// than growing a second round trip.
+    fn status_times(&self) -> (f64, bool, Option<chrono::DateTime<chrono::Utc>>, FadeState) {
+        (0.0, false, None, FadeState::Idle)
     }
 }
 
@@ -600,12 +637,13 @@ pub mod dbus_iface {
         }
 
         /// ⚠️ `Status` is a READ. It posts nothing to the loop, so it cannot be observed as a state
-        /// change and cannot itself change state. The three `t`/`transitioning`/`next_transition`
-        /// values are READ FROM THE LOOP through `status_times()` — a bounded round trip to the
-        /// engine's `Snapshot`, the same shape `status_extras()` takes. Until 10-03 they were
-        /// hardcoded constants here (`0.0`, `false`, a NULL optional) while the daemon computed
-        /// two of them and this layer discarded them (audit F5); the constants' history is kept
-        /// in `ControlDispatch::status_times`'s doc rather than deleted.
+        /// change and cannot itself change state. The `t`/`transitioning`/`next_transition` values —
+        /// and now the ninth key, `fade` — are READ FROM THE LOOP through `status_times()`: a
+        /// bounded round trip to the engine's `Snapshot`, the same shape `status_extras()` takes.
+        /// Until 10-03 the transition numbers were hardcoded constants here (`0.0`, `false`, a NULL
+        /// optional) while the daemon computed two of them and this layer discarded them (audit F5);
+        /// the constants' history is kept in `ControlDispatch::status_times`'s doc rather than
+        /// deleted, and the ninth key rides the read that replaced them.
         ///
         /// 🔴 `next_transition` IS NULL UNDER `Override::Disabled`, even when the engine's
         /// snapshot still carries a deadline: the engine keeps the schedule it already resolved
@@ -614,13 +652,17 @@ pub mod dbus_iface {
         /// `None` "when the schedule will not fire one", "which is exactly what
         /// `Override::Disabled` means". The already-read `now` decides it; no second round trip.
         ///
-        /// 🔴 **RESILIENCE-4 / RESILIENCE-5: THE LAST THREE INSERTS ARE THE HONEST-STATUS HALF, AND
-        /// THEY ARE `D-Bus` STRINGS BECAUSE A BOOLEAN CANNOT SAY WHAT P-5 REQUIRES.** `desired` and
-        /// `applied` are the engine's target and the last reconciled frame, and they are allowed to
-        /// disagree — mid fade-out `desired` is already `neutral` while `applied` is still `warm`.
-        /// `verified` carries BACKEND-9's `applied, not verifiable (<reason>)` literal, so the
-        /// surface SAYS that read-back is impossible instead of returning a `true` that would be
-        /// indistinguishable from the success it is not.
+        /// 🔴 **RESILIENCE-4 / RESILIENCE-5: THE `desired`/`applied`/`verified` INSERT IS THE
+        /// HONEST-STATUS HALF, AND THEY ARE `D-Bus` STRINGS BECAUSE A BOOLEAN CANNOT SAY WHAT P-5
+        /// REQUIRES.** `desired` and `applied` are the engine's target and the last reconciled
+        /// frame, and they are allowed to disagree — mid fade-out `desired` is already `neutral`
+        /// while `applied` is still `warm`. `verified` carries BACKEND-9's `applied, not verifiable
+        /// (<reason>)` literal, so the surface SAYS that read-back is impossible instead of
+        /// returning a `true` that would be indistinguishable from the success it is not.
+        ///
+        /// 🔴 **THE RECORDED NINTH INSERTS IS `fade`** — the engine's derived direction, spelled by
+        /// [`FadeState::as_str`] as `"idle" | "fading-in" | "night" | "fading-out"`. It is what
+        /// `t`/`transitioning` cannot express: mid-ramp both directions read identically there.
         ///
         /// ⚠️ `status_extras()` is a bounded round trip to the loop, exactly like `current()`. It is
         /// still a READ: it posts nothing that changes state, and a loop that cannot answer yields
@@ -630,7 +672,7 @@ pub mod dbus_iface {
             let mut map = HashMap::new();
             map.insert("enabled".to_string(), OwnedValue::from(now.enabled()));
             map.insert("override".to_string(), OwnedValue::from(now.as_u()));
-            let (t, transitioning, next_transition) = self.dispatch.status_times();
+            let (t, transitioning, next_transition, fade) = self.dispatch.status_times();
             map.insert("t".to_string(), OwnedValue::from(t));
             map.insert("transitioning".to_string(), OwnedValue::from(transitioning));
             // `Option<T>` is NOT convertible into an `OwnedValue` (measured: the impl list is
@@ -670,6 +712,16 @@ pub mod dbus_iface {
             map.insert(
                 "verified".to_string(),
                 OwnedValue::from(Str::from(verified)),
+            );
+            // 🔴 THE RECORDED NINTH KEY — `fade`, APPENDED AFTER `verified`, never interleaved.
+            // It is the direction the `t`/`transitioning` pair cannot express (a warming and a
+            // cooling ramp read identically there), it comes out of the SAME `Snapshot` read
+            // above, and `FadeState::as_str` is the one spelling table for its four values. The
+            // wire type is `s` via `Str` for the same measured reason the three honest strings
+            // use it: `OwnedValue::from(String)` does not exist on this zvariant.
+            map.insert(
+                "fade".to_string(),
+                OwnedValue::from(Str::from(fade.as_str())),
             );
             Ok(map)
         }

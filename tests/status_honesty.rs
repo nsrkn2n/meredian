@@ -58,7 +58,8 @@ use meredian::backend::{
     AdapterError, BackendEvent, CtMarshal, CtmBackend, OutputInfo, ProbeResult, S24_8,
     SelectorQuality,
 };
-use meredian::core::engine::{Engine, Frame};
+use meredian::core::engine::{Engine, Frame, Input};
+use meredian::core::fade::FadeState;
 use meredian::core::mat3::{ColorDomain, Mat3};
 use meredian::core::{CoreConfig, CurveKind, FadeConfig, ScheduleConfig, ScheduleMode, TintConfig};
 use meredian::daemon::{self, AppState, CoreMsg, NOT_VERIFIABLE_REASON, StatusExtras};
@@ -227,7 +228,6 @@ fn state_targeting(kelvin: f64) -> AppState {
 /// 3. One tick past the fade's length, so the fade has RUN OUT and `current` is the warm matrix
 ///    rather than a frame at `t = 0`.
 fn settled_night_state() -> AppState {
-    use meredian::core::engine::Input;
     let mut state = state_targeting(3500.0);
     state.engine.handle(Input::Startup(sample(night_utc())));
     apply_verb(&mut state, meredian::control::Verb::On, night_utc());
@@ -949,6 +949,144 @@ fn orphan_sender() -> calloop::channel::Sender<CoreMsg> {
     tx
 }
 
+// ---------------------------------------------------------------------------
+// The ninth key — the engine's fade direction, derived and published
+// ---------------------------------------------------------------------------
+
+/// Ask the REAL `ControlPlane` for the fade word of a loop built from `build`: one loop thread, one
+/// round trip, no fabrication. Returns `(wire word, the engine's own derived state)`.
+///
+/// ⚠️ **`build` RUNS INSIDE THE THREAD, AND IT HAS TO.** `AppState` holds a `Box<dyn CtmBackend>`
+/// and is `!Send` (LIFECYCLE-1: it must never cross a thread boundary), so a fixture cannot be
+/// assembled on the test thread and moved in — `std::thread::spawn` would not compile. The builder
+/// is `Send` instead, which is why the fixtures below are closures rather than values, and the
+/// state's own `Snapshot::fade` is returned from the thread for the planted-positive half of each
+/// row (a `FadeState` is `Send`; the state is not).
+///
+/// The thread parks on the channel exactly as `run_code` does; `handle_core_msg` answers the
+/// `CoreMsg::Snapshot` read from the state it was handed; and the returned `FadeState` is mapped
+/// through [`FadeState::as_str`] — the SAME function `dbus_iface::status` uses to spell the wire
+/// value, so this can never disagree with what `status --json` would print.
+///
+/// ⚠️ **DROP THE PLANE BEFORE THE SENDER, OR THIS HANGS** — the same measured trap
+/// `the_loop_answers_status_extras_and_a_dead_loop_says_unknown` records: `ControlPlane` holds a
+/// `ChannelSender`, and the loop's `recv()` only sees a close when EVERY sender is gone.
+fn fade_word_from_loop(
+    build: impl FnOnce() -> AppState + Send + 'static,
+) -> (&'static str, FadeState) {
+    use calloop::channel as cchan;
+    use meredian::control::ControlDispatch;
+
+    let (tx, rx) = cchan::channel::<CoreMsg>();
+    let loop_thread = std::thread::spawn(move || {
+        let mut state = build();
+        while let Ok(msg) = rx.recv() {
+            daemon::handle_core_msg(&mut state, msg);
+        }
+        state.engine.snapshot().fade
+    });
+    let plane = daemon::ControlPlane::new(tx.clone(), offset());
+    let word = plane.status_times().3.as_str();
+    drop(plane);
+    drop(tx);
+    let engine_fade = loop_thread
+        .join()
+        .expect("the loop thread parked and was released");
+    (word, engine_fade)
+}
+
+/// 🔴 **THE NINTH KEY'S FOUR WORDS ARE DERIVED FROM THE LOOP'S OWN STATE — A VALUE-DERIVATION
+/// WITNESS FOR EVERY STATE.**
+///
+/// `fade` exists to answer the question `t`/`transitioning` cannot: mid-ramp, a warming and a
+/// cooling screen read IDENTICALLY there (`0 < t < 1`, `transitioning = true`), so a consumer that
+/// guessed a direction would be describing a fade it was never told about. The four fixtures walk
+/// the whole state machine — resting neutral, warming, resting warm, cooling — and each is asked
+/// through the REAL `ControlPlane` round trip, so a constant (or a `status_times` that dropped the
+/// fourth value for a favourite word) fails three of the four rows.
+///
+/// ⚠️ **EACH ROW HAS A PLANTED POSITIVE AND A PLANTED NEGATIVE.** The positive is the engine's own
+/// `Snapshot::fade` for the SAME state the word came from — asserted before the word, so a fixture
+/// that never reached the state it claims fails HERE rather than in a confusing equality below. The
+/// negative is the four-WAY distinctness check at the end: four different daemon states must
+/// publish four different words.
+///
+/// ⚠️ **THE ROWS ARE BUILT THROUGH PRODUCTION PATHS, NOT BY ASSIGNING A FADE STATE.** `idle` is
+/// `AppState::new`'s own seed; `fading-in` is a user `on` through `handle_core_msg` (the same
+/// message path as `meredian on`); `night` is that leg run to completion; `fading-out` is the
+/// user's `off` on the settled warm state. A fixture that wrote the state directly would be
+/// measuring its own assignment.
+#[test]
+fn the_status_fade_word_is_derived_from_the_loop_in_all_four_states() {
+    /// One row: the label, the builder for a live daemon state, and the `FadeState` that builder
+    /// must produce. `Box<dyn FnOnce...>` because each builder runs once inside the loop thread.
+    type Row = (
+        &'static str,
+        Box<dyn FnOnce() -> AppState + Send>,
+        FadeState,
+    );
+
+    let rows: Vec<Row> = vec![
+        // 1. RESTING NEUTRAL: a fresh daemon, nothing has ever moved the fade.
+        (
+            "resting neutral",
+            Box::new(|| state_targeting(3500.0)),
+            FadeState::Idle,
+        ),
+        // 2. MID WARM FADE: the user's `on` starts the tint leg, observed mid-flight (progress 0).
+        (
+            "mid warm fade",
+            Box::new(|| {
+                let mut state = state_targeting(3500.0);
+                state.engine.handle(Input::Startup(sample(night_utc())));
+                apply_verb(&mut state, meredian::control::Verb::On, night_utc());
+                state
+            }),
+            FadeState::FadingIn,
+        ),
+        // 3. RESTING WARM: the same drive the settled fixture uses, run to completion.
+        (
+            "resting warm",
+            Box::new(settled_night_state),
+            FadeState::Night,
+        ),
+        // 4. MID COOL FADE: the user's `off` on the settled warm state, before it arrives.
+        (
+            "mid cool fade",
+            Box::new(|| {
+                let mut state = settled_night_state();
+                apply_off(&mut state, settled_night_utc());
+                state
+            }),
+            FadeState::FadingOut,
+        ),
+    ];
+
+    let mut words = Vec::new();
+    for (label, build, expected_state) in rows {
+        let (word, engine_fade) = fade_word_from_loop(build);
+        assert_eq!(
+            engine_fade, expected_state,
+            "PLANTED POSITIVE for the {label} row: the loop's engine must really be in \
+             {expected_state:?} before the published word can mean anything"
+        );
+        assert_eq!(
+            word,
+            expected_state.as_str(),
+            "🔴 `fade` must be the loop's own derived direction for a {label} daemon; got {word:?}. \
+             A constant here would fail the other three rows"
+        );
+        words.push(word);
+    }
+    let unique: std::collections::BTreeSet<&str> = words.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        4,
+        "🔴 four different daemon states must publish four different words — a `status_times` \
+         returning one direction for everything would pass any single row; got {words:?}"
+    );
+}
+
 /// 🔴 THE MESSAGE IS A READ — IT POSTS NOTHING THAT CHANGES STATE AND READS NO CLOCK.
 ///
 /// `StatusExtras` is the second `CoreMsg` variant with no `TimeSample`, alongside `Shutdown`,
@@ -1203,7 +1341,7 @@ fn status_json_on_a_real_bus_reports_three_non_empty_honest_strings() {
     );
     let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
-    // ⚠️ ALL EIGHT KEYS, checked on the RAW LINE for the same reason `tests/control_client.rs`
+    // ⚠️ ALL NINE KEYS, checked on the RAW LINE for the same reason `tests/control_client.rs`
     // checks order there: re-parsing into a `serde_json::Value` sorts the keys on this build, so a
     // parsed check cannot see order at all.
     let mut previous = 0usize;
@@ -1219,6 +1357,16 @@ fn status_json_on_a_real_bus_reports_three_non_empty_honest_strings() {
         );
         previous = at;
     }
+
+    // 🔴 AND THE NINTH KEY'S VALUE IS THE HONEST ONE FOR *THIS* DAEMON: `serve_warm` settles the
+    // screen at the tint, so the fade has arrived and rests — `night`, not `idle` and not a
+    // `fading-*` word. The key-presence loop above would pass for any of the four; this pins which
+    // one the live document actually carries.
+    assert!(
+        line.contains("\"fade\":\"night\""),
+        "🔴 the warm, settled daemon behind this interface rests at the tint, so the ninth key must \
+         read `night`. Line was {line}"
+    );
 
     // 🔴 AND `jq` ITSELF, which is the gate's actual reader. Guarded rather than assumed, and the
     // guard is explicit rather than a silent skip.
@@ -1278,7 +1426,7 @@ fn status_json_on_a_real_bus_reports_three_non_empty_honest_strings() {
     } else {
         eprintln!(
             "PARTIAL status_json_on_a_real_bus_reports_three_non_empty_honest_strings: no `jq` on \
-             PATH, so the projection itself was not run; the eight raw keys WERE checked above."
+             PATH, so the projection itself was not run; the nine raw keys WERE checked above."
         );
     }
 }

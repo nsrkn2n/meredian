@@ -725,13 +725,16 @@ fn the_live_interface_exposes_exactly_four_methods() {
 // CONTROL-2's live transition numbers — audit F5's second half, end to end
 // ---------------------------------------------------------------------------
 
-/// 🔴 **`status --json` MID-FADE REPORTS THE LOOP'S LIVE VALUES, AND NULLS `next_transition`
-/// UNDER `Disabled` — THE ROADMAP PHASE-10 EXIT GATE'S SECOND HALF, AS A TEST.**
+/// 🔴 **`status --json` MID-FADE REPORTS THE LOOP'S LIVE VALUES, NULLS `next_transition` UNDER
+/// `Disabled`, AND CARRIES THE NINTH KEY'S DIRECTION — THE ROADMAP PHASE-10 EXIT GATE'S SECOND
+/// HALF, AS A TEST.**
 ///
 /// Audit F5 recorded that `t`/`transitioning`/`next_transition` were constants while the daemon
 /// computed two of them and the control layer discarded them. This is the end-to-end witness
 /// that they are now read: the REAL binary is run as a subprocess against a private bus, and the
-/// JSON document is parsed — daemon → D-Bus → CLI → JSON, no layer stood in for.
+/// JSON document is parsed — daemon → D-Bus → CLI → JSON, no layer stood in for. The ninth key
+/// (`fade`) is witnessed here too, and this file is the strongest place for it: the direction is
+/// read off the wire from the real `Status()` reply, not from a test stand-in.
 ///
 /// ⚠️ **`next_transition` IS AN RFC3339 STRING, NOT A NUMBER — measured, not assumed.** The
 /// renderer (`src/control/client.rs`) reads the wire `i64` and maps it through
@@ -783,6 +786,18 @@ fn status_json_mid_fade_reports_live_values() {
     chrono::DateTime::parse_from_rfc3339(next).unwrap_or_else(|e| {
         panic!("🔴 `next_transition` must be a parseable RFC3339 instant; got {next:?} ({e})")
     });
+
+    // 🔴 AND THE NINTH KEY, WHICH `t`/`transitioning` CANNOT REPLACE. The seeded loop fired the
+    // evening boundary, so 5 s in it is mid WARMING leg; `t = 5/1800` says how far, and only
+    // `fade` says which way. A consumer (the Noctalia plugin) reads this to show honest
+    // "warming" instead of guessing a direction from a ramp it cannot see.
+    assert_eq!(
+        parsed["fade"].as_str(),
+        Some("fading-in"),
+        "🔴 the loop holds a WARMING leg in flight, so the ninth key must read `fading-in` — its \
+         four spellings are `FadeState::as_str`'s. Got {:?}",
+        parsed["fade"]
+    );
 
     // ---- HALF 2: DISABLED. `toggle` from a clean state is the standing disable. ----
     let toggle = cli(&bus.address, &["toggle"]);
@@ -836,5 +851,12 @@ fn status_json_mid_fade_reports_live_values() {
         "🔴 measured: the disable RETARGETS the fade toward identity and re-anchors at the \
          SetEnabled instant, and no tick has advanced the loop since — so the honest raw ramp is \
          exactly 0.0. A fabricated nonzero here would report a fade nobody is driving"
+    );
+    assert_eq!(
+        parsed["fade"].as_str(),
+        Some("fading-out"),
+        "🔴 that retarget is a REAL direction change (the screen was warm, the target is now the \
+         identity), so the ninth key must name the COOLING leg the engine is on. Got {:?}",
+        parsed["fade"]
     );
 }

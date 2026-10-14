@@ -170,27 +170,31 @@ fn set_enabled_true_clears_any_ephemeral_override() {
     );
 }
 
-/// 🔴 THE STATUS KEY SET IS **EIGHT**, AND THE COUNT IS PART OF THE CONTRACT.
+/// 🔴 THE STATUS KEY SET IS **NINE**, AND THE COUNT IS PART OF THE CONTRACT.
 ///
-/// ## ⚠️ WHY THIS WAS FIVE AND IS NOW EIGHT — RECORDED, NOT DISCOVERED
+/// ## ⚠️ WHY THIS WAS FIVE, BECAME EIGHT, AND IS NOW NINE — RECORDED, NOT DISCOVERED
 ///
 /// The sentence this assertion replaced read *"a sixth key is a silent interface change"*, and it
 /// was TRUE when `04-CONTEXT.md` wrote it. `07-CONTEXT.md` (RESILIENCE-4 / RESILIENCE-5, plan
-/// 07-03) deliberately extends the set with `desired`, `applied` and `verified` — the three
-/// honest-status strings — and the comment above [`STATUS_KEYS`] now records that addition BY NAME.
+/// 07-03) deliberately extended the set with `desired`, `applied` and `verified` — the three
+/// honest-status strings. The NINTH, `fade` — the engine's derived fade direction — is recorded in
+/// the comment above [`STATUS_KEYS`] (`src/control/mod.rs`), which is the record this test holds
+/// the interface to.
 ///
-/// The rule that survived the change is the one this test enforces: the set is whole-set-equal to
-/// the documented names, so an **unrecorded** ninth key fails here instead of shipping. The message
-/// below says so in the same words the old one used, because the next reader is the one who has to
-/// record the next addition.
+/// The rule that survived every extension is the one this test enforces: the set is
+/// whole-set-equal to the documented names, so an **unrecorded** tenth key fails here instead of
+/// shipping. The message below says so in the same words the old one used, because the next
+/// reader is the one who has to record the next addition.
 #[test]
-fn status_key_set_is_exactly_the_eight_documented_keys() {
+fn status_key_set_is_exactly_the_nine_documented_keys() {
     assert_eq!(
         STATUS_KEYS.len(),
-        8,
+        9,
         "🔴 the status key count is itself part of the contract. 04-CONTEXT fixed five; 07-CONTEXT \
          recorded `desired`/`applied`/`verified` as the deliberate 5 -> 8 extension (RESILIENCE-4 + \
-         RESILIENCE-5). An UNRECORDED ninth key is a silent interface change."
+         RESILIENCE-5); the NINTH, `fade` (the engine's fade direction), is recorded in \
+         `src/control/mod.rs` above the constant. An UNRECORDED tenth key is a silent interface \
+         change."
     );
     let mut got = STATUS_KEYS.to_vec();
     got.sort_unstable();
@@ -205,18 +209,22 @@ fn status_key_set_is_exactly_the_eight_documented_keys() {
         "desired",
         "applied",
         "verified",
+        // The recorded NINTH — the engine's fade direction, four spellings from
+        // `FadeState::as_str`.
+        "fade",
     ];
     want.sort_unstable();
     assert_eq!(
         got, want,
-        "🔴 Status() must emit EXACTLY these eight keys — a ninth is a silent interface change"
+        "🔴 Status() must emit EXACTLY these nine keys — a tenth is a silent interface change"
     );
 
     // 🔴 ORDER IS THE CONTRACT TOO, and the whole-set comparison above cannot see it: `got` and
     // `want` are both sorted. `render_status_json` emits its fields in declaration order and the
     // ROADMAP gate reads `{desired, applied, verified}` by NAME from the rendered line, so an
     // interleaved append would silently move every downstream reader's field order. Asserted on the
-    // UNSORTED array so the first five positions are demonstrably untouched by the 07-03 extension.
+    // UNSORTED array so the first eight positions are demonstrably untouched by the ninth-key
+    // append.
     assert_eq!(
         STATUS_KEYS.to_vec(),
         vec![
@@ -230,8 +238,12 @@ fn status_key_set_is_exactly_the_eight_documented_keys() {
             "desired",
             "applied",
             "verified",
+            // The recorded ninth, APPENDED after the trio; the producer
+            // (`dbus_iface::status`) and the renderer append it in this same position.
+            "fade",
         ],
-        "🔴 STATUS_KEYS order IS the contract: 07-03 appended three keys, it did not interleave them"
+        "🔴 STATUS_KEYS order IS the contract: 07-03 appended three keys and the ninth-key change \
+         appended `fade`; neither interleaved"
     );
 }
 

@@ -2282,16 +2282,19 @@ impl control::ControlDispatch for ControlPlane {
         }
     }
 
-    /// 🔴 **CONTROL-2's LIVE TRANSITION NUMBERS, FROM THE ENGINE'S OWN `Snapshot`.**
+    /// 🔴 **CONTROL-2's LIVE TRANSITION NUMBERS AND THE FADE DIRECTION, FROM THE ENGINE'S OWN
+    /// `Snapshot`.**
     ///
     /// The shape is deliberately identical to [`ControlPlane::current`] and
     /// [`ControlPlane::status_extras`]: post ONE message, wait at most [`REPLY_TIMEOUT`], and on
     /// no answer say something true rather than something convenient. `CoreMsg::Snapshot` is
     /// already a pure READ (it mutates nothing and reads no clock), so `Status()` stays a read.
     ///
-    /// ⚠️ **`(0.0, false, None)` IS THE ANSWER FOR A LOOP THAT CANNOT ANSWER — NEVER A
-    /// FABRICATED NUMBER.** A vanished loop must not report a fade that is not happening; the
-    /// honest zeros are the same posture `status_extras`' `"unknown"` triple takes.
+    /// ⚠️ **`(0.0, false, None, FadeState::Idle)` IS THE ANSWER FOR A LOOP THAT CANNOT ANSWER —
+    /// NEVER A FABRICATED NUMBER.** A vanished loop must not report a fade that is not happening;
+    /// the honest zeros are the same posture `status_extras`' `"unknown"` triple takes, and
+    /// `Idle` is the rest state consistent with `t = 0.0, transitioning = false` — it claims only
+    /// that nothing is in flight.
     ///
     /// 🔴 `t` IS `Snapshot::progress` — the RAW ramp parameter, whose own doc says "never
     /// curve-applied" — and `transitioning` is `0.0 < t < 1.0`, i.e. literally mid-ramp. The
@@ -2301,24 +2304,37 @@ impl control::ControlDispatch for ControlPlane {
     /// `next_transition` is `Snapshot::schedule.armed_at_utc`, the schedule's own armed intent.
     /// (The D-Bus layer nulls it under `Override::Disabled`, where the engine SUPPRESSES the
     /// timer and a deadline that will not fire must not be reported as one.)
-    fn status_times(&self) -> (f64, bool, Option<DateTime<Utc>>) {
+    ///
+    /// 🔴 **THE FOURTH VALUE IS THE RECORDED NINTH KEY, AND IT COMES OUT OF THE SAME SNAPSHOT.**
+    /// `Snapshot::fade` is the engine's DERIVED direction (`Idle`/`FadingIn`/`Night`/`FadingOut`);
+    /// the read was always in hand here and the direction was dropped, which is the exact
+    /// "engine computes it, the surface discards it" shape audit F5 recorded for `t`. It is
+    /// returned TYPED and `control::dbus_iface::status` spells it with `FadeState::as_str`, so
+    /// the wire spelling lives in one place. One `CoreMsg::Snapshot` round trip serves all four
+    /// values — the ninth key costs the loop nothing.
+    fn status_times(&self) -> (f64, bool, Option<DateTime<Utc>>, FadeState) {
         let (tx, rx) = channel();
         if self.inward.send(CoreMsg::Snapshot { reply: tx }).is_err() {
             eprintln!(
                 "meredian: the control loop is gone; reporting the transition numbers as unknown"
             );
-            return (0.0, false, None);
+            return (0.0, false, None, FadeState::Idle);
         }
         match rx.recv_timeout(REPLY_TIMEOUT) {
             Ok(snapshot) => {
                 let t = snapshot.progress;
-                (t, t > 0.0 && t < 1.0, snapshot.schedule.armed_at_utc)
+                (
+                    t,
+                    t > 0.0 && t < 1.0,
+                    snapshot.schedule.armed_at_utc,
+                    snapshot.fade,
+                )
             }
             Err(_) => {
                 eprintln!(
                     "meredian: the control loop did not answer a status-times read within {REPLY_TIMEOUT:?}"
                 );
-                (0.0, false, None)
+                (0.0, false, None, FadeState::Idle)
             }
         }
     }

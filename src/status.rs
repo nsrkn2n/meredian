@@ -176,18 +176,20 @@ pub const NO_SURFACE: &str = "this compositor exposes no colour-control surface 
 /// `src/status.rs`'s own witness asserts on this constant rather than on a string duplicated into
 /// the test. Two copies of a disclaimer is how a disclaimer drifts.
 ///
-/// ⚠️ The count is a DIGIT ("all 8 keys") and not a word, and that is a load-bearing choice: the
-/// witness builds `format!("all {} keys", STATUS_KEYS.len())` and compares, so a NINTH key added
-/// to `Status()` without updating this sentence turns the claim into a lie and goes red. The
-/// spelled-out form would have made that invariant uncheckable.
+/// ⚠️ The count is a DIGIT ("all 9 keys") and not a word, and that is a load-bearing choice: the
+/// witness builds `format!("all {} keys", STATUS_KEYS.len())` and compares, so a key added to
+/// `Status()` without updating this sentence turns the claim into a lie and goes red. The
+/// spelled-out form would have made that invariant uncheckable. It has already forced one update:
+/// the ninth key (`fade`, the engine's fade direction) moved this from "all 8 keys" to "all 9".
 ///
 /// ⚠️ The names `desired`, `applied` and `verified` are the three 07-03 appended to
 /// [`crate::control::STATUS_KEYS`], spelled here in the report's own label grammar — one space
 /// after the colon, exactly like every other line — so a reader can find them in the `--json`
-/// output they are told to run.
+/// output they are told to run. The sentence is not a full key list; it names what a reader of
+/// THIS text form is missing.
 pub const DAEMON_NOT_CONTACTED_LINE: &str = "daemon: not contacted — this is a LOCAL summary of \
 the compositor, so the daemon's desired, applied and verified are not in it; `meredian status \
---json` reports all 8 keys\n";
+--json` reports all 9 keys\n";
 
 /// The continuation line's indent, so it aligns under `DAEMON_NOT_CONTACTED_LINE`'s value.
 pub const DAEMON_CONTACTED_INDENT: usize = 8;
@@ -1889,10 +1891,10 @@ mod tests {
             );
         }
         // The count must be TRUE, and that makes it a real assertion rather than decoration: the
-        // sentence promises "all eight keys" and 07-03 shipped exactly eight. A ninth key added
-        // without updating this line turns the claim into a lie, and only this catches it. ⚠️
-        // Assembled from the constant rather than spelled literally, so the test measures the
-        // interface and not a test author's memory of it.
+        // sentence promises "all nine keys" and STATUS_KEYS now ships exactly nine (the ninth is
+        // the engine's `fade` direction). A key added without updating this line turns the claim
+        // into a lie, and only this catches it. ⚠️ Assembled from the constant rather than spelled
+        // literally, so the test measures the interface and not a test author's memory of it.
         assert!(
             DAEMON_NOT_CONTACTED_LINE.contains(&format!("all {} keys", STATUS_KEYS.len())),
             "the line says `--json` reports all {} keys; STATUS_KEYS now has {} — the sentence must \

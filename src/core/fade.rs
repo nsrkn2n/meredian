@@ -62,6 +62,30 @@ pub enum FadeState {
     FadingOut,
 }
 
+impl FadeState {
+    /// The wire spelling — the value of `Status()`'s ninth key, `fade`.
+    ///
+    /// 🔴 **THE FOUR STRINGS ARE A CONTRACT, NOT A DEBUG RENDERING.** A consumer (the Noctalia
+    /// plugin, any UI) reads this word to tell "the screen is cooling right now" from "the screen
+    /// rests warm", so the spellings travel over D-Bus and out through `status --json`; a consumer
+    /// that recognised `FadingIn` the `Debug` way would break on a version that renamed a variant.
+    /// They are mapped here, next to the enum, exactly as [`crate::core::engine::Override::as_str`]
+    /// maps the `override` key — one spelling table, one place to change it, and the D-Bus layer
+    /// (`control::dbus_iface::status`) plus its tests both read it from here.
+    ///
+    /// `FadingIn`/`FadingOut` describe the DIRECTION of an in-flight leg: toward the tint / toward
+    /// the identity respectively. `Night` is "arrived at the tint, at rest", `Idle` is "at rest at
+    /// the identity".
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FadeState::Idle => "idle",
+            FadeState::FadingIn => "fading-in",
+            FadeState::Night => "night",
+            FadeState::FadingOut => "fading-out",
+        }
+    }
+}
+
 /// CORE-8: the two shipped curves. `Eq` is derived so config plumbing and `Notice`
 /// payloads can derive `Eq` without a second manual impl.
 ///
@@ -395,6 +419,41 @@ mod tests {
             .zip(b.c.iter())
             .map(|(x, y)| (x - y).abs())
             .fold(0.0, f64::max)
+    }
+
+    // ---------------------------------------------------------- wire spellings --
+
+    /// 🔴 **THE NINTH STATUS KEY'S VALUES, SPELLED EXACTLY ONCE.**
+    ///
+    /// `Status()`'s `fade` key publishes these four words over D-Bus and through
+    /// `meredian status --json`, so a consumer (the Noctalia plugin, any UI) can show honest
+    /// warming/cooling direction. The spelling IS the contract: `"fading-in"` with a hyphen and
+    /// `"night"` (not `"warm"`) are what a client is told, and a rename is an interface change.
+    /// The `assert_eq!`s are written out variant-by-variant rather than derived from `Debug`,
+    /// because `Debug` is *allowed* to change and this is not.
+    ///
+    /// The four are also asserted DISTINCT — a `match` that folded two states onto one word would
+    /// pass a per-variant equality against a table that had been changed to match, but it cannot
+    /// pass this.
+    #[test]
+    fn fade_state_wire_spellings_are_pinned_and_distinct() {
+        assert_eq!(FadeState::Idle.as_str(), "idle");
+        assert_eq!(FadeState::FadingIn.as_str(), "fading-in");
+        assert_eq!(FadeState::Night.as_str(), "night");
+        assert_eq!(FadeState::FadingOut.as_str(), "fading-out");
+
+        let words = [
+            FadeState::Idle.as_str(),
+            FadeState::FadingIn.as_str(),
+            FadeState::Night.as_str(),
+            FadeState::FadingOut.as_str(),
+        ];
+        let unique: std::collections::BTreeSet<&str> = words.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            4,
+            "four states must publish four DISTINCT words; got {words:?}"
+        );
     }
 
     // ---------------------------------------------------------------- curves --

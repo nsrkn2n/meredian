@@ -951,12 +951,15 @@ fn shutdown_returns_even_while_a_call_is_in_flight() {
 // 10-03 — CONTROL-2's live transition numbers: t / transitioning / next_transition
 // ---------------------------------------------------------------------------
 
-/// 🔴 **THE THREE LIVE NUMBERS COME FROM THE LOOP'S REAL, MID-FADE STATE.**
+/// 🔴 **THE THREE LIVE NUMBERS COME FROM THE LOOP'S REAL, MID-FADE STATE — AND SO DOES THE FADE
+/// DIRECTION.**
 ///
 /// Audit F5's defect was that `Status()` reported constants while the daemon computed two of
 /// them. This witness makes the alternative visible: a loop whose engine genuinely holds a fade
 /// in flight answers `t ∈ (0, 1)`, `transitioning == true`, and a `next_transition` that is the
-/// schedule's own armed deadline — strictly in the future of the last observed instant.
+/// schedule's own armed deadline — strictly in the future of the last observed instant. The
+/// fourth tuple member is the recorded ninth key: the seeded loop is mid WARMING leg, so the
+/// direction must read `FadingIn` (`fading-in` on the wire), which is the fact `t` cannot express.
 ///
 /// ⚠️ The `t` is asserted against the ARITHMETIC (`5 / 1800`), not against "something between 0
 /// and 1": a `status_times` that returned any mid-range number would satisfy the range check
@@ -966,7 +969,7 @@ fn status_times_reports_the_loops_real_transition_numbers() {
     let (tx, loop_thread) = spawn_seeded_loop(Duration::seconds(5));
     let plane = ControlPlane::new(tx.clone(), offset());
 
-    let (t, transitioning, next_transition) = plane.status_times();
+    let (t, transitioning, next_transition, fade) = plane.status_times();
     assert!(
         t > 0.0 && t < 1.0,
         "🔴 the loop holds a fade 5 s into an 1800 s ramp, so `t` must be strictly between 0 and \
@@ -991,6 +994,14 @@ fn status_times_reports_the_loops_real_transition_numbers() {
         "🔴 the reported deadline ({next}) must be strictly in the future of the last observed \
          instant — a deadline in the past names a transition that already fired"
     );
+    assert_eq!(
+        fade,
+        FadeState::FadingIn,
+        "🔴 the seeded loop fired the evening boundary and is 5 s into the WARMING leg, so the \
+         ninth key's value must be `FadingIn` (wire: `fading-in`). `Idle`/`Night` here would mean \
+         the direction was dropped — the exact defect the key exists to close — and `FadingOut` \
+         would name the wrong leg"
+    );
 
     drop(plane);
     drop(tx);
@@ -1010,7 +1021,7 @@ fn a_resting_loop_reports_transitioning_false() {
     let (tx, loop_thread) = spawn_seeded_loop(Duration::seconds(1800));
     let plane = ControlPlane::new(tx.clone(), offset());
 
-    let (t, transitioning, next_transition) = plane.status_times();
+    let (t, transitioning, next_transition, fade) = plane.status_times();
     assert_eq!(
         t, 1.0,
         "🔴 the fade was driven to exactly `anchor + duration`, so the raw ramp is 1.0 — not a \
@@ -1026,6 +1037,12 @@ fn a_resting_loop_reports_transitioning_false() {
         "🔴 the schedule re-armed at the fire and nothing has fired since, so `next_transition` \
          must still be `Some` — an armed schedule is not a fade in flight, and dropping it here \
          would hide the next real transition"
+    );
+    assert_eq!(
+        fade,
+        FadeState::Night,
+        "🔴 the warm leg ran to completion, so the ninth key's value must be `Night` (arrived at \
+         the tint, at rest) — the terminal state a consumer settles its interpolation on"
     );
 
     drop(plane);
@@ -1043,10 +1060,12 @@ fn a_resting_loop_reports_transitioning_false() {
 /// `status_extras`: dropping the `Channel` is what closes a `calloop` channel, and a `Sender`
 /// left pointing at nothing is exactly "the loop is gone" from the sender's side.
 ///
-/// ⚠️ **THIS WITNESS EXISTS SO `(0.0, false, None)` CANNOT BE REACHED BY FABRICATION.** The
-/// constants audit F5 removed produced the same triple; if the new read ever silently returned
-/// it on a LIVE loop, only a witness that distinguishes "cannot answer" from "answered zeros"
-/// would notice — that distinction is the two tests above.
+/// ⚠️ **THIS WITNESS EXISTS SO `(0.0, false, None, Idle)` CANNOT BE REACHED BY FABRICATION.** The
+/// constants audit F5 removed produced the same zeros; if the new read ever silently returned
+/// them on a LIVE loop, only a witness that distinguishes "cannot answer" from "answered zeros"
+/// would notice — that distinction is the two tests above. The fourth value is `Idle`, the rest
+/// state consistent with `t = 0.0, transitioning = false`: it claims only that nothing is in
+/// flight, which is the same "honest zero" posture the other three take.
 #[test]
 fn a_loop_that_cannot_answer_yields_the_honest_zeros() {
     let (tx, rx) = cchan::channel::<CoreMsg>();
@@ -1055,7 +1074,7 @@ fn a_loop_that_cannot_answer_yields_the_honest_zeros() {
 
     assert_eq!(
         plane.status_times(),
-        (0.0, false, None),
+        (0.0, false, None, FadeState::Idle),
         "🔴 a dead loop must yield the honest zeros — never a fabricated fade, and never a \
          fabricated deadline. `status --json` reporting a transition that is not happening is \
          exactly the lie audit F5 recorded."

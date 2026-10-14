@@ -639,7 +639,7 @@ fn the_json_branch_of_status_reaches_no_adapter() {
 // `meredian status --json` — the CLI half of the daemon's state document
 // ---------------------------------------------------------------------------
 //
-// `render_status_json` is PURE: no bus, no environment, no clock. That is what makes the eight-key
+// `render_status_json` is PURE: no bus, no environment, no clock. That is what makes the nine-key
 // shape, the `"off-for-now"` spelling, the `"unknown"` fallback and the `null` next-transition
 // testable on a machine with no session bus at all — the same reason this file's exit taxonomy is
 // a classifier rather than a transport.
@@ -662,7 +662,7 @@ mod status_json_shape {
         format!("applied, not verifiable ({REAL_REASON})")
     }
 
-    /// A `Status()` reply assembled the way `dbus_iface::status` builds one, carrying ALL EIGHT
+    /// A `Status()` reply assembled the way `dbus_iface::status` builds one, carrying ALL NINE
     /// keys.
     ///
     /// ⚠️ `next_transition` is `OwnedValue::from(0_i64)`, NOT a typed `Optional`. That is not a
@@ -670,19 +670,21 @@ mod status_json_shape {
     /// DEFAULT `T`, so what actually crosses the bus for "no next transition" IS the integer `0`.
     /// Building the fixture any other way would test a value the daemon never sends.
     ///
-    /// ⚠️ The three honest strings go in as `OwnedValue::from(Str::from(s))`, NOT
+    /// ⚠️ The four free-form strings go in as `OwnedValue::from(Str::from(s))`, NOT
     /// `OwnedValue::from(String)`: MEASURED against zvariant 5.15.0, `owned_value.rs`'s `to_value!`
     /// list has `Str` and no `String`, so the plan's literal spelling is `E0277`. This is the SAME
     /// conversion `dbus_iface::status` performs, so the fixture cannot drift from production.
     ///
-    /// ⚠️ **THE SEVEN-ARGUMENT SHAPE IS KEPT AND `reply` DELEGATES TO IT**, so every pre-07-03 call
-    /// site in this file is unchanged and there is exactly one place the three strings are built.
+    /// ⚠️ **THE SEVEN-ARGUMENT SHAPE IS KEPT AND `reply` DELEGATES TO IT**, so every pre-existing
+    /// call site in this file is unchanged and there is exactly one place the strings are built.
     ///
-    /// ⚠️ The three arrive as ONE TUPLE rather than three parameters: at eight arguments clippy's
-    /// `too_many_arguments` is a `-D warnings` failure and this suite is part of `--all-targets`, so
-    /// the literal plan spelling does not pass the crate's own gate. A tuple is also the honest
-    /// shape here — the three are a single concept (RESILIENCE-4's triple), not three independent
-    /// knobs a caller might set apart.
+    /// ⚠️ The three honest-status words arrive as ONE TUPLE rather than three parameters: at eight
+    /// arguments clippy's `too_many_arguments` is a `-D warnings` failure and this suite is part of
+    /// `--all-targets`, so the literal plan spelling does not pass the crate's own gate. A tuple is
+    /// also the honest shape here — the three are a single concept (RESILIENCE-4's triple), not
+    /// three independent knobs a caller might set apart. The ninth key's `fade` is a SEPARATE
+    /// concept (the engine's direction), so it is its own parameter — and with it the function is at
+    /// seven parameters, one under the lint's threshold.
     fn reply_with_extras(
         enabled: bool,
         override_u: u32,
@@ -693,6 +695,8 @@ mod status_json_shape {
         // rather than a doc comment, because this is a function PARAMETER and rustdoc only allows
         // the latter on items.
         honest: (&str, &str, &str),
+        // The ninth key, `fade` — one of `FadeState::as_str`'s four spellings.
+        fade: &str,
     ) -> HashMap<String, OwnedValue> {
         let (desired, applied, verified) = honest;
         let mut map = HashMap::new();
@@ -710,11 +714,14 @@ mod status_json_shape {
             "verified".to_string(),
             OwnedValue::from(Str::from(verified)),
         );
+        // The recorded NINTH, appended after the trio, exactly as the producer does.
+        map.insert("fade".to_string(), OwnedValue::from(Str::from(fade)));
         map
     }
 
     /// The five-key-era fixture, widened: it now carries the three 07-CONTEXT keys with the
-    /// literals the daemon actually emits for a warm, committed daemon.
+    /// literals the daemon actually emits for a warm, committed daemon, and the ninth key with the
+    /// word a warm daemon at REST publishes (`night` — arrived at the tint, no ramp in flight).
     ///
     /// ⚠️ A default of the REAL literals rather than `"test"` is deliberate — a fixture whose
     /// values are obviously fake would let a renderer that passes them through untested look
@@ -733,6 +740,7 @@ mod status_json_shape {
             transitioning,
             next,
             ("warm", "warm", &real_verified()),
+            "night",
         )
     }
 
@@ -742,7 +750,7 @@ mod status_json_shape {
     ///
     /// This test first read the key order back out of `serde_json::from_str::<Value>`, and it
     /// **FAILED on code that was already correct**: `serde_json::Map` is a `BTreeMap` on this
-    /// build, so re-parsing SORTS the keys into `enabled, next_transition, override, t,
+    /// build, so re-parsing SORTS the keys into `enabled, fade, next_transition, override, t,
     /// transitioning`. The emitted line was in `STATUS_KEYS` order the whole time — the parser ate
     /// the evidence. A test that re-parses to check ORDER is structurally incapable of checking
     /// order on this dependency configuration.
@@ -753,17 +761,31 @@ mod status_json_shape {
     /// document it came from.
     ///
     /// 🔴 IT IS ALSO THE DRIFT ALARM for the renderer's own field list. `StatusDocument` restates
-    /// `STATUS_KEYS`; a ninth field or a reordered one makes this red rather than a silent interface
+    /// `STATUS_KEYS`; a tenth field or a reordered one makes this red rather than a silent interface
     /// change. The rendered line is COMPACT (no spaces) because `status --json | jq` is a
     /// line-oriented pipe, and a pretty-printed document would break every such reader.
+    ///
+    /// ⚠️ The fixture is COHERENT mid-fade-out: `off-for-now` was pressed, `desired` has already
+    /// gone `neutral` while `applied` is still `warm`, and the ninth key says which way the ramp is
+    /// running — `fading-out`. A fixture whose ninth value contradicted its first three would prove
+    /// pass-through and nothing about the contract the key exists to express.
     #[test]
-    fn the_document_is_exactly_the_eight_status_keys_in_status_keys_order() {
-        let text = meredian::control::client::render_status_json(&reply(true, 1, 0.73, true, 0));
+    fn the_document_is_exactly_the_nine_status_keys_in_status_keys_order() {
+        let text = meredian::control::client::render_status_json(&reply_with_extras(
+            true,
+            1,
+            0.73,
+            true,
+            0,
+            ("neutral", "warm", &real_verified()),
+            "fading-out",
+        ));
         assert_eq!(
             text,
-            r#"{"enabled":true,"override":"off-for-now","t":0.73,"transitioning":true,"next_transition":null,"desired":"warm","applied":"warm","verified":"applied, not verifiable (the daemon never spawns a read-back; run `meredian probe` for the behavioural self-test)"}"#,
+            r#"{"enabled":true,"override":"off-for-now","t":0.73,"transitioning":true,"next_transition":null,"desired":"neutral","applied":"warm","verified":"applied, not verifiable (the daemon never spawns a read-back; run `meredian probe` for the behavioural self-test)","fade":"fading-out"}"#,
             "🔴 `status --json` must emit exactly STATUS_KEYS, in that order, with `override` as the \
-             human-readable string, the three honest strings, and a compact one-line body. Got: {text}"
+             human-readable string, the three honest strings, the ninth fade word, and a compact \
+             one-line body. Got: {text}"
         );
 
         // 🔴 THE PLANTED POSITIVE, ON THE SAME LINE. An empty document `{}` would satisfy a
@@ -800,9 +822,9 @@ mod status_json_shape {
         // renamed to collide with an earlier key's `"key":` needle.
         assert_eq!(
             order.len(),
-            8,
-            "🔴 the rendered document is asserted over all EIGHT STATUS_KEYS entries; a shorter list \
-             here would let a renderer drop the honest-status half unnoticed"
+            9,
+            "🔴 the rendered document is asserted over all NINE STATUS_KEYS entries; a shorter list \
+             here would let a renderer drop the honest-status half or the fade direction unnoticed"
         );
     }
 
