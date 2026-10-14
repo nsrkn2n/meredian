@@ -300,10 +300,13 @@ impl Fade {
     ///     duration elapses — emits a frame that repeats the already-applied
     ///     matrix, which CORE-7's dedup exists to suppress.
     ///
-    /// `Engine::handle`'s `LocationAccepted` arm is the caller: a recompute can flip
-    /// the phase, and the fade must be re-aimed only when the intended target
-    /// actually changed. The comparison needs the endpoint, and this machine is the
-    /// single owner of it.
+    /// `Engine::handle`'s `LocationAccepted`, `TransitionTimerFired` and
+    /// `OverrideChanged` arms are the callers: a recompute can flip the phase, a
+    /// scheduled boundary can arrive at a target the screen already holds, and a
+    /// user's `off`/`toggle` can ask for the state the machine is already in — and
+    /// in every one of those the fade must be re-aimed only when the intended
+    /// target actually changed. The comparison needs the endpoint, and this machine
+    /// is the single owner of it.
     pub fn target(&self) -> Mat3 {
         self.to
     }

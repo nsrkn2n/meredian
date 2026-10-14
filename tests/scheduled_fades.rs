@@ -748,6 +748,15 @@ fn a_solar_schedule_fires_with_geoclue_absent() {
 /// 🔴 **`OffForNow` ENDS AT THE NEXT SCHEDULED TRANSITION AND THE SCHEDULE RESUMES — CONTROL-5,
 /// end to end through the daemon's own paths.**
 ///
+/// ⚠️ **THE SCREEN IS WARMED FIRST, AND THAT IS THE RECORDED RE-DRIVE.** This test used to press
+/// `off` on a NOON state whose screen was still neutral, because `Fade::retarget` to the target it
+/// already held re-anchored and reported `FadingOut` regardless — the phantom "cooling" the
+/// engine's same-target guard now refuses. An `off` on a neutral screen is honest SILENCE, so the
+/// witness would have been green about a fade that no longer exists. The warm leg is driven
+/// through the SAME production path (`CoreMsg::SetOverride` with `On`, which targets the tint on
+/// the override arm's own table), then run to completion, so the cooling `off` below is a real
+/// tint → identity change and the fire's schedule resumption is what this test claims.
+///
 /// The override goes up through `CoreMsg::SetOverride` (the user's keybind path, not a field
 /// assignment) and retargets the fade OUT. A REAL fire at the `on` boundary then clears it —
 /// because the handler tells the engine `None` BEFORE the transition is delivered, the
@@ -758,6 +767,34 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
     let (mut state, _harness) = armed_state(noon_local());
     assert_eq!(armed_at(&state), on_local());
 
+    // 🔴 WARM THE SCREEN FIRST. `on` is the user's keybind path and it targets the tint
+    // unconditionally; one full fade later the screen really holds the warm matrix, which is the
+    // precondition the cooling `off` below needs to be a direction change rather than a no-op.
+    let (on_reply, _keep_alive) = std::sync::mpsc::channel();
+    daemon::handle_core_msg(
+        &mut state,
+        CoreMsg::SetOverride {
+            verb: Verb::On,
+            arg: None,
+            observed: sample(noon_local()),
+            reply: on_reply,
+        },
+    );
+    daemon::tick(
+        &mut state,
+        sample(noon_local() + Duration::seconds(FADE_SECS)),
+    );
+    let warm = state.engine.snapshot();
+    assert_eq!(
+        warm.current, warm.target,
+        "precondition: the warm leg arrived at the tint"
+    );
+    assert_ne!(
+        warm.current,
+        Mat3::IDENTITY,
+        "and the tint is not the identity — an `off` from here is a real cooling fade"
+    );
+
     // The user's `off` keybind, through the production message path.
     let (reply, _keep_alive) = std::sync::mpsc::channel();
     daemon::handle_core_msg(
@@ -765,7 +802,7 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
         CoreMsg::SetOverride {
             verb: Verb::Off,
             arg: None,
-            observed: sample(noon_local()),
+            observed: sample(noon_local() + Duration::seconds(FADE_SECS)),
             reply,
         },
     );

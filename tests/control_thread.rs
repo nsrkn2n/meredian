@@ -665,8 +665,68 @@ fn the_fade_boundary_advances_at_the_set_override_pump_and_not_on_steady_ticks()
          daemon's first fade reports a boundary that never crossed anything"
     );
 
-    // 🔴 THE PUMP — the START site. `off` from `None` retargets, and `handle_core_msg`'s tail
-    // must advance `last_fade` to the fading state it just produced.
+    // 🔴 AND A SAME-TARGET `off` IS HONEST SILENCE — THE PHANTOM THIS TEST OUTGREW.
+    // A fresh state rests neutral, so `off` asks for the target the fade ALREADY holds. The
+    // engine's same-target guard refuses the re-anchor, so `handle_core_msg`'s tail must leave
+    // `last_fade` at `Idle` and broadcast NOTHING. Before the guard this drove a phantom
+    // full-duration `FadingOut` with no pixel movement — the defect the boundary pump used to be
+    // tested with instead of against.
+    let (silent_tx, silent_rx) = oneshot();
+    daemon::handle_core_msg(
+        &mut state,
+        CoreMsg::SetOverride {
+            verb: Verb::Off,
+            arg: None,
+            observed: sample(),
+            reply: silent_tx,
+        },
+    );
+    assert_eq!(
+        silent_rx
+            .recv_timeout(patience())
+            .expect("the handler must answer"),
+        control::Override::OffForNow,
+        "the silent `off` still changes the OVERRIDE — only the fade is refused"
+    );
+    assert_eq!(
+        state.last_fade,
+        FadeState::Idle,
+        "🔴 a same-target `off` must not cross a boundary: the fade never left `Idle`, so a \
+         `FadingOut` here is the phantom 'cooling' broadcast the guard removed"
+    );
+
+    // 🔴 THE PUMP — the START site. A retarget to the target the fade ALREADY holds is not a fade
+    // (`Fade::retarget`'s doc lists the three observables; the engine's same-target guard refuses it),
+    // and a fresh state rests on the IDENTITY — so an `off` from here would be honest silence, not a
+    // START. The screen is warmed first through the SAME production path: `on` (`None` → `None` in
+    // policy terms) targets the tint on the override arm's own table, so it is a real identity →
+    // tint change and its START is a truthful boundary of its own.
+    let (on_tx, on_rx) = oneshot();
+    daemon::handle_core_msg(
+        &mut state,
+        CoreMsg::SetOverride {
+            verb: Verb::On,
+            arg: None,
+            observed: sample(),
+            reply: on_tx,
+        },
+    );
+    assert_eq!(
+        on_rx
+            .recv_timeout(patience())
+            .expect("the handler must answer"),
+        control::Override::None,
+        "the setup `on` must land on `none`"
+    );
+    assert_eq!(
+        state.last_fade,
+        FadeState::FadingIn,
+        "the warm leg's START is witnessed here too: `handle_core_msg`'s tail advanced `last_fade` \
+         to the state `fade.retarget` just produced"
+    );
+
+    // 🔴 AND NOW THE `off` FROM A WARMING SCREEN — a real tint → identity change, so the cooling
+    // START must be broadcast by `handle_core_msg`'s tail exactly as the warm one was.
     let (rtx, rrx) = oneshot();
     daemon::handle_core_msg(
         &mut state,
@@ -688,8 +748,9 @@ fn the_fade_boundary_advances_at_the_set_override_pump_and_not_on_steady_ticks()
         after_pump,
         FadeState::FadingOut,
         "🔴 the START boundary is only reachable through `handle_core_msg`, because that is where \
-         `fade.retarget` runs. If `last_fade` is still `Idle` after the override was applied, the \
-         START broadcast never happens — which is the 04-UAT test-11 defect in its new form."
+         `fade.retarget` runs. If `last_fade` is still `FadingIn` after the cooling override was \
+         applied, the START broadcast never happens — which is the 04-UAT test-11 defect in its new \
+         form."
     );
 
     // 🔴 AND THE LOAD-BEARING HALF: steady 20 Hz ticks must NOT advance the boundary. The fade is

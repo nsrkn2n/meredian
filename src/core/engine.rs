@@ -792,12 +792,27 @@ impl Engine {
                     // fall back to `duration_secs` through the one resolver, so a
                     // config that sets neither behaves exactly as it did before the
                     // keys existed.
-                    let warm = target == self.tint_target;
-                    self.fade.begin(
-                        target,
-                        observed.utc_now,
-                        self.config.fade.duration_for(warm),
-                    );
+                    //
+                    // ⚠️ **AND THE SAME-TARGET GUARD IS LOAD-BEARING — `begin` IS
+                    // `retarget`, AND A RETARGET TO THE SAME TARGET IS NOT A NO-OP.**
+                    // A sunset that arrives while the screen is already warm (the
+                    // machine's endpoint IS `tint_target`) must not re-anchor: an
+                    // unconditional `begin` would restart `progress` at 0.0, clear the
+                    // dedup baseline and report `FadingIn` for a phantom "warming" for
+                    // the whole `warm_secs`, for a matrix that never moves. The
+                    // `OverrideChanged` and `LocationAccepted` arms carry the same
+                    // guard for the same reason; `Fade::target()` is the machine's own
+                    // endpoint read. The re-arm and the frame below stay
+                    // unconditional: a fired boundary re-asserts the current state
+                    // either way.
+                    if self.fade.target() != target {
+                        let warm = target == self.tint_target;
+                        self.fade.begin(
+                            target,
+                            observed.utc_now,
+                            self.config.fade.duration_for(warm),
+                        );
+                    }
                     out_timer = self.schedule.transition();
                     out_frame = Some(self.snap_frame(observed.utc_now));
                 } else {
@@ -976,12 +991,25 @@ impl Engine {
                 // 🔴 The duration follows the DIRECTION: `None` (on) heads toward the
                 // tint and warms at `warm_secs`; `OffForNow` / `Disabled` head toward
                 // the identity and cool at `cool_secs`.
-                let warm = target == self.tint_target;
-                self.fade.retarget(
-                    target,
-                    observed.utc_now,
-                    self.config.fade.duration_for(warm),
-                );
+                //
+                // ⚠️ **AND THE SAME-TARGET GUARD IS LOAD-BEARING — `retarget` TO THE
+                // TARGET THE MACHINE ALREADY HOLDS IS NOT A NO-OP.** A day-time `off`
+                // (or a `toggle` that lands on `Disabled`) pressed while the screen is
+                // already neutral asked for the state the machine already holds;
+                // retargeting anyway would re-anchor the fade, restart `progress` at
+                // 0.0, clear the dedup baseline and report `FadingOut` for a full
+                // `cool_secs` — a phantom "cooling" a status/plugin consumer would read
+                // as a real fade while no pixels move. `Fade::target()` is the
+                // machine's own endpoint, and the `LocationAccepted` arm above holds
+                // the identical comparison for the identical three observables.
+                if self.fade.target() != target {
+                    let warm = target == self.tint_target;
+                    self.fade.retarget(
+                        target,
+                        observed.utc_now,
+                        self.config.fade.duration_for(warm),
+                    );
+                }
                 out_frame = Some(self.snap_frame(observed.utc_now));
                 if new == Override::Disabled {
                     // SUPPRESS. `out_timer` keeps its `None` seed, and `None` is the
@@ -1475,18 +1503,21 @@ mod integration_tests {
 
     /// Two rapid toggles are a retarget, not a queue.
     ///
-    /// ⚠️ **This asserts the property that is observable through the Phase 1 seam**, and
-    /// the plan's phrasing ("assert the terminal matrix is the opposite endpoint") is
-    /// **not reachable here**: the only fade arm the Phase 1 `Input` enum has is
-    /// `TransitionTimerFired`, which always fades TOWARD `tint_target`. A genuine
-    /// fade-out (the opposite endpoint) needs `Fade::snap_to(false, ..)`, and CORE-13
-    /// arms that in plan 01-05. The true opposite-endpoint case is covered at the
-    /// `Fade` level by `two_rapid_toggles_are_a_retarget_not_a_queue`.
+    /// ⚠️ **THE DRIVER IS `OverrideChanged` — THE USER'S TWO KEYBIND PRESSES — AND THAT IS THE
+    /// POINT.** This test used to drive repeated `TransitionTimerFired` callbacks, because
+    /// `OverrideChanged` did not exist when it was written. A repeated fire at the same phase no
+    /// longer re-anchors at all: a transition whose phase-derived target IS the target the fade
+    /// already holds is the phantom "warming" the same-target guard in `handle`'s
+    /// `TransitionTimerFired` arm refuses, so that driver could no longer move the ramp and this
+    /// witness would be green about nothing. The two overrides below (`OffForNow` then `None`) are
+    /// real target CHANGES — tint → identity → tint — which is exactly what a rapid double-press
+    /// does, and each retarget reads the CURRENT interpolated matrix as `from` (CORE-9).
     ///
-    /// What IS observable, and is asserted here: the second toggle **re-anchored**
-    /// rather than being queued behind the first. If the first toggle's leg were
-    /// merely deferred, it would finish at 10 s; because it was replaced, the ramp is
-    /// only at 0.7 at that instant and finishes 10 s after the SECOND toggle.
+    /// What IS observable, and is asserted here: the second toggle **re-anchored** rather than
+    /// being queued behind the first. If the first toggle's leg were merely deferred, it would
+    /// finish at 10 s (the first leg's deadline is `base + 10 s`; the off leg's would be
+    /// `3 s + 10 s`); because it was replaced, the ramp at 10 s is only (10 − 3.5)/10 along the
+    /// leg the second toggle anchored, and that leg finishes 10 s after the SECOND toggle.
     #[test]
     fn two_rapid_toggles_are_a_retarget_not_a_queue() {
         let base = testkit::base();
@@ -1501,7 +1532,8 @@ mod integration_tests {
         });
         assert_eq!(one.snapshot().progress, 1.0);
 
-        // (b) Three toggles: t = 0, t = 3 s, t = 3.5 s.
+        // (b) Three toggles: off at t = 3 s, on at t = 3.5 s (on top of the leg the initial
+        //     `seed_night` retarget started at t = 0).
         let mut three = Engine::new(test_config());
         startup(&mut three, base);
         seed_night(&mut three, base);
@@ -1509,11 +1541,17 @@ mod integration_tests {
         let _ = three.handle(Input::FadeTick {
             observed: testkit::sample(base, TimeDelta::milliseconds(3000)),
         });
-        arm_at(&mut three, base, TimeDelta::milliseconds(3000));
+        let _ = three.handle(Input::OverrideChanged {
+            override_state: Override::OffForNow,
+            observed: testkit::sample(base, TimeDelta::milliseconds(3000)),
+        });
         let _ = three.handle(Input::FadeTick {
             observed: testkit::sample(base, TimeDelta::milliseconds(3500)),
         });
-        arm_at(&mut three, base, TimeDelta::milliseconds(3500));
+        let _ = three.handle(Input::OverrideChanged {
+            override_state: Override::None,
+            observed: testkit::sample(base, TimeDelta::milliseconds(3500)),
+        });
 
         // At 10 s: a queued first leg would be finished (t = 1.0). A replaced one is
         // only (10 - 3.5) / 10 along its re-anchored ramp.
@@ -1549,6 +1587,166 @@ mod integration_tests {
         })
     }
 
+    // ---------------------------------------------- the same-target retarget guard --
+    //
+    // `Fade::retarget`/`begin` to the target the machine ALREADY holds is not a no-op: it
+    // re-anchors, restarts `progress` at 0.0, clears the dedup baseline and reports a
+    // Fading* state for the full duration. Both guarded arms have a witness here that
+    // fails on that phantom, so the guard cannot be "simplified" away.
+
+    /// 🔴 **A DAY-TIME `off` FROM A NEUTRAL SCREEN STARTS NOTHING — THE PHANTOM THIS GUARD
+    /// KILLS.**
+    ///
+    /// On a fresh `Auto`-and-locationless engine the schedule rests on the identity, so `off`
+    /// (`OffForNow` → identity) asks for the state the fade already holds. Before the guard the
+    /// arm retargeted anyway: a real daemon ran a full-duration phantom "cooling" fade with no
+    /// pixel movement, and a status/plugin consumer (now the ninth `fade` key) read `"fading-out"`
+    /// for a transition that never happened.
+    ///
+    /// Three observables, each killed by a different wrong implementation: the derived state stays
+    /// `Idle` (not `FadingOut`), the follow-up tick hands the adapter NOTHING (an anchor would make
+    /// `poll` emit the same matrix), and no pixels moved.
+    #[test]
+    fn an_off_from_a_neutral_screen_is_not_a_fade() {
+        let base = testkit::base();
+        let mut engine = Engine::new(test_config());
+        startup(&mut engine, base);
+
+        // PRECONDITION: the machine rests on the identity, so the override's target IS its target.
+        let before = engine.snapshot();
+        assert_eq!(before.fade, FadeState::Idle);
+        assert_eq!(before.progress, 0.0);
+
+        let out = engine.handle(Input::OverrideChanged {
+            override_state: Override::OffForNow,
+            observed: testkit::sample(base, Duration::seconds(5)),
+        });
+        assert!(
+            out.frame.is_some(),
+            "the override arm still re-asserts the reconcile state — only the retarget is guarded"
+        );
+        let after = engine.snapshot();
+        assert_eq!(
+            after.fade,
+            FadeState::Idle,
+            "🔴 a same-target override must NOT report a fade; `FadingOut` here is the phantom"
+        );
+        assert_eq!(after.progress, 0.0, "and there is no ramp to restart");
+
+        let tick = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, Duration::seconds(6)),
+        });
+        assert!(
+            tick.frame.is_none(),
+            "no fade is in flight, so the tick must hand the adapter NOTHING; got {:?}",
+            tick.frame
+        );
+        assert_eq!(
+            engine.snapshot().current,
+            Mat3::IDENTITY,
+            "and no pixels moved"
+        );
+    }
+
+    /// 🔴 **AND THE OTHER DIRECTION: A REPEATED `on` WHILE ALREADY WARMING MUST NOT RE-ANCHOR.**
+    ///
+    /// `seed_night` retargets toward the tint at `base`; `arm` fires the schedule's own Night
+    /// boundary at `base` — the SAME target — and must leave that leg alone. The discriminating
+    /// observable is `progress`: a re-anchor at 5 s would read 0.0, an untouched leg reads exactly
+    /// 0.5, and the matrix must be the smoothstep midpoint rather than either endpoint.
+    #[test]
+    fn a_second_override_to_the_same_target_does_not_re_anchor() {
+        let base = testkit::base();
+        let mut engine = Engine::new(test_config());
+        startup(&mut engine, base);
+        seed_night(&mut engine, base);
+        arm(&mut engine, base);
+
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, Duration::seconds(5)),
+        });
+        assert_eq!(engine.snapshot().progress, 0.5, "precondition: mid-leg");
+
+        let out = engine.handle(Input::OverrideChanged {
+            override_state: Override::None,
+            observed: testkit::sample(base, Duration::seconds(5)),
+        });
+        assert!(
+            out.frame.is_some(),
+            "the override re-asserts the current frame"
+        );
+        let snap = engine.snapshot();
+        assert_eq!(snap.fade, FadeState::FadingIn);
+        assert!(
+            (snap.progress - 0.5).abs() < 1e-12,
+            "🔴 a same-target override must not restart the leg at 0.0; got {}",
+            snap.progress
+        );
+        assert_eq!(
+            snap.current,
+            Mat3::lerp(&Mat3::IDENTITY, &snap.target, Curve::Smoothstep.apply(0.5)),
+            "and the matrix is the original leg's midpoint, not a re-anchored endpoint"
+        );
+    }
+
+    /// 🔴 **A SCHEDULED BOUNDARY THAT ARRIVES AT THE TARGET THE FADE ALREADY HOLDS DOES NOT
+    /// RE-ANCHOR — THE PHANTOM "WARMING" THE TRANSITION GUARD KILLS.**
+    ///
+    /// A reproduced fire (the shape `transition_wiring`'s manual 18:00 fire produces) mid-leg must
+    /// leave the in-flight leg anchored; once the screen has arrived at the tint, a repeat fire
+    /// must leave it resting. The frame and the re-arm stay unconditional — only the fade start is
+    /// guarded — so the assertions on `transition_timer`/`frame` above make that separation
+    /// visible rather than assumed.
+    #[test]
+    fn a_scheduled_fire_at_the_same_target_does_not_re_anchor() {
+        let base = testkit::base();
+        let mut engine = Engine::new(test_config());
+        startup(&mut engine, base);
+        seed_night(&mut engine, base);
+        arm(&mut engine, base);
+
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, Duration::seconds(5)),
+        });
+        assert_eq!(engine.snapshot().progress, 0.5, "precondition: mid-leg");
+
+        // MID-LEG: a same-target fire arrives. It must not restart the leg.
+        let out = arm_at(&mut engine, base, Duration::seconds(5));
+        assert!(
+            out.transition_timer.is_some(),
+            "the fire still re-arms the schedule"
+        );
+        assert!(out.frame.is_some(), "and still re-asserts the frame");
+        let snap = engine.snapshot();
+        assert_eq!(snap.fade, FadeState::FadingIn);
+        assert!(
+            (snap.progress - 0.5).abs() < 1e-12,
+            "🔴 the same-target fire must leave the leg anchored; a restart would read 0.0, got {}",
+            snap.progress
+        );
+
+        // AT REST: once arrived, a same-target fire keeps it resting.
+        let _ = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, ten()),
+        });
+        assert_eq!(engine.snapshot().fade, FadeState::Night);
+        let out = arm_at(&mut engine, base, ten());
+        assert!(out.frame.is_some());
+        assert_eq!(
+            engine.snapshot().fade,
+            FadeState::Night,
+            "still resting at the tint — a same-target fire must not start a phantom warming"
+        );
+        let tick = engine.handle(Input::FadeTick {
+            observed: testkit::sample(base, ten() + Duration::seconds(1)),
+        });
+        assert!(
+            tick.frame.is_none(),
+            "a resting fade emits nothing; a re-anchor would have installed an anchor and emitted \
+             the same matrix, which is the redundant frame the guard exists to prevent"
+        );
+    }
+
     // ------------------------------------------------ the stale-generation guard --
 
     /// This test is what proves the stale arm falls THROUGH to the final `Output`
@@ -1560,7 +1758,25 @@ mod integration_tests {
         let base = testkit::base();
         let mut engine = Engine::new(test_config());
         startup(&mut engine, base);
+        // 🔴 THE FIXTURE NEEDS A REAL FADE BEFORE THE STALE CALLBACK, or `progress == 0.5` below
+        // has nothing to measure. `arm` fires a transition whose `Auto`-and-locationless phase
+        // resolves to the identity — the target the machine already holds — so the same-target
+        // guard correctly starts NO leg, and a barer fixture would read 0.0 for the honest reason
+        // that no fade ever began. `seed_night` gives the schedule a real Night phase, and its
+        // accepted location retargets the fade toward the tint, anchored at `base`.
+        seed_night(&mut engine, base);
         arm(&mut engine, base);
+
+        // The current counter is READ, not assumed: the accepted location recomputes the schedule
+        // and re-arms it, so the live generation is no longer 0 — and a hard-coded expectation
+        // here would be asserting a fixture detail rather than the stale guard. What matters is
+        // that `999` is genuinely stale against it.
+        let current = engine.snapshot().generation;
+        assert_ne!(
+            current,
+            TimerGeneration(999),
+            "PLANTED POSITIVE: the stale callback must really BE stale"
+        );
 
         let out = engine.handle(Input::TransitionTimerFired {
             generation: TimerGeneration(999),
@@ -1575,7 +1791,7 @@ mod integration_tests {
         assert!(
             out.notices.contains(&Notice::StaleTimerIgnored {
                 got: TimerGeneration(999),
-                current: TimerGeneration(0),
+                current,
             }),
             "the notice must SURVIVE into Output.notices; got {:?}",
             out.notices
@@ -1875,6 +2091,13 @@ mod integration_tests {
         let base = testkit::base();
         let mut engine = Engine::new(test_config());
         startup(&mut engine, base);
+        // ⚠️ `seed_night` IS REQUIRED FOR THE PROBE'S PREMISE, and it is the same honest fixture
+        // fix `stale_generation_is_silently_ignored` records: with no location, an `arm` fire
+        // resolves to the identity target and the same-target guard correctly starts no fade, so
+        // `progress` would read 0.0 for a reason that has nothing to do with the sample under
+        // test. The accepted London location gives the schedule a real Night phase, and its
+        // retarget anchors the warm leg at `base` — 2 s in, `t` is exactly 2/10.
+        seed_night(&mut engine, base);
         arm(&mut engine, base);
 
         let mut skewed = testkit::sample(base, TimeDelta::seconds(2));

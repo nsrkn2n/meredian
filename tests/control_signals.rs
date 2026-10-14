@@ -597,6 +597,22 @@ fn state_changed_is_broadcast_once_at_fade_start_and_once_at_fade_end() {
         return;
     };
     let _served = serve_on(&bus.address);
+
+    // 🔴 THE SCREEN MUST BE WARM BEFORE THE CAPTURED COOL, OR THERE IS NO FADE TO COUNT.
+    // A `retarget` to the target the machine already holds is refused by the same-target guard in
+    // `handle`'s `OverrideChanged` arm (the engine's `an_off_from_a_neutral_screen_is_not_a_fade`
+    // is the witness), and a fresh daemon rests neutral — so an `off` here would be honest
+    // SILENCE, and this counting test would report 0 signals about a daemon that is right. `On` is
+    // the user's own keybind path (the same `CoreMsg::SetOverride` the captured `off` takes) and
+    // it targets the tint unconditionally, so one `settle` lets its warm leg arrive; the captured
+    // `Off` then cools from a genuinely warm rest — the transition a user would call "off".
+    let landed_on = set_override(&_served, Verb::On, None);
+    assert_eq!(
+        landed_on,
+        Override::None,
+        "the setup `on` lands on `none` — it clears policy rather than taking an override, and the \
+         warm leg it starts is what makes the captured `off` a real direction change"
+    );
     settle();
 
     let transcript = captured(&bus.address, || {

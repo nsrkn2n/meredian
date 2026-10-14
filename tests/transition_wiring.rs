@@ -423,8 +423,10 @@ fn a_real_transition_ends_off_for_now_and_the_state_matches_the_engine() {
     // the deadline did not move, and judgement call 5 (`Schedule::arm`, pinned by
     // `recompute_with_the_same_deadline_keeps_the_generation`) says an unmoved deadline KEEPS its
     // generation. Asserting a bump here would assert against that invariant. What the arm's work IS
-    // observable as is the fade it started: before the fire the fade was `FadingOut` (the `Off`
-    // override retargeted it toward identity at `t = 0`), and the fire re-anchors it toward the tint.
+    // observable as is the fade it started: the screen was NEUTRAL before the fire (a fresh state
+    // at 18:00 local has never faded, and the `Off` override was a same-target no-op on it — the
+    // engine's same-target guard refuses to re-anchor a fade toward the target it already holds),
+    // and the fire clears the override and re-anchors it toward the tint.
     assert_eq!(
         after.fade,
         FadeState::FadingIn,

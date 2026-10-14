@@ -768,17 +768,20 @@ fn restart_mid_fade_lands_on_the_interpolated_value_not_identity() {
     )
     .expect("a manual schedule mid-fade has a derivable anchor");
     //
-    // ⚠️ The ORDER of the two fires is load-bearing and was got wrong on the first attempt: the engine
-    // must first ADVANCE PAST the boundary (observed at `sample`, i.e. after it) so the schedule's
-    // stored phase flips, and only then be told the boundary was at the anchor (observed at `anchor`) so
-    // `fade.begin` starts a fade whose anchor is the real one. Doing them the other way round leaves the
-    // fade anchored at `sample`, and the engine then reports IDENTITY at `sample` — which is what the
-    // first attempt measured. Both fires read their generation from the engine; nothing is hard-coded.
+    // ⚠️ The ORDER of the two fires is load-bearing, and the same-target guard is what makes it
+    // work — this is the production shape, replayed. The engine must first be told the boundary at
+    // the REAL anchor (observed at `anchor`), which is the target change from the identity to the
+    // tint and therefore the fire that grows the fade; the later fire at `sample` reproduces the
+    // schedule's own phase, and because a retarget to the target the machine already holds is
+    // refused, it leaves the leg anchored at `anchor` instead of dragging it forward to `sample`.
+    // (Before that guard existed, the second fire re-anchored the leg at `sample` — which is why an
+    // earlier draft had to fire in the opposite order and was wrong about what it measured.) Both
+    // fires read their generation from the engine; nothing is hard-coded.
     let at_anchor = TimeSample {
         utc_now: anchor,
         ..sample
     };
-    for observed in [sample, at_anchor] {
+    for observed in [at_anchor, sample] {
         let generation = hydrated.engine.snapshot().schedule.generation;
         hydrated.engine.handle(Input::TransitionTimerFired {
             generation,
