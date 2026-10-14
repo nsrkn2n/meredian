@@ -143,14 +143,13 @@ fn offset() -> FixedOffset {
     FixedOffset::east_opt(-4 * 3600).expect("-04:00 is a whole-hour offset")
 }
 
-/// 🔴 A **10-SECOND** FADE — AND THAT IS THE SHORTEST ONE THE CORE WILL HONOUR.
+/// 🔴 A **10-SECOND** FADE — CHOSEN FOR ITS SAMPLE SPAN, NOT BECAUSE OF THE FLOOR.
 ///
-/// The first draft of this file asked for `duration_secs: 1` and measured `progress` crawling at
-/// 0.1 per sample-second, which is a 10-second ramp. `Engine::new` applies **CORE-7's floor**:
-/// `let applied_s = requested_s.max(MIN_FADE_SECS)` (`src/core/engine.rs:525`), so a requested fade
-/// below 10 s is clamped UP and a `Notice::FadeDurationClamped` is raised. The request is not an
-/// error and is not ignored — it is floored, and `fade_shorter_than_ten_seconds_is_clamped_and_warns`
-/// is the test that says so.
+/// The floor is 1 s (`MIN_FADE_SECS`), so a shorter request would be honoured as written;
+/// this harness asks for 10 s on purpose. `Engine::new` would still clamp a below-floor
+/// duration (`let applied_s = requested_s.max(MIN_FADE_SECS)`) and raise a
+/// `Notice::FadeDurationClamped` — `a_zero_second_fade_is_clamped_and_warns` is the test
+/// that says so.
 ///
 /// ⚠️ SO THE SPAN IS **200 SAMPLES**, NOT 20. At a 50 ms sample step a 10-second fade is sampled
 /// 200 times over, and every one of those samples passes through the boundary check. That is what

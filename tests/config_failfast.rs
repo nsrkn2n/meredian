@@ -51,8 +51,8 @@ fn on_less_than_off_is_accepted() {
 }
 
 #[test]
-fn fade_below_10s_exits_4() {
-    assert_eq!(run_check_config("[fade]\nduration_secs = 9\n"), 4);
+fn a_zero_second_fade_exits_4() {
+    assert_eq!(run_check_config("[fade]\nduration_secs = 0\n"), 4);
 }
 
 #[test]

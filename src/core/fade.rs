@@ -42,6 +42,12 @@
 // re-sending an identical CTM cannot change pixels. The 10 s minimum fade is retained as a smoothness
 // mitigation that bounds visible stepping, not as a wire-level distinctness guarantee.
 // --8<-- end RESEARCH §B.3
+//
+// NARRATOR: the last sentence above describes the floor AS IT WAS — 10 s. The floor
+// is now 1 s (`MIN_FADE_SECS` in config.rs/engine.rs): a fade is a transitionary
+// effect meant to last a couple of seconds, so the only thing the floor still
+// rejects is 0 (no ramp at all). The §B.3 arithmetic above is unchanged and still
+// the reason the literal "every frame byte-distinct" reading is impossible.
 
 use chrono::{DateTime, Duration, TimeDelta, Utc};
 

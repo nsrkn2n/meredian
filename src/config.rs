@@ -52,11 +52,19 @@ use crate::core::{
 /// CORE-14: fades below this are **rejected** here.
 ///
 /// The *clamp* is core's own defence in depth (`Notice::FadeDurationClamped` in
-/// `engine.rs`, plan 01-03) — two separate mechanisms, two separate tests. The
-/// reason lives in the s24.8 arithmetic: at 20 Hz a 20 Hz fade shorter than this
-/// visibly steps, because the fixed-point encoding cannot hold enough distinct
-/// codes across the transition.
-pub const MIN_FADE_SECS: u32 = 10;
+/// `engine.rs`, plan 01-03) — two separate mechanisms, two separate tests. What
+/// the floor rules out is the degenerate case, not slowness: 0 has no ramp at
+/// all (`progress = elapsed / duration` would divide by zero) and a sub-second
+/// fade reads as a switch rather than a transition. Fades are meant to be
+/// SHORT — a couple of seconds — so 1 s is the whole of the rule. (The s24.8
+/// "shorter fades visibly step" claim that once justified a 10 s floor is
+/// rebutted in `src/core/fade.rs` §B.3 and is not its justification.)
+pub const MIN_FADE_SECS: u32 = 1;
+
+/// The default transition length when `[fade]` configures nothing — squarely in
+/// the 2–5 s band a transitionary effect should live in. Deliberately NOT
+/// [`MIN_FADE_SECS`]: the floor is a rejection boundary, the default is a taste.
+pub const DEFAULT_FADE_SECS: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // The TOML document shape. SEVEN parse-shape structs carry
@@ -483,7 +491,7 @@ fn d_one() -> f64 {
 }
 
 fn d_fade() -> u32 {
-    MIN_FADE_SECS
+    DEFAULT_FADE_SECS
 }
 
 fn d_curve() -> CurveSection {
@@ -505,7 +513,7 @@ fn d_curve() -> CurveSection {
 //
 // The consequence is not cosmetic: a perfectly valid config that simply omits
 // `[fade]` produces `duration_secs = 0`, which `validate()` then rejects with
-// `FadeTooShort { requested_s: 0, minimum_s: 10 }` — "you configured a 0-second
+// `FadeTooShort { requested_s: 0, minimum_s: 1 }` — "you configured a 0-second
 // fade" for a file that configured nothing. `an_absent_table_deserialises_exactly_like_an_empty_one`
 // is the assertion that catches that class of bug.
 //
@@ -784,7 +792,7 @@ impl std::fmt::Display for ConfigError {
             } => write!(
                 f,
                 "fade.{key} = {requested_s} is below the {minimum_s} s minimum: \
-                 wl s24.8 quantisation makes fades shorter than {minimum_s} s visibly step"
+                 a fade that short is a switch, not a transition"
             ),
             Self::IntensityOutOfRange { got } => write!(
                 f,
@@ -885,7 +893,7 @@ impl std::error::Error for ConfigError {
 //
 // Deserialisation already handled *shape* and *unknown keys*. A
 // `deserialize_with` function cannot see sibling fields, so this is the only place
-// rules (b) `on == off`, (c) `fade < 10 s` and (d) `on < off` can live.
+// rules (b) `on == off`, (c) `fade < 1 s` and (d) `on < off` can live.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -1349,7 +1357,7 @@ mod tests {
         assert_eq!(just_schedule.schedule, empty.schedule);
 
         // And the defaults themselves are the documented ones, not zeros.
-        assert_eq!(empty.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(empty.fade.duration_secs, DEFAULT_FADE_SECS);
         assert_eq!(empty.fade.curve, CurveSection::Smoothstep);
         assert_eq!(empty.tint.temperature, TintConfig::DEFAULT_KELVIN);
         assert_eq!(empty.tint.intensity, TintConfig::DEFAULT_INTENSITY);
@@ -1435,16 +1443,15 @@ mod tests {
 
     /// (c) fade below the floor rejected, with both numbers named.
     #[test]
-    fn fade_below_ten_seconds_is_rejected() {
-        let err =
-            parse_str("[fade]\nduration_secs = 9\n", Path::new("<test>")).expect_err("9 < 10");
+    fn a_zero_second_fade_is_rejected() {
+        let err = parse_str("[fade]\nduration_secs = 0\n", Path::new("<test>")).expect_err("0 < 1");
         let msg = err.to_string();
         assert!(
-            msg.contains("duration_secs = 9"),
+            msg.contains("duration_secs = 0"),
             "message must name the requested value: {msg}"
         );
         assert!(
-            msg.contains("10 s minimum"),
+            msg.contains(&format!("{MIN_FADE_SECS} s minimum")),
             "message must name the minimum: {msg}"
         );
         // And the boundary itself is legal.
@@ -1541,11 +1548,11 @@ mod tests {
     /// One rule, three keys: the message must name the key THAT BROKE IT and the
     /// value, so the fix is obvious — and the boundary value itself is legal for
     /// each key. `duration_secs`'s own rejection is pinned by
-    /// `fade_below_ten_seconds_is_rejected`; this test owns the two new keys.
+    /// `a_zero_second_fade_is_rejected`; this test owns the two new keys.
     #[test]
     fn a_directional_fade_below_the_floor_is_rejected_by_key() {
         for (key, toml) in [
-            ("warm_secs", "[fade]\nwarm_secs = 9\n"),
+            ("warm_secs", "[fade]\nwarm_secs = 0\n"),
             ("cool_secs", "[fade]\ncool_secs = 0\n"),
         ] {
             let err = parse_str(toml, Path::new("<test>")).expect_err("below the floor");
@@ -1555,7 +1562,7 @@ mod tests {
                 "the message must name {key}: {msg}"
             );
             assert!(
-                msg.contains("10 s minimum"),
+                msg.contains(&format!("{MIN_FADE_SECS} s minimum")),
                 "the message must name the floor: {msg}"
             );
         }
@@ -1633,10 +1640,10 @@ mod tests {
             (
                 ConfigError::FadeTooShort {
                     key: "duration_secs",
-                    requested_s: 3,
-                    minimum_s: 10,
+                    requested_s: 0,
+                    minimum_s: MIN_FADE_SECS,
                 },
-                "duration_secs = 3",
+                "duration_secs = 0",
             ),
             (
                 ConfigError::IntensityOutOfRange { got: 1.5 },
@@ -1706,7 +1713,7 @@ mod tests {
             cfg.tint.preserve_luminance,
             TintConfig::DEFAULT_PRESERVE_LUMINANCE
         );
-        assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(cfg.fade.duration_secs, DEFAULT_FADE_SECS);
         assert_eq!(
             cfg.fade.warm_secs, None,
             "an omitted directional key stays ABSENT; it must not be frozen into Some(duration_secs)"
@@ -2324,7 +2331,7 @@ mod tests {
     #[test]
     fn an_absent_outputs_section_leaves_every_other_default_alone() {
         let cfg = parse_str("", Path::new("<test>")).expect("an empty document is valid");
-        assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(cfg.fade.duration_secs, DEFAULT_FADE_SECS);
         assert_eq!(cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN);
         assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);
     }
@@ -2454,7 +2461,7 @@ mod tests {
     fn a_resilience_table_leaves_every_other_default_alone() {
         let cfg = parse_str("[resilience]\nreassert_secs = 60\n", Path::new("<test>"))
             .expect("a lone [resilience] table is valid");
-        assert_eq!(cfg.fade.duration_secs, MIN_FADE_SECS);
+        assert_eq!(cfg.fade.duration_secs, DEFAULT_FADE_SECS);
         assert_eq!(cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN);
         assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);
     }

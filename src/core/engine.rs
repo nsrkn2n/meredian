@@ -447,11 +447,12 @@ pub struct Snapshot {
 // The machine
 // ---------------------------------------------------------------------------
 
-/// CORE-7's smoothness mitigation floor. A fade shorter than this is clamped AND
-/// announced. Note what it is and is not: it bounds visible stepping on a real
-/// display, and it is **not** a wire-level distinctness guarantee (see the s24.8
-/// arithmetic at the top of `src/core/fade.rs`).
-const MIN_FADE_SECS: u32 = 10;
+/// CORE-7's floor. A fade shorter than this is clamped AND announced. Note what
+/// it is and is not: it rules out the degenerate case — 0 has no ramp (`progress`
+/// would divide by zero) and a sub-second fade reads as a switch, not a
+/// transition — and it is **not** a wire-level distinctness guarantee (see the
+/// s24.8 arithmetic at the top of `src/core/fade.rs`).
+const MIN_FADE_SECS: u32 = 1;
 
 /// CORE-13. Δ wall-clock vs Δ monotonic above this is a DISCONTINUITY, not jitter:
 /// ordinary 20 Hz timer jitter and NTP slew are tens of milliseconds, while a
@@ -558,8 +559,8 @@ impl Engine {
     /// 2. **The CLAMPED config is what gets stored.** Writing a throwaway copy and
     ///    storing `config` unmodified would leave `TransitionTimerFired` calling
     ///    `Fade::begin` with the *requested* duration, make
-    ///    `Notice::FadeDurationClamped { applied_s: 10 }` a lie, and put
-    ///    `snapshot().progress` at `1.0` after 3 s of ticks instead of `≈ 0.3`.
+    ///    `Notice::FadeDurationClamped { applied_s: 1 }` a lie, and put
+    ///    `snapshot().progress` at `1.0` after 0.5 s of ticks instead of `0.5`.
     ///
     /// `CoreConfig` is `Copy`, so reassigning the whole struct is legal and is the
     /// only spelling that cannot mutate a copy and forget.
@@ -608,9 +609,9 @@ impl Engine {
         // storing `config` unmodified mutates a throwaway copy: `CoreConfig` is
         // `Copy`, so `TransitionTimerFired` would later call
         // `self.fade.begin(…, self.config.fade.duration_for(warm))` with the **requested**
-        // duration, `Notice::FadeDurationClamped { applied_s: 10 }` would be a lie,
-        // and `fade_shorter_than_ten_seconds_is_clamped_and_warns` would fail — after
-        // 3 s of ticks `snapshot().progress` would be `1.0`, not `≈ 0.3`. Reassign the
+        // duration, `Notice::FadeDurationClamped { applied_s: 1 }` would be a lie,
+        // and `a_zero_second_fade_is_clamped_and_warns` would fail — after
+        // 0.5 s of ticks `snapshot().progress` would be `1.0`, not `0.5`. Reassign the
         // whole `CoreConfig`, which is legal precisely because it is `Copy`.
         let mut clamped = config;
         clamped.fade.duration_secs = applied_s;
@@ -1877,20 +1878,21 @@ mod integration_tests {
         );
     }
 
-    /// CORE-7's 10 s floor, at the ENGINE level — not only at the config level.
+    /// CORE-7's floor, at the ENGINE level — not only at the config level.
     /// 01-06 only tests `src/config.rs`'s rejection, so with this test removed nothing
-    /// anywhere would catch `Engine::new`'s clamp being deleted.
+    /// anywhere would catch `Engine::new`'s clamp being deleted. The only below-floor
+    /// duration that exists is 0 — a "fade" with no ramp at all.
     #[test]
-    fn fade_shorter_than_ten_seconds_is_clamped_and_warns() {
+    fn a_zero_second_fade_is_clamped_and_warns() {
         let base = testkit::base();
-        let mut engine = Engine::new(config(4500.0, 3, CurveKind::Smoothstep));
+        let mut engine = Engine::new(config(4500.0, 0, CurveKind::Smoothstep));
         let out = startup(&mut engine, base);
 
         assert!(
             out.notices.contains(&Notice::FadeDurationClamped {
                 key: "duration_secs",
-                requested_s: 3,
-                applied_s: 10
+                requested_s: 0,
+                applied_s: 1
             }),
             "CORE-7's floor must be ANNOUNCED; got {:?}",
             out.notices
@@ -1898,30 +1900,30 @@ mod integration_tests {
         seed_night(&mut engine, base);
         arm(&mut engine, base);
 
-        // At 3 s the ramp must be at 3/10, NOT at 1.0. A `1.0` here would mean the
-        // REQUESTED duration had been stored and the `clamped` reassignment in
+        // At 0.5 s the ramp must be at 0.5, NOT at 1.0. A `1.0` here would mean the
+        // REQUESTED duration (0) had been stored and the `clamped` reassignment in
         // `Engine::new` had silently regressed to mutating a throwaway copy.
         //
-        // `uniform_series(base, 3s)` stops at 2 950 ms (295 steps of 50 ms), so the
-        // 3 s instant is driven explicitly rather than approached.
-        for s in testkit::uniform_series(base, TimeDelta::seconds(3)) {
+        // `uniform_series(base, 500ms)` stops at 450 ms (9 steps of 50 ms), so the
+        // 0.5 s instant is driven explicitly rather than approached.
+        for s in testkit::uniform_series(base, TimeDelta::milliseconds(500)) {
             let _ = engine.handle(Input::FadeTick { observed: s });
         }
-        let at_three = testkit::sample(base, TimeDelta::seconds(3));
-        let _ = engine.handle(Input::FadeTick { observed: at_three });
-        let p3 = engine.snapshot().progress;
+        let at_half = testkit::sample(base, TimeDelta::milliseconds(500));
+        let _ = engine.handle(Input::FadeTick { observed: at_half });
+        let p_half = engine.snapshot().progress;
         assert_ne!(
-            p3, 1.0,
-            "a 3 s fade reaching 1.0 means the requested duration was stored"
+            p_half, 1.0,
+            "a 0 s fade reaching 1.0 means the requested duration was stored"
         );
         assert!(
-            (p3 - 0.3).abs() < 1e-12,
-            "3 s into a 10 s fade is t=0.3, got {p3}"
+            (p_half - 0.5).abs() < 1e-12,
+            "0.5 s into a 1 s fade is t=0.5, got {p_half}"
         );
 
-        // ...and it does complete, at 10 s.
+        // ...and it does complete, at 1 s.
         let _ = engine.handle(Input::FadeTick {
-            observed: testkit::sample(base, ten()),
+            observed: testkit::sample(base, TimeDelta::seconds(1)),
         });
         assert_eq!(engine.snapshot().progress, 1.0);
         assert_eq!(engine.snapshot().current, engine.snapshot().target);
@@ -1933,33 +1935,33 @@ mod integration_tests {
     /// `src/config.rs` rejects a short `warm_secs`/`cool_secs`, so a below-floor
     /// directional duration is reachable only from a hand-built `CoreConfig` — exactly
     /// the case `Engine::new` must defend against, and the directional half of the
-    /// `fade_shorter_than_ten_seconds_is_clamped_and_warns` property directly above. This
+    /// `a_zero_second_fade_is_clamped_and_warns` property directly above. This
     /// test pins three things at once, because they share one fixture:
     ///
     /// 1. Each clamp is ANNOUNCED under its OWN key, so a log line names the key to fix.
-    /// 2. The clamped value is STORED — the warming fade runs 10 s though `warm_secs`
-    ///    said 3, and the cooling fade runs 10 s though `cool_secs` said 4. Mid-ramp
-    ///    probes distinguish the two: 5 s into a clamped 10 s is t = 0.5, while EITHER
+    /// 2. The clamped value is STORED — the warming fade runs 1 s though `warm_secs`
+    ///    said 0, and the cooling fade runs 1 s though `cool_secs` said 0. Mid-ramp
+    ///    probes distinguish the two: 0.5 s into a clamped 1 s is t = 0.5, while EITHER
     ///    requested duration would already be terminal (t = 1.0).
     /// 3. The two directions remain distinguishable after clamping: the cooling leg is
     ///    driven by an override retarget from the real tint to the identity, so it also
     ///    crosses the `duration_for(warm = false)` branch the scheduled tests cover from
     ///    the other end.
     #[test]
-    fn directional_fades_shorter_than_ten_seconds_are_clamped_stored_and_announced() {
+    fn directional_fades_below_the_floor_are_clamped_stored_and_announced() {
         let base = testkit::base();
         let mut cfg = config(4500.0, 100, CurveKind::Smoothstep);
-        cfg.fade.warm_secs = Some(3);
-        cfg.fade.cool_secs = Some(4);
+        cfg.fade.warm_secs = Some(0);
+        cfg.fade.cool_secs = Some(0);
         let mut engine = Engine::new(cfg);
         let out = startup(&mut engine, base);
 
-        for (key, requested) in [("warm_secs", 3u32), ("cool_secs", 4u32)] {
+        for (key, requested) in [("warm_secs", 0u32), ("cool_secs", 0u32)] {
             assert!(
                 out.notices.contains(&Notice::FadeDurationClamped {
                     key,
                     requested_s: requested,
-                    applied_s: 10
+                    applied_s: 1
                 }),
                 "the {key} clamp must be announced under its own key; got {:?}",
                 out.notices
@@ -1982,23 +1984,23 @@ mod integration_tests {
         seed_night(&mut engine, base);
         arm(&mut engine, base);
         let _ = engine.handle(Input::FadeTick {
-            observed: testkit::sample(base, TimeDelta::seconds(5)),
+            observed: testkit::sample(base, TimeDelta::milliseconds(500)),
         });
         let p_warm = engine.snapshot().progress;
         assert!(
             (p_warm - 0.5).abs() < 1e-12,
-            "5 s into a clamped warm_secs = 10 s is t = 0.5, got {p_warm}; \
-             a terminal 1.0 would mean the requested 3 s was stored"
+            "0.5 s into a clamped warm_secs = 1 s is t = 0.5, got {p_warm}; \
+             a terminal 1.0 would mean the requested 0 s was stored"
         );
 
         // Arrive first, so the cooling leg starts from the real tint.
         let _ = engine.handle(Input::FadeTick {
-            observed: testkit::sample(base, ten()),
+            observed: testkit::sample(base, TimeDelta::seconds(1)),
         });
         assert_eq!(
             engine.snapshot().progress,
             1.0,
-            "precondition: the warm leg reached its endpoint at the clamped 10 s"
+            "precondition: the warm leg reached its endpoint at the clamped 1 s"
         );
         assert_ne!(
             engine.snapshot().current,
@@ -2009,10 +2011,10 @@ mod integration_tests {
         // COOLING: `OffForNow` retargets toward the identity — the cool leg.
         let _ = engine.handle(Input::OverrideChanged {
             override_state: Override::OffForNow,
-            observed: testkit::sample(base, ten()),
+            observed: testkit::sample(base, TimeDelta::seconds(1)),
         });
         let _ = engine.handle(Input::FadeTick {
-            observed: testkit::sample(base, TimeDelta::seconds(15)),
+            observed: testkit::sample(base, TimeDelta::milliseconds(1500)),
         });
         let snap = engine.snapshot();
         assert_eq!(
@@ -2022,15 +2024,15 @@ mod integration_tests {
         );
         assert!(
             (snap.progress - 0.5).abs() < 1e-12,
-            "5 s into a clamped cool_secs = 10 s is t = 0.5, got {}; \
-             a terminal 1.0 would mean the requested 4 s was stored",
+            "0.5 s into a clamped cool_secs = 1 s is t = 0.5, got {}; \
+             a terminal 1.0 would mean the requested 0 s was stored",
             snap.progress
         );
 
         // ...and the cooling fade completes, on the clamped pair rather than the
-        // requested one: at 10 s of cooling the screen is neutral and terminal.
+        // requested one: at 1 s of cooling the screen is neutral and terminal.
         let _ = engine.handle(Input::FadeTick {
-            observed: testkit::sample(base, TimeDelta::seconds(20)),
+            observed: testkit::sample(base, TimeDelta::seconds(2)),
         });
         let done = engine.snapshot();
         assert_eq!(done.current, Mat3::IDENTITY, "the cool leg reached neutral");
