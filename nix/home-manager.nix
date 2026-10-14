@@ -55,6 +55,11 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
+    # HM must *apply* the unit change at switch time and start the unit
+    # against the target it is wanted by, otherwise the symlinks only happen
+    # to appear and the service stays dormant for the whole session.
+    systemd.user.startServices = "sd-switch";
+
     xdg.configFile."meredian/config.toml" = lib.mkIf (cfg.settings != { }) {
       source = tomlFormat.generate "meredian-config.toml" cfg.settings;
     };
@@ -69,11 +74,11 @@ in
         Type = "notify";
         NotifyAccess = "main";
         WatchdogSec = "30s";
-        ExecStart = "${cfg.package}/bin/meredian run";
+        ExecStart = "${config.home.profileDirectory}/bin/meredian run";
         # `check-session` exits 1 when there is no session; under
         # ExecCondition that is a clean skip, not a failure.
-        ExecCondition = "${cfg.package}/bin/meredian check-session";
-        ExecStopPost = "${cfg.package}/bin/meredian reset --quiet";
+        ExecCondition = "${config.home.profileDirectory}/bin/meredian check-session";
+        ExecStopPost = "${config.home.profileDirectory}/bin/meredian reset --quiet";
         Restart = "on-failure";
         # Exit 5 is the refusal to run nested; restarting would only loop.
         RestartPreventExitStatus = 5;
