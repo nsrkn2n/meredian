@@ -68,18 +68,22 @@ in
       Unit = {
         Description = "Meredian night-light daemon";
         PartOf = [ "graphical-session.target" ];
+        StartLimitIntervalSec = "60s";
+        StartLimitBurst = 5;
       };
 
       Service = {
         Type = "notify";
         NotifyAccess = "main";
         WatchdogSec = "30s";
+        ExecStartPre = "${pkgs.coreutils}/bin/timeout 30 ${pkgs.coreutils}/bin/sh -c 'for i in $(${pkgs.coreutils}/bin/seq 1 30); do ${config.home.profileDirectory}/bin/meredian probe >/dev/null 2>&1 && exit 0; ${pkgs.coreutils}/bin/sleep 1; done; exit 0'";
         ExecStart = "${config.home.profileDirectory}/bin/meredian run";
         # `check-session` exits 1 when there is no session; under
         # ExecCondition that is a clean skip, not a failure.
         ExecCondition = "${config.home.profileDirectory}/bin/meredian check-session";
         ExecStopPost = "${config.home.profileDirectory}/bin/meredian reset --quiet";
         Restart = "on-failure";
+        RestartSec = "2s";
         # Exit 5 is the refusal to run nested; restarting would only loop.
         RestartPreventExitStatus = 5;
       };
