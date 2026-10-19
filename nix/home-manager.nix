@@ -76,8 +76,7 @@ in
         Type = "notify";
         NotifyAccess = "main";
         WatchdogSec = "30s";
-        ExecStartPre = "${pkgs.coreutils}/bin/timeout 60 /bin/sh -c 'for i in $(${pkgs.coreutils}/bin/seq 1 60); do ${config.home.profileDirectory}/bin/meredian probe >/dev/null 2>&1 && exit 0; ${pkgs.coreutils}/bin/sleep 1; done; exit 0'";
-        ExecStart = "${config.home.profileDirectory}/bin/meredian run";
+        ExecStart = "/bin/sh -c 'i=0; while [ $i -lt 60 ]; do v=$(/run/current-system/sw/bin/systemctl --user show-environment 2>/dev/null | /run/current-system/sw/bin/sed -n \"s/^NIRI_SOCKET=//p\"); [ -n \"$v\" ] && break; i=$((i+1)); /run/current-system/sw/bin/sleep 1; done; [ -n \"$v\" ] || exit 1; export NIRI_SOCKET=\"$v\"; j=0; while [ $j -lt 60 ]; do ${config.home.profileDirectory}/bin/meredian probe >/dev/null 2>&1 && break; j=$((j+1)); /run/current-system/sw/bin/sleep 1; done; ${config.home.profileDirectory}/bin/meredian probe >/dev/null 2>&1 || exit 1; exec ${config.home.profileDirectory}/bin/meredian run'";
         # `check-session` exits 1 when there is no session; under
         # ExecCondition that is a clean skip, not a failure.
         ExecCondition = "${config.home.profileDirectory}/bin/meredian check-session";
