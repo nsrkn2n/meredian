@@ -752,10 +752,11 @@ fn a_solar_schedule_fires_with_geoclue_absent() {
 /// `off` on a NOON state whose screen was still neutral, because `Fade::retarget` to the target it
 /// already held re-anchored and reported `FadingOut` regardless — the phantom "cooling" the
 /// engine's same-target guard now refuses. An `off` on a neutral screen is honest SILENCE, so the
-/// witness would have been green about a fade that no longer exists. The warm leg is driven
-/// through the SAME production path (`CoreMsg::SetOverride` with `On`, which targets the tint on
-/// the override arm's own table), then run to completion, so the cooling `off` below is a real
-/// tint → identity change and the fire's schedule resumption is what this test claims.
+/// witness would have been green about a fade that no longer exists. The warm leg is driven by a
+/// REAL schedule fire at the `on` boundary (Night): `Override::None` is now phase-aware on the
+/// override arm too, so pressing `on` at noon correctly leaves the screen neutral. The warm leg
+/// is run to completion, so the cooling `off` below is a real tint → identity change and the
+/// fire's schedule resumption is what this test claims.
 ///
 /// The override goes up through `CoreMsg::SetOverride` (the user's keybind path, not a field
 /// assignment) and retargets the fade OUT. A REAL fire at the `on` boundary then clears it —
@@ -767,22 +768,14 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
     let (mut state, _harness) = armed_state(noon_local());
     assert_eq!(armed_at(&state), on_local());
 
-    // 🔴 WARM THE SCREEN FIRST. `on` is the user's keybind path and it targets the tint
-    // unconditionally; one full fade later the screen really holds the warm matrix, which is the
-    // precondition the cooling `off` below needs to be a direction change rather than a no-op.
-    let (on_reply, _keep_alive) = std::sync::mpsc::channel();
-    daemon::handle_core_msg(
-        &mut state,
-        CoreMsg::SetOverride {
-            verb: Verb::On,
-            arg: None,
-            observed: sample(noon_local()),
-            reply: on_reply,
-        },
-    );
+    // 🔴 WARM THE SCREEN FIRST, through a REAL `on` boundary — the schedule is the only
+    // thing that may tint during Day now (`on` as a user override is phase-aware and must
+    // stay neutral in daylight). One full fade later the screen really holds the warm matrix,
+    // which is the precondition the cooling `off` below needs to be a direction change.
+    fire(&mut state, on_local());
     daemon::tick(
         &mut state,
-        sample(noon_local() + Duration::seconds(FADE_SECS)),
+        sample(on_local() + Duration::seconds(FADE_SECS)),
     );
     let warm = state.engine.snapshot();
     assert_eq!(
@@ -802,7 +795,7 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
         CoreMsg::SetOverride {
             verb: Verb::Off,
             arg: None,
-            observed: sample(noon_local() + Duration::seconds(FADE_SECS)),
+            observed: sample(on_local() + Duration::seconds(FADE_SECS)),
             reply,
         },
     );
@@ -817,8 +810,10 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
         "and the fade is heading OUT"
     );
 
-    // A REAL transition at the `on` boundary.
-    fire(&mut state, on_local());
+    // A REAL transition at the NEXT `on` boundary (the following evening) ends the
+    // ephemeral override and resumes the schedule toward Night again.
+    let next_on = on_local() + chrono::Duration::days(1);
+    fire(&mut state, next_on);
 
     assert_eq!(
         state.override_state,
@@ -834,7 +829,7 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
     // The screen really warms, and the daemon's word follows.
     daemon::tick(
         &mut state,
-        sample(on_local() + Duration::seconds(FADE_SECS)),
+        sample(next_on + Duration::seconds(FADE_SECS)),
     );
     let committed = state
         .last_committed

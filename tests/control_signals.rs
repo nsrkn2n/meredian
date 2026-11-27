@@ -183,9 +183,14 @@ fn core_config() -> CoreConfig {
 /// 🔴 A FIXED INSTANT, NEVER `Utc::now()`. The fade machine compares samples against the anchor it
 /// recorded when the fade began, so a test built on the wall clock would depend on how long the
 /// monitor took to attach — which is exactly the flake this file must not have.
+///
+/// ⚠️ 23:00 UTC at -04:00 is 19:00 LOCAL — inside this file's manual 18:00→06:00 night. The
+/// setup `Verb::On` in the signal-counting test must actually warm the screen to produce a fade to
+/// count, and `OverrideChanged(None)` is now phase-aware (a daytime `on` targets identity). At the
+/// old 12:00 UTC anchor there was no warm leg at all and the test counted zero boundaries.
 fn anchor() -> TimeSample {
     let utc = Utc
-        .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+        .with_ymd_and_hms(2026, 1, 15, 23, 0, 0)
         .single()
         .expect("a valid civil instant");
     TimeSample {

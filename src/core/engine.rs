@@ -960,7 +960,7 @@ impl Engine {
             }
             Input::OverrideChanged {
                 override_state: new,
-                observed: _,
+                observed,
             } => {
                 // (`observe()` already ran in the prologue — do not call it again, and
                 // use the PROLOGUE's `observed` local, never a second clock sample.)
@@ -968,23 +968,30 @@ impl Engine {
                 // 🔴 CONTROL-5's decided table. `OffForNow` and `Disabled` fade to the
                 // SAME place and differ in exactly ONE output:
                 //
-                //     None       -> tint_target          arm normally
+                //     None       -> tint_target          arm normally  (at NIGHT)
+                //     None       -> Mat3::IDENTITY       arm normally  (at DAY)
                 //     OffForNow  -> Mat3::IDENTITY       arm normally  (resumes)
                 //     Disabled   -> Mat3::IDENTITY       SUPPRESSED
                 //
-                // ⚠️ THIS TABLE IS THE OVERRIDE PATH'S, and its `None` row is deliberately
-                // NOT phase-dependent: a user pressing "on" asked for the tint NOW. The
-                // SCHEDULE's own transition (`TransitionTimerFired`) IS phase-aware —
-                // `(None, Night) => tint_target`, else identity; see the `Override` doc
-                // block for the composite.
+                // ⚠️ THE `None` ROW IS PHASE-DEPENDENT, EXACTLY LIKE THE TWO OTHER
+                // ARMS (`TransitionTimerFired` at 785 and `LocationAccepted` at 927).
+                // An earlier version made "on" mean "tint NOW" regardless of the
+                // schedule. That made the engine's target disagree with the daemon's
+                // own `desired_matrix` — which IS phase-aware — so a daytime "on"
+                // warmed the screen while `meredian status --json` still reported
+                // `desired = neutral`. The Noctalia tile then showed "Neutral" over
+                // a red screen, and clicking it sent another "on": a no-op, because
+                // the engine had already reached its target. The composite table is
+                // now the SAME in all three arms, so status and pixels cannot diverge.
                 //
                 // ⚠️ `Override::enabled()` is TRUE for `OffForNow`, so `enabled()` may
                 // NOT be used to pick the target — that is exactly the boolean-fold
                 // mistake that made `Toggle` perform the forbidden transition in 04-01.
                 self.override_state = new;
-                let target = match new {
-                    Override::None => self.tint_target,
-                    Override::OffForNow | Override::Disabled => Mat3::IDENTITY,
+                let night = self.schedule.phase_at(observed.utc_now) == Phase::Night;
+                let target = match (new, night) {
+                    (Override::None, true) => self.tint_target,
+                    _ => Mat3::IDENTITY,
                 };
                 // CORE-9: `retarget` reads the CURRENT INTERPOLATED MATRIX as `from`,
                 // so a second rapid toggle reverses from wherever `t` is (CONTROL-9).
@@ -1114,8 +1121,17 @@ impl Engine {
         self.drain_schedule_notices();
         // 2. evaluate the intended phase at `utc_now` — never at a stale deadline
         let night = self.schedule.phase_at(t.utc_now) == Phase::Night;
-        // 3. emit a SNAPPED frame: abandon the in-flight fade, no residual progress
-        self.fade.snap_to(night, self.tint_target);
+        // 3. emit a SNAPPED frame: abandon the in-flight fade, no residual progress.
+        //
+        // 🔴 THE OVERRIDE IS PART OF THE SNAP, not just the phase. A resume while
+        // `OffForNow` / `Disabled` is standing must snap to NEUTRAL even at night:
+        // otherwise the screen turns red while `status` says `desired = neutral`,
+        // and the tile reports "Neutral" over a warm screen. This uses the same
+        // `(override, night)` composite as the other two target arms — passing
+        // `night && None` to `snap_to` because that helper turns a `false` into
+        // the identity end.
+        let warm = self.override_state == Override::None && night;
+        self.fade.snap_to(warm, self.tint_target);
         // 4. replace the timer intent with the next transition
         (self.schedule.transition(), self.snap_frame(t.utc_now))
     }

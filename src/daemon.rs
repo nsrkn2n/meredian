@@ -422,6 +422,21 @@ pub struct AppState {
     /// `tests/daemon_lifecycle.rs` counts by name.
     pub last_committed: Option<Mat3>,
 
+    /// 🔴 A FRAME WHOSE COMMIT FAILED AND IS STILL OWED TO THE SCREEN.
+    ///
+    /// `commit_all` records here when the adapter reports an error (a niri IPC
+    /// read can time out AFTER the write landed, so the outcome is genuinely
+    /// unknown). The next [`tick`] retries it when the engine has no fresher
+    /// frame to publish; a successful commit clears it. This is what makes the
+    /// resume snap survive a transient apply failure — the engine emits a snapped
+    /// frame ONCE, and `Fade::poll` publishes nothing at rest, so without this
+    /// field the "next tick retries" message in `CoreMsg::Resumed` was a lie.
+    ///
+    /// ⚠️ NOT A SECOND `last_committed`: this is a WISH that failed to land, and
+    /// it never changes what `applied` reports. It spells none of the forbidden
+    /// interior-mutability constructors (`tests/daemon_lifecycle.rs`).
+    pub pending_commit: Option<Frame>,
+
     /// 🔴 **09-01 / CORE-11 + AUDIT F1: THE DEADLINE THE INSERTED TRANSITION SOURCE IS ARMED FOR.**
     ///
     /// `Some((at_utc, generation))` while a one-shot source is live in the loop, `None` when
@@ -550,6 +565,8 @@ impl AppState {
             // A daemon that had never committed says `"nothing yet"`, which is the honest answer —
             // NOT a warm screen it never asked for.
             last_committed: None,
+            // No commit has failed yet, so there is nothing owed to the screen.
+            pending_commit: None,
             // 🔴 09-01 / F1: nothing is armed before a loop exists. The first fade tick is what
             // arms the schedule's first deadline, and the slot's doc above says why each field is
             // here rather than inside the engine.
@@ -1060,18 +1077,33 @@ pub fn commit_all(state: &mut AppState, frame: &Frame) -> Result<usize, AdapterE
     // so a frame the adapter could NOT write never reaches `last_committed` and can never be
     // reported as `applied`. That is the whole difference between this field and a cache of "what
     // the engine wanted": the wanted frame is a wish, and only the reconciled one is a fact.
-    let written = state
+    match state
         .reconciler
-        .reconcile(&mut *state.backend, frame, &selected)?;
-    // 🔴 ON `Ok` — **INCLUDING `Ok(0)`** — AND THE `Ok(0)` HALF IS THE SUBTLE ONE. Zero writes
-    // means the reconciler's diff found every live output already carrying this frame's payload:
-    // the screen DOES hold the frame the daemon believes is applied, so "applied" is true and
-    // recording it is correct. The reading where `Ok(0)` would mean "nothing happened, report
-    // nothing yet" would make `applied` a count of writes rather than a statement about the screen,
-    // and a daemon between two identical frames would flip back to `"nothing yet"` for no reason a
-    // user could see.
-    state.last_committed = Some(frame.matrix);
-    Ok(written)
+        .reconcile(&mut *state.backend, frame, &selected)
+    {
+        Ok(written) => {
+            // 🔴 ON `Ok` — **INCLUDING `Ok(0)`** — AND THE `Ok(0)` HALF IS THE SUBTLE ONE. Zero writes
+            // means the reconciler's diff found every live output already carrying this frame's payload:
+            // the screen DOES hold the frame the daemon believes is applied, so "applied" is true and
+            // recording it is correct. The reading where `Ok(0)` would mean "nothing happened, report
+            // nothing yet" would make `applied` a count of writes rather than a statement about the screen,
+            // and a daemon between two identical frames would flip back to `"nothing yet"` for no reason a
+            // user could see.
+            state.last_committed = Some(frame.matrix);
+            // A frame that actually landed (or was confirmed already applied) supersedes any
+            // older failed frame owed to the screen.
+            state.pending_commit = None;
+            Ok(written)
+        }
+        Err(e) => {
+            // 🔴 KEEP THE FRAME. `Fade::poll` emits nothing at rest, so a failed resume snap
+            // (or a failed override write) would otherwise be lost forever — the next tick
+            // has no frame to retry with. `last_committed` stays untouched: a wish that
+            // failed to land is still not a fact about the screen.
+            state.pending_commit = Some(*frame);
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,7 +1330,12 @@ pub fn tick(state: &mut AppState, sample: TimeSample) -> TickOutcome {
     let frame = match frame {
         Some(f) => Some(f),
         None if topology_changed => Some(current_frame(state, sample.utc_now)),
-        None => None,
+        // 🔴 A FAILED COMMIT IS RETRIED HERE. The engine publishes nothing at rest, so
+        // without this branch a one-shot frame (the resume snap, or the frame an
+        // override change emitted) disappears on error and "the next tick retries"
+        // in the journal is false. `commit_all` re-stores the frame if this retry
+        // fails too, and clears it on success.
+        None => state.pending_commit.take(),
     };
 
     // 4. Reconcile — through [`commit_all`], the one named commit path. An apply error must reach
@@ -1794,6 +1831,21 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             // mirror from ever being two answers.
             let next = control::apply(state.override_state, verb, arg);
             set_override(state, next, observed);
+
+            // 🔴 AN EXPLICIT CLICK MUST REACH THE SCREEN, even when the override value
+            // did not change. The reconciler's applied map is a cache of what we last
+            // wrote, and a niri IPC timeout can leave it believing "neutral" while
+            // the compositor is still warm — in which case the diff in `reconcile`
+            // would skip the write and the click would look refused. Dropping the
+            // cache and queuing the CURRENT frame makes the next tick rewrite every
+            // live output, which is the only honest way to honour the click without
+            // a CTM read-back (niri's `verify` cannot answer).
+            //
+            // The write happens on the next 20 Hz tick, not inline: this handler is
+            // also the D-Bus reply path, and the reply must stay a pure state change.
+            state.reconciler.invalidate();
+            state.pending_commit = Some(current_frame(state, observed.utc_now));
+
             // ⚠️ A REFUSED transition is INVISIBLE here and that is DELIBERATE. The
             // forbidden `off-for-now -> disabled` returns `current` unchanged, so
             // `reply` says what IS true rather than inventing an error. `Status()` is
