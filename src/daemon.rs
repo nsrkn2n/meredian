@@ -2105,19 +2105,31 @@ pub fn install_signals(
 }
 
 // ---------------------------------------------------------------------------
-// Thread 2 — a NAMED SKELETON carrying no zbus connection
+// Thread 2 — the NAMED bus thread that owns the well-known name
 // ---------------------------------------------------------------------------
 
 /// The name thread 2 runs under. A test asserts it, because "thread 2 exists" should not be a claim
 /// about a comment.
 pub const SECONDARY_THREAD_NAME: &str = "meredian-dbus";
 
+/// How often the secondary thread verifies that it still owns `org.meredian.Meredian`.
+///
+/// 🔴 zbus requests the name ONCE at `build()` and — with the default name flags — does NOT watch
+/// `NameLost`: once the bus takes the name away (another client's `ReplaceExisting`, an explicit
+/// `ReleaseName`, a reconnect that drops the name), zbus keeps believing it is still the owner and
+/// every `meredian status|on|off` CLI call fails with "no daemon is running on this session bus".
+/// A slow poll on the thread that HOLDS the name-holding connection is the recovery path: no new
+/// `calloop` wakeup, no new slot on `AppState`, and no work while the name is healthy.
+#[cfg(feature = "dbus")]
+const NAME_OWNERSHIP_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// LIFECYCLE-1's second thread, as a skeleton.
 ///
-/// ⚠️ **It carries nothing, on purpose.** zbus is Phase 4, and adding it now would put it in
-/// `[dependencies]`, which `meredian-ci`'s `BANNED_DEPS` and two needles in `tests/core_boundary.rs`
-/// all contest. So the thread exists, is named, is started, and parks on a receiver that owns
-/// nothing. Phase 4 inherits a named thread rather than a redesign.
+/// ⚠️ **It owns exactly one thing: the connection that holds `org.meredian.Meredian`.** That is
+/// deliberate — zbus is an optional dependency behind the `dbus` feature, so a build without bus
+/// support still gets the named skeleton thread, while a bus build keeps the name alive HERE.
+/// `AppState` never owns the name-holding connection (its `control_conn` is the separate broadcast
+/// connection), which is what keeps the teardown graph acyclic.
 ///
 /// 🔴 **`_inward` IS THE LOOP'S OWN SENDER, NOT A SECOND CHANNEL.** `run_code` already builds one
 /// `calloop::channel::channel()` for `CoreMsg` and hands the sender out; thread 2 now receives that
@@ -2167,11 +2179,33 @@ pub fn start_secondary_thread(
             // drop, which is what stops this thread and the loop.
             #[cfg(feature = "dbus")]
             let _connection = serve_control_plane(inward, offset);
+            #[cfg(feature = "dbus")]
+            let mut name_problem: Option<String> = None;
             #[cfg(not(feature = "dbus"))]
             let _ = (inward, offset);
 
-            // STEP 3 — park, holding `_connection` alive, until the stop sender drops. `recv`
-            // returns the instant every sender is gone, so `drop(_tx2)` then `join()` cannot hang.
+            // STEP 3 — park, holding `_connection` alive, until the stop sender drops.
+            //
+            // 🔴 The TIMED park is the name-recovery watchdog. A plain blocking `recv()` held the
+            // name-holding connection alive but could never notice that the bus had taken
+            // `org.meredian.Meredian` away (zbus's default name flags install no `NameLost`
+            // watcher), leaving a healthy daemon that every CLI verb reported as "no daemon".
+            // `recv_timeout` keeps the SAME stop contract: `Disconnected` breaks immediately, so
+            // `drop(tx)` then `join()` still cannot hang. A timeout runs [`ensure_bus_name`] on
+            // this thread — the one that OWNS the connection — and adds no timer to `AppState`.
+            #[cfg(feature = "dbus")]
+            loop {
+                match rx.recv_timeout(NAME_OWNERSHIP_CHECK_PERIOD) {
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(connection) = _connection.as_ref() {
+                            ensure_bus_name(connection, &mut name_problem);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            #[cfg(not(feature = "dbus"))]
             while rx.recv().is_ok() {}
         })
         .expect("spawn the named secondary thread");
@@ -2470,6 +2504,79 @@ pub fn serve_control_plane_at(
     }
 }
 
+/// Print a name-ownership problem only when its text CHANGES, so a 5-second poll against a bus
+/// that keeps refusing cannot fill the journal. `None` again means "healthy", which re-arms the
+/// latch for the next failure.
+#[cfg(feature = "dbus")]
+fn report_name_problem(slot: &mut Option<String>, text: String) {
+    if slot.as_deref() == Some(text.as_str()) {
+        return;
+    }
+    eprintln!("meredian: {text}");
+    *slot = Some(text);
+}
+
+/// Verify the well-known name is still ours; if it is not, ask the bus for it again.
+///
+/// 🔴 `release_name` BEFORE `request_name` is load-bearing. zbus caches `NameStatus::Owner` and
+/// returns `AlreadyOwner` from `request_name_with_flags` without going to the bus at all when that
+/// cache says we own it — which is exactly the state after the bus has taken the name away. The
+/// release clears that cache (and tells the bus), so the subsequent request is a real `RequestName`.
+///
+/// ⚠️ NO `ReplaceExisting`. If another client owns the name we wait for it to go away rather than
+/// steal it: stealing is what makes two daemons trade the name back and forth. A failure here is
+/// logged through [`report_name_problem`] and retried on the next poll — the tint loop is untouched.
+#[cfg(feature = "dbus")]
+fn ensure_bus_name(connection: &zbus::blocking::Connection, last_problem: &mut Option<String>) {
+    let bus_name = zbus::names::BusName::from_static_str(control::BUS_NAME)
+        .expect("BUS_NAME is a valid well-known name");
+    let owned = match zbus::blocking::fdo::DBusProxy::new(connection) {
+        Ok(proxy) => match proxy.name_has_owner(bus_name) {
+            Ok(owned) => owned,
+            Err(e) => {
+                report_name_problem(
+                    last_problem,
+                    format!(
+                        "could not check ownership of {} ({e}); will retry",
+                        control::BUS_NAME
+                    ),
+                );
+                return;
+            }
+        },
+        Err(e) => {
+            report_name_problem(
+                last_problem,
+                format!(
+                    "could not check ownership of {} ({e}); will retry",
+                    control::BUS_NAME
+                ),
+            );
+            return;
+        }
+    };
+    if owned {
+        if last_problem.take().is_some() {
+            eprintln!("meredian: owns the D-Bus name {} again", control::BUS_NAME);
+        }
+        return;
+    }
+    let _ = connection.release_name(control::BUS_NAME);
+    match connection.request_name(control::BUS_NAME) {
+        Ok(()) => {
+            last_problem.take();
+            eprintln!("meredian: re-acquired the D-Bus name {}", control::BUS_NAME);
+        }
+        Err(e) => report_name_problem(
+            last_problem,
+            format!(
+                "could not re-acquire {} ({e}); will retry",
+                control::BUS_NAME
+            ),
+        ),
+    }
+}
+
 /// The ONE body both entry points share: register the interface, claim the name, build, and hand
 /// the loop its broadcast connection.
 ///
@@ -2502,6 +2609,13 @@ fn serve_control_plane_on(
     let plane = control::dbus_iface::Meredian::new(ControlPlane::new(inward, offset));
     match builder
         .serve_at(control::BUS_PATH, plane)
+        // 🔴 Make the no-steal / no-yield guarantee EXPLICIT. These are zbus's defaults, but an
+        // `AllowReplacement` request is what lets a rival's `ReplaceExisting` take the name away
+        // from under us in the first place (Perplexity, CVE-2008-4311). `DoNotQueue` is always on.
+        .map(|b| {
+            b.allow_name_replacements(false)
+                .replace_existing_names(false)
+        })
         .and_then(|b| b.name(control::BUS_NAME))
         .and_then(|b| b.build())
     {
