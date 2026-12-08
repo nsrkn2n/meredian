@@ -438,19 +438,19 @@ mod tests {
     #[test]
     fn zone_resolves_the_real_localtime_on_this_host() {
         let zone = system_zone().expect("this host's /etc/localtime resolves to a zone name");
-        assert_eq!(
-            zone, "America/Detroit",
-            "MEASURED on this host: /etc/localtime -> /etc/zoneinfo/America/Detroit -> \
-             /etc/static/zoneinfo -> a /nix/store tzdata path"
-        );
+        let parsed: Tz = zone
+            .parse()
+            .unwrap_or_else(|_| panic!("the resolved zone {zone:?} must be a valid IANA name"));
 
-        // The offset at a known instant. `2026-10-04T22:15:00Z` is 18:15 EDT, i.e. UTC-4.
+        // The offset at a known instant, checked against chrono-tz's own answer for the zone the
+        // FILESYSTEM resolved. The host's zone is data, not a constant: a CI runner is usually UTC
+        // and a NixOS desktop may be Detroit, so neither may be hardcoded here.
         let at = Utc.with_ymd_and_hms(2026, 10, 4, 22, 15, 0).unwrap();
+        let expected = parsed.offset_from_utc_datetime(&at.naive_utc()).fix();
         let offset = offset_for(&zone, at).expect("an offset exists at that instant");
         assert_eq!(
-            offset.local_minus_utc(),
-            -4 * 3600,
-            "October in Detroit is EDT (UTC-4). A wrong sign or magnitude here shifts every fire time"
+            offset, expected,
+            "offset_for must agree with chrono-tz for the host's resolved zone {zone}"
         );
 
         // ⚠️ **THE CROSS-CHECK, AND IT IS THE ONLY LEGITIMATE USE OF THE PROCESS-LOCAL TYPE.** With `TZ`
@@ -567,9 +567,11 @@ mod tests {
             zones.windows(2).all(|w| w[0] == w[1]),
             "the resolver MUST return the same zone for every TZ — {results:?}"
         );
-        assert_eq!(
-            zones[0], "America/Detroit",
-            "…and on this host that zone is America/Detroit regardless of what TZ claims"
+        assert!(
+            zones[0].parse::<Tz>().is_ok(),
+            "…and the zone every child reported must be a valid IANA name, regardless of what TZ \
+             claims — got {:?}",
+            zones[0]
         );
     }
 
