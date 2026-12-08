@@ -19,7 +19,7 @@ environment that supports the feature.
 > technical reference — all of it describes features Meredian actually ships.
 
 - [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Configuration basics](#configuration-basics)
-- [Everyday commands](#everyday-commands) · [Troubleshooting](#troubleshooting) · [Technical reference](#how-it-works) · [Known limitations](#known-limitations)
+- [Everyday commands](#everyday-commands) · [Troubleshooting](#troubleshooting) · [Technical reference](#how-it-works) · [Limits](#known-limitations)
 
 ## Features
 
@@ -76,7 +76,7 @@ can actually do.
 
 Meredian is not a drop-in replacement for every night-light tool yet:
 GNOME/Mutter, KWin and X11 are **probe-only** today, and upstream niri does not
-expose the action Meredian needs. See [Known limitations](#known-limitations)
+expose the action Meredian needs. See the [limits section](#known-limitations)
 before you decide. If your compositor has a real 3×3 CTM surface, Meredian's
 combination of solar scheduling, elevation overrides, polar handling, fades,
 per-output control and D-Bus control is the thing no other daemon bundles into
@@ -616,7 +616,7 @@ scheduling, fade, output-selection and D-Bus control layers are implemented and
 covered by an automated test suite. The niri backend needs a compositor fork;
 GNOME/Mutter, KWin and X11 are probe-only — they report what they find but do
 not write a tint. Real-desktop testing on those compositors is the main open
-work; see [CONTRIBUTING.md](CONTRIBUTING.md) and [Known limitations](#known-limitations).
+work; see [CONTRIBUTING.md](CONTRIBUTING.md) and the [limits section](#known-limitations).
 
 ## License
 
