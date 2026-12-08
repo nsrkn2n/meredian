@@ -20,4 +20,4 @@
 # `use`/`mod` declaration reordering, with no logic change (proven by the full suite and the
 # core-boundary gate re-run after it, and by the repo containing no `macro_rules` / `#[macro_use]`
 # so declaration order cannot affect macro resolution).
-a529867390ae70f3c338d0b1b8c52f7780597910
+52e07406aff602ecd6e7325cccb6cc74522d562b
