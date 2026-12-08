@@ -49,12 +49,13 @@
 //!
 //! # THE GATES THAT READ `.planning/`
 //!
-//! Gate 9 `include_str!`s the phase's four plan files and `REQUIREMENTS.md`. `.planning/` is
-//! gitignored via `.git/info/exclude` and is this repository's local evidence store: the plans must
+//! Gate 9 reads the phase's four plan files and `REQUIREMENTS.md` at RUNTIME. `.planning/` is
+//! gitignored via `.git/info/exclude` and is this repository's LOCAL evidence store: the plans must
 //! carry `requirements: []` (D15) and the requirements file must still record Phase 8 as
-//! zero-requirement. This target therefore compiles only where `.planning/` is present on disk —
-//! which is the tree this gate belongs to, and a missing directory fails LOUDLY at compile time
-//! rather than passing quietly.
+//! zero-requirement. Where the directory is present (a local checkout) those claims are asserted.
+//! A fresh CI checkout has no `.planning/`, so the gate reports that it is skipping and passes —
+//! the alternative was a compile-time `include_str!` failure that made the whole suite unbuildable
+//! outside the local evidence tree.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,29 +91,13 @@ const DAEMON_LIFECYCLE: &str = include_str!(concat!(
 /// The manifest — D1's no-new-dependency claim.
 const MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
 
-/// The phase's four plans, whose frontmatter carries `requirements: []` (D15).
-const PLAN_01: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/.planning/phases/08-niri-backend/08-01-PLAN.md"
-));
-const PLAN_02: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/.planning/phases/08-niri-backend/08-02-PLAN.md"
-));
-const PLAN_03: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/.planning/phases/08-niri-backend/08-03-PLAN.md"
-));
-const PLAN_04: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/.planning/phases/08-niri-backend/08-04-PLAN.md"
-));
-
-/// The requirements file, which must still record Phase 8 as carrying 0 of the 76 (D15).
-const REQUIREMENTS: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/.planning/REQUIREMENTS.md"
-));
+/// A local-only planning document, read at runtime because `.planning/` is git-excluded evidence.
+///
+/// `None` means the checkout does not carry the file (a fresh CI checkout never does); gate 9
+/// reports the skip instead of failing to compile on a missing `include_str!` path.
+fn planning_doc(relative: &str) -> Option<String> {
+    fs::read_to_string(manifest().join(".planning").join(relative)).ok()
+}
 
 // ---------------------------------------------------------------------------
 // Helpers — code lines, string-literal data, and the file walk
@@ -701,16 +686,38 @@ fn the_json_wire_forms_are_null_and_never_the_rust_ism() {
 /// frontmatter says `requirements: []`, and `REQUIREMENTS.md` still records Phase 8 as carrying
 /// **0** of the 76. **Never run `requirements mark-complete`** — there is nothing to mark.
 ///
-/// Mutation it springs: any requirement ID added to a plan's frontmatter, or a Phase-8 tick added
-/// to the requirements ledger.
+/// `.planning/` is git-excluded local evidence, so a fresh CI checkout has none of these files.
+/// In that case the test reports the skip and passes; locally, where the files exist, every claim
+/// is still asserted. Mutation it springs: any requirement ID added to a plan's frontmatter, or a
+/// Phase-8 tick added to the requirements ledger.
 #[test]
 fn no_requirements_churn_for_phase_eight() {
-    for (name, plan) in [
-        ("08-01", PLAN_01),
-        ("08-02", PLAN_02),
-        ("08-03", PLAN_03),
-        ("08-04", PLAN_04),
-    ] {
+    let plan_paths = [
+        ("08-01", "phases/08-niri-backend/08-01-PLAN.md"),
+        ("08-02", "phases/08-niri-backend/08-02-PLAN.md"),
+        ("08-03", "phases/08-niri-backend/08-03-PLAN.md"),
+        ("08-04", "phases/08-niri-backend/08-04-PLAN.md"),
+    ];
+    let mut plans = Vec::new();
+    for (name, relative) in plan_paths {
+        let Some(plan) = planning_doc(relative) else {
+            eprintln!(
+                "skipping Phase 8 requirements gate: local evidence file .planning/{relative} \
+                 is absent (git-excluded; expected in a fresh CI checkout)"
+            );
+            return;
+        };
+        plans.push((name, plan));
+    }
+    let Some(requirements) = planning_doc("REQUIREMENTS.md") else {
+        eprintln!(
+            "skipping Phase 8 requirements gate: local evidence file .planning/REQUIREMENTS.md \
+             is absent (git-excluded; expected in a fresh CI checkout)"
+        );
+        return;
+    };
+
+    for (name, plan) in plans {
         assert!(
             plan.lines().any(|l| l.trim() == "requirements: []"),
             "🔴 mutation: {name}-PLAN.md's frontmatter no longer carries `requirements: []`. Phase \
@@ -718,7 +725,7 @@ fn no_requirements_churn_for_phase_eight() {
         );
     }
     assert!(
-        REQUIREMENTS.contains("carries **0** of the 76 v0.1 requirements"),
+        requirements.contains("carries **0** of the 76 v0.1 requirements"),
         "🔴 mutation: REQUIREMENTS.md no longer records Phase 8 as zero-requirement. The phase's \
          whole accountability model (evidence, not boxes) rests on this line staying true"
     );
