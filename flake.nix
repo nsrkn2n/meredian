@@ -18,16 +18,20 @@
         meredian = pkgs.callPackage ./nix/package.nix { };
       });
 
-      # `nix run github:nsrkn2n/meredian -- probe` needs an apps output;
-      # without it the flake can be built and imported but not run directly.
+      # `nix run github:nsrkn2n/meredian -- probe` needs a real app output:
+      # apps entries must be `{ type = "app"; program = "..." }`, not a derivation.
       apps = forAllSystems (
         pkgs:
         let
           pkg = pkgs.callPackage ./nix/package.nix { };
+          app = {
+            type = "app";
+            program = pkgs.lib.getExe pkg;
+          };
         in
         {
-          default = pkg;
-          meredian = pkg;
+          default = app;
+          meredian = app;
         }
       );
 
