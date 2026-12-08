@@ -827,10 +827,7 @@ fn off_for_now_resumes_at_the_next_scheduled_transition() {
     );
 
     // The screen really warms, and the daemon's word follows.
-    daemon::tick(
-        &mut state,
-        sample(next_on + Duration::seconds(FADE_SECS)),
-    );
+    daemon::tick(&mut state, sample(next_on + Duration::seconds(FADE_SECS)));
     let committed = state
         .last_committed
         .expect("the resumed fade committed a frame");
