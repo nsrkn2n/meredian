@@ -1,9 +1,25 @@
+<p align="center">
+  <img src="logo.png" alt="Meredian — a red-to-orange circle beside the word Meredian" width="600">
+</p>
+
 # Meredian
 
 A night-light daemon for Linux desktops. Meredian applies a warm tint to your
 displays by driving the compositor's **color matrix** (CTM) control surface —
 on a schedule, with smooth fades — on any window manager or desktop
 environment that supports the feature.
+
+[![CI](https://github.com/nsrkn2n/meredian/actions/workflows/ci.yml/badge.svg)](https://github.com/nsrkn2n/meredian/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nsrkn2n/meredian)](https://github.com/nsrkn2n/meredian/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
+
+> **New here?** Start with [Get started](#get-started), [Configuration basics](#configuration-basics) and
+> [Troubleshooting](#troubleshooting). Everything from [How It Works](#how-it-works) onward is the detailed
+> technical reference — all of it describes features Meredian actually ships.
+
+- [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Configuration basics](#configuration-basics)
+- [Everyday commands](#everyday-commands) · [Troubleshooting](#troubleshooting) · [Technical reference](#how-it-works) · [Known limitations](#known-limitations)
 
 ## Features
 
@@ -40,6 +56,194 @@ environment that supports the feature.
 - **On/off switch** — daemon can be toggled (e.g. from a keybind calling the daemon).
 - **Compositor backends** — a small adapter layer translates Meredian's neutral core
   into whatever control surface each WM/DE exposes.
+
+## Why Meredian?
+
+Tools like `hyprsunset`, `wlsunset`, `redshift` and `gammastep` solve the same
+basic problem: make the screen warmer at night. Meredian is built around a
+different control surface and a different standard of honesty about what it
+can actually do.
+
+| | Typical night-light tool | Meredian |
+|---|---|---|
+| **What it changes** | Often a gamma ramp or a compositor-specific night-light switch | The compositor's **3×3 color matrix (CTM)** — no gamma-LUT write path |
+| **Where the time comes from** | A fixed schedule, or one location source | Four-tier chain: config coordinates → manual times → GeoClue2 → cached fix; every failure is advisory, never fatal |
+| **High latitudes** | A day without a sunset can leave the screen stuck | The **polar policy** treats a no-crossing day as that phase and re-evaluates at midnight |
+| **Fades** | Often a step change, or a short gamma animation | Configurable matrix interpolation for warming and cooling, with separate durations |
+| **Multiple monitors** | Usually all outputs together | Per-output selection with a documented name-resolution chain and warnings for unmatched selectors |
+| **What you can see** | "On" / "off" | `meredian status`, `meredian outputs --json` and `meredian probe` report the actual backend, verified state and refusal text |
+| **Compositor support** | One compositor, one method | An adapter layer, with Hyprland CTM working today, a niri fork path, and probe-only reporting elsewhere |
+
+Meredian is not a drop-in replacement for every night-light tool yet:
+GNOME/Mutter, KWin and X11 are **probe-only** today, and upstream niri does not
+expose the action Meredian needs. See [Known limitations](#known-limitations)
+before you decide. If your compositor has a real 3×3 CTM surface, Meredian's
+combination of solar scheduling, elevation overrides, polar handling, fades,
+per-output control and D-Bus control is the thing no other daemon bundles into
+one service.
+
+## Get started
+
+### Requirements
+
+- **Linux with a Wayland session.** Meredian reads `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`; it does not use `DISPLAY`.
+- **A compositor with a color-matrix control surface:**
+  - **Hyprland** — needs `hyprctl` on your `PATH` and the `hyprland_ctm_control_manager_v1` protocol. Check with `meredian probe`.
+  - **niri** — needs a fork that adds the `ColorMatrix` output action and a working `$NIRI_SOCKET`. Upstream niri cannot be tinted by Meredian.
+  - **GNOME/Mutter, KWin and X11** — `meredian probe` can inspect them, but there is no write path yet.
+- **For automatic sunrise/sunset times:** GeoClue2, plus the shipped `org.meredian.Meredian.desktop` file authorised with it. You can skip GeoClue entirely by putting `lat` and `lon` in the config, or by using a manual schedule.
+
+> [!NOTE]
+> Meredian changes the colors **your display shows**. It does not alter the files, photos or videos themselves.
+
+### Install
+
+**Try it first, no install:**
+
+```sh
+nix run github:nsrkn2n/meredian -- probe
+```
+
+**Nix / Home Manager (recommended).** Add this flake as a Home Manager input and import
+`inputs.meredian.homeModules.default`. Then enable it:
+
+```nix
+services.meredian.enable = true;
+
+services.meredian.settings = {
+  schedule.mode = "auto";
+  tint.temperature = 4000;
+};
+```
+
+Apply with `home-manager switch`. This installs the binary, writes `~/.config/meredian/config.toml` from
+`settings`, and sets up a systemd user service that starts with your graphical session and resets the tint
+when it stops.
+
+**Nix build, no module.** From a checkout of this repository:
+
+```sh
+nix build
+./result/bin/meredian probe
+```
+
+**Build from source.** Rust 1.88 or newer:
+
+```sh
+cargo build --release
+./target/release/meredian probe
+```
+
+### Quick start
+
+1. Check what your compositor supports:
+
+   ```console
+   $ meredian probe
+   ```
+
+2. Create `~/.config/meredian/config.toml` (or set `$XDG_CONFIG_HOME`):
+
+   ```toml
+   [schedule]
+   mode = "manual"   # try "auto" for real sunrise/sunset times
+   on = "20:00"      # start warming at 8 pm
+   off = "07:00"     # return to normal at 7 am
+
+   [tint]
+   temperature = 4500.0
+   ```
+
+3. Validate the file before starting the daemon:
+
+   ```console
+   $ meredian check-config ~/.config/meredian/config.toml
+   meredian: /home/you/.config/meredian/config.toml is valid
+   ```
+
+4. Start it:
+
+   ```console
+   $ meredian run
+   ```
+
+5. In another terminal, see what it decided:
+
+   ```console
+   $ meredian status
+   $ meredian outputs
+   ```
+
+`meredian run` stays in the foreground. For an always-on setup, use the Home Manager module above or run the
+shipped `packaging/meredian.service` as a systemd user service.
+
+### Configuration basics
+
+The config file lives at `$XDG_CONFIG_HOME/meredian/config.toml`, or `~/.config/meredian/config.toml` when
+that variable is unset. A missing file is not an error — the defaults apply.
+
+| What you want | Where to set it |
+|---|---|
+| Follow sunrise and sunset automatically | `[schedule] mode = "auto"` (GeoClue2 supplies your location) |
+| Use fixed on/off times | `[schedule] mode = "manual"` with `on` and `off` as `HH:MM` |
+| Skip GeoClue completely | `[location] lat` and `lon` (or use a manual schedule) |
+| Warmer or cooler tint | `[tint] temperature` in Kelvin — lower is warmer, default `4500.0` |
+| Softer or stronger tint | `[tint] intensity` from `0.0` to `1.0` |
+| Longer or shorter fades | `[fade] duration_secs`, or `warm_secs` / `cool_secs` separately |
+| Tint only some monitors | `[outputs] include = ["DP-1"]`, and/or `exclude = [...]` |
+
+All keys are optional. `[outputs] include = []` means **all** monitors, never "none". For the complete rules,
+see [Tint Specification](#tint-specification), [Fade Specification](#fade-specification) and
+[Selecting Outputs](#selecting-outputs) below.
+
+### Everyday commands
+
+| Command | What it does |
+|---|---|
+| `meredian run [--config <path>]` | Start the daemon and its fade schedule |
+| `meredian check-config <path.toml>` | Check a config file before starting |
+| `meredian probe` | Check what your compositor supports |
+| `meredian status` | See the current tint and schedule state |
+| `meredian status --json` | The same daemon state as one line of JSON, for scripts |
+| `meredian outputs [--json]` | See every monitor and whether it is selected |
+| `meredian toggle` | Flip a running daemon on or off — handy for a keybind |
+| `meredian on` / `meredian off` | Give control back to the schedule / pause the tint for now |
+| `meredian reset [--quiet]` | Restore normal colors |
+
+`meredian help` or `meredian --help` prints the full usage.
+
+### Troubleshooting
+
+**The screen never changes on Hyprland.** Run `meredian probe`. If it reports `render:non_shader_cm=3`, the
+compositor is ignoring color writes for ordinary window content. Set it to `1`:
+
+```sh
+hyprctl keyword render:non_shader_cm 1
+```
+
+Meredian reports this setting but never changes it for you. If the value is already `1` and fullscreen video or
+games still look normal, check `render:non_shader_cm_interop` too (set it to `2` if it is `0`); fullscreen
+content can bypass the external tint by design.
+
+**Sunrise/sunset times are missing or wrong.** GeoClue2 may not know you are authorised. Install the shipped
+`org.meredian.Meredian.desktop` file in `~/.local/share/applications/` (or `/usr/share/applications/` when
+packaging), then authorise it with GeoClue. See [docs/geoclue-authorization.md](docs/geoclue-authorization.md).
+To skip GeoClue entirely, set `[location] lat` and `lon`, or use a manual schedule.
+
+**A monitor name does not match, or nothing gets tinted.** An unknown selector warns once and tints **all**
+monitors until it resolves. Run `meredian outputs` and compare its names with what your compositor reports
+(`hyprctl monitors -j` on Hyprland). See [docs/outputs-report.md](docs/outputs-report.md).
+
+**niri refuses the request.** You need the niri fork with the `ColorMatrix` output action and a working
+`$NIRI_SOCKET`; upstream niri has no such action. The fork also offers no read-back, so a successful write is
+reported as "applied, not verifiable" rather than as a confirmed tint. See
+[docs/niri-backend.md](docs/niri-backend.md).
+
+**The fade takes 30 minutes with no config file.** With no config file at all, the built-in fallback fade is
+1800 seconds. Writing a config file — even one without a `[fade]` table — uses the documented 3-second default.
+
+**Not sure the config is valid.** `meredian check-config <path.toml>` exits with an error and names the bad key
+instead of starting with a broken file.
 
 ## How It Works
 
@@ -394,9 +598,25 @@ is not a mystery:
   Meredian's own application budget, not a niri guarantee; see
   [docs/niri-backend.md](docs/niri-backend.md) for the full contract.
 
+## More documentation
+
+- [docs/color-science.md](docs/color-science.md) — why the temperature setting works the way it does
+- [docs/geoclue-authorization.md](docs/geoclue-authorization.md) — authorising automatic location
+- [docs/niri-backend.md](docs/niri-backend.md) — the niri fork and its limits
+- [docs/outputs-report.md](docs/outputs-report.md) — reading `meredian outputs`
+- [docs/polar-policy.md](docs/polar-policy.md) — what happens above the polar circles
+
+Run `meredian --help` for the command reference. Contributions are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Status
 
-Work in progress — scaffold only.
+Meredian v0.1 ("First Light") is released. The Hyprland CTM backend and the
+scheduling, fade, output-selection and D-Bus control layers are implemented and
+covered by an automated test suite. The niri backend needs a compositor fork;
+GNOME/Mutter, KWin and X11 are probe-only — they report what they find but do
+not write a tint. Real-desktop testing on those compositors is the main open
+work; see [CONTRIBUTING.md](CONTRIBUTING.md) and [Known limitations](#known-limitations).
 
 ## License
 

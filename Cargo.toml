@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.88"
 description = "A night-light daemon for WMs/DEs supporting display color-matrix (CTM) control: schedule warm tints via geoclue sunrise/sunset or manual times, with smooth fades."
 license = "GPL-3.0-or-later"
+repository = "https://github.com/nsrkn2n/meredian"
+readme = "README.md"
+keywords = ["wayland", "hyprland", "niri", "night-light", "color-matrix"]
+categories = ["command-line-utilities", "date-and-time", "os"]
 
 [lib]
 name = "meredian"

@@ -18,6 +18,19 @@
         meredian = pkgs.callPackage ./nix/package.nix { };
       });
 
+      # `nix run github:nsrkn2n/meredian -- probe` needs an apps output;
+      # without it the flake can be built and imported but not run directly.
+      apps = forAllSystems (
+        pkgs:
+        let
+          pkg = pkgs.callPackage ./nix/package.nix { };
+        in
+        {
+          default = pkg;
+          meredian = pkg;
+        }
+      );
+
       # Import as `inputs.meredian.homeModules.default` in a home-manager
       # configuration; `services.meredian.enable = true;` is the whole setup.
       homeModules.default = import ./nix/home-manager.nix;

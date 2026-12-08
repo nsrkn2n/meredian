@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README and troubleshooting
+    url: https://github.com/nsrkn2n/meredian#readme
+    about: Start here for install steps, configuration basics and troubleshooting.
+  - name: Contributing and where help is needed
+    url: https://github.com/nsrkn2n/meredian/blob/main/CONTRIBUTING.md
+    about: See the live-testing and backend work we most need contributors for.
