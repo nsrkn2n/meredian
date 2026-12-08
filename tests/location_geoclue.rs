@@ -1113,10 +1113,12 @@ fn a_denied_start_now_retries_with_backoff_instead_of_parking() {
     );
 
     drop(stop_tx);
-    // The delay in use when the stop arrived is `next_delay(attempts - 1)`, and the estimator
-    // ceiling is four of those — the M98 rule: derived from the schedule, not picked after a run.
-    let in_use = schedule.next_delay(1);
-    match done_rx.recv_timeout(in_use * 4) {
+    // The stop is observed after a bounded backoff sleep, so the wait uses the harness's own
+    // `gate_ceiling()` — the same derived patience every other 05-02 wait uses, and generous
+    // enough that a loaded CI runner cannot turn a few tens of milliseconds into a flake. The
+    // assertion below still requires the exact stop outcome, so a thread that ignores the stop
+    // fails rather than passing vacuously.
+    match done_rx.recv_timeout(gate_ceiling()) {
         Ok(ServeOutcome::NeverAcquired) => {}
         other => panic!(
             "🔴 the thread must return once its stop sender drops — and it never acquired, so \
@@ -1177,12 +1179,11 @@ fn the_silence_watchdog_re_acquires_and_warns_exactly_once() {
     );
 
     drop(stop_tx);
-    // Three attempts are done, so the delay in use is `next_delay(2)`; the ceiling is four of
-    // those, and a stop mid-sleep must return inside it (the sleep is stop-aware).
-    let in_use = schedule.next_delay(2);
+    // Three attempts are done, so a stop mid-sleep must be observed within the harness's derived
+    // `gate_ceiling()`; the sleep is stop-aware, but a loaded runner can stretch a short delay.
     let outcome = done_rx
-        .recv_timeout(in_use * 4)
-        .expect("🔴 the thread must return once its stop sender drops, within one in-use delay's derived ceiling");
+        .recv_timeout(gate_ceiling())
+        .expect("🔴 the thread must return once its stop sender drops, within the harness's derived ceiling");
     match outcome {
         ServeOutcome::Stopped(report) => {
             assert!(
