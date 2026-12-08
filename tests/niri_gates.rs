@@ -735,21 +735,65 @@ fn no_requirements_churn_for_phase_eight() {
 // Gate 10 — no new dependency: the manifest names no niri crate
 // ---------------------------------------------------------------------------
 
-/// `Cargo.toml` declares no niri crate — D1's "no new dependency" as a manifest fact.
+/// `Cargo.toml` declares no niri DEPENDENCY — D1's "no new dependency" as a manifest fact.
 ///
 /// The adapter speaks the fork's own newline-framed JSON through the `serde_json` this crate
 /// already carries for `meredian outputs --json`; the published `niri-ipc` crate cannot even
 /// construct the request (its `OutputAction` has no `ColorMatrix`). A dependency added to make
 /// this work would be a new surface, not a convenience.
 ///
+/// The word "niri" in `[package].keywords` is DISCOVERY metadata, not a crate declaration — it
+/// must never make this gate red. Only dependency tables are inspected.
+///
 /// Mutation it springs: any `niri-ipc` / `niri_ipc` dependency line added to the manifest.
 #[test]
 fn the_manifest_declares_no_niri_crate() {
-    let lowered = MANIFEST.to_lowercase();
+    fn dependency_lines(manifest: &str) -> Vec<&str> {
+        let mut in_dependencies = false;
+        let mut lines = Vec::new();
+        for line in manifest.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let section = trimmed.trim_matches(|c| c == '[' || c == ']');
+                in_dependencies = matches!(
+                    section,
+                    "dependencies" | "dev-dependencies" | "build-dependencies"
+                ) || (section.starts_with("target.")
+                    && section.ends_with(".dependencies"));
+                continue;
+            }
+            if in_dependencies
+                && !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && trimmed.contains('=')
+            {
+                lines.push(trimmed);
+            }
+        }
+        lines
+    }
+
+    let offenders: Vec<&str> = dependency_lines(MANIFEST)
+        .into_iter()
+        .filter(|line| line.to_lowercase().contains("niri"))
+        .collect();
     assert!(
-        !lowered.contains("niri"),
+        offenders.is_empty(),
         "🔴 mutation: a niri crate declared in Cargo.toml. D1 ships a hand-written IPC layer over \
-         `$NIRI_SOCKET` with no new dependency — the manifest must name no niri crate at all"
+         `$NIRI_SOCKET` with no new dependency — no dependency table may name a niri crate. \
+         Found {offenders:?}"
+    );
+
+    // PLANTED POSITIVES, so a gate that scans the wrong table cannot stay green by accident.
+    let planted_dep = "[dependencies]\nniri-ipc = \"0.1\"\n";
+    assert_eq!(
+        dependency_lines(planted_dep),
+        vec!["niri-ipc = \"0.1\""],
+        "the dependency scan must see a niri crate declared under [dependencies]"
+    );
+    assert!(
+        dependency_lines("keywords = [\"niri\"]").is_empty(),
+        "metadata outside a dependency table must not be mistaken for a crate declaration"
     );
 }
 
