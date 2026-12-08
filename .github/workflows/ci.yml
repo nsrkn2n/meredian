@@ -36,7 +36,9 @@ jobs:
       # The repo's own exit gate, in CI order: fmt, clippy, nextest.
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-features --all-targets -- -D warnings
-      - run: cargo nextest run --all-features
+      # Run the whole suite even when one test fails: one CI run should surface every
+      # host-specific or flaky witness, not hide the rest behind fail-fast cancellation.
+      - run: cargo nextest run --all-features --no-fail-fast
       # Not optional and not folded into nextest: `tests/core_boundary.rs` is the gate that keeps
       # `src/core/` protocol-free and clock-free, and it must be a step a reader can SEE fail.
       - run: cargo run --quiet --bin meredian-ci -- core-boundary
