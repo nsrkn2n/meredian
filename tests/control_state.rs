@@ -241,10 +241,13 @@ fn an_override_does_not_survive_a_restart() {
 fn toggle_through_the_handler_returns_the_new_state_and_stores_it() {
     let mut state = fresh_state();
     let got = set_override(&mut state, Verb::Toggle, None, sample(at(22, 15)));
+    // 22:15 UTC at -04:00 is 18:15 local, i.e. NIGHT. Toggle pins the schedule's OPPOSITE for
+    // one transition, so at night it lands on the neutral ephemeral pin the old model called
+    // `off-for-now`; standing is reachable only through an explicit `SetEnabled(false)`.
     assert_eq!(
         got,
-        Override::Disabled,
-        "toggle from `none` lands on `disabled`"
+        Override::OffForNow,
+        "toggle from `none` at night lands on the neutral ephemeral pin"
     );
     assert_eq!(
         state.override_state, got,
@@ -254,21 +257,28 @@ fn toggle_through_the_handler_returns_the_new_state_and_stores_it() {
 
 #[test]
 fn the_forbidden_direction_is_silently_refused_by_the_handler() {
-    // `off-for-now -> disabled` is forbidden. It must be a NO-OP, not an error, and the reply
-    // must not claim it happened.
+    // `off-for-now -> disabled` is forbidden through `Toggle`. The handler must not error, and
+    // the reply must not claim a standing pin was taken.
+    //
+    // ⚠️ `SetEnabled(false)` is NOT the forbidden direction any more: it is an EXPLICIT request
+    // for the standing pin and honestly produces one. The direction CONTROL-5 forbids is an
+    // EPHEMERAL command silently becoming STANDING, which only `Toggle` could do.
     let mut state = fresh_state();
     set_override(&mut state, Verb::Off, None, sample(at(22, 15)));
     assert_eq!(state.override_state, Override::OffForNow, "precondition");
-    let got = set_override(
-        &mut state,
-        Verb::SetEnabled,
-        Some(false),
-        sample(at(22, 15)),
+    let got = set_override(&mut state, Verb::Toggle, None, sample(at(22, 15)));
+    assert!(
+        !got.is_standing(),
+        "the forbidden direction must never produce a standing pin; got {got:?}"
     );
-    assert_ne!(
+    assert_eq!(
         got,
         Override::None,
-        "the forbidden direction must not silently CLEAR the override either — it must be refused"
+        "at night the flipped pin agrees with the schedule, so Toggle resumes it"
+    );
+    assert_eq!(
+        state.override_state, got,
+        "and the reply is the stored state"
     );
 }
 

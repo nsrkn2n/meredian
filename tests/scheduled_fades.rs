@@ -10,7 +10,8 @@
 //! boundary never cooled the screen; and the manual schedule's stored phase was INVERTED relative
 //! to the wall clock (measured: a bare `Startup` at noon local read `Night`; after the `on`
 //! boundary fired it read `Day`). 09-02 fixed both halves together — the arm now chooses its
-//! target by phase (`(Override::None, Night) => tint_target`, else `Mat3::IDENTITY`), and
+//! target through `Override::wants_tint(night)` (`None` follows the phase, a pin imposes its
+//! value), and
 //! `resolve_next`'s Manual arm derives the phase from the wall-clock rules on every
 //! recompute/advance — because applying a phase table to an inverted phase would have inverted
 //! every manual fade.

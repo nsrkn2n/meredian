@@ -398,11 +398,15 @@ fn the_loop_is_not_blocked_while_a_call_is_in_flight() {
     );
 
     // The call's own reply is checked too: both messages are answered, in order.
+    //
+    // The anchor is 22:00 UTC at -04:00 = 18:00 local, i.e. NIGHT, so `Toggle` from `None` pins
+    // the schedule's opposite: the neutral ephemeral state (`OffForNow`). The point of this
+    // assertion is that the loop's reply is the loop's own computed value, not a constant.
     assert!(
         call_rx
             .recv_timeout(patience())
             .expect("the call itself must still be answered")
-            == control::Override::Disabled,
+            == control::Override::OffForNow,
         "🔴 the in-flight call's own reply is wrong"
     );
 

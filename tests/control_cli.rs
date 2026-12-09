@@ -799,15 +799,12 @@ fn status_json_mid_fade_reports_live_values() {
         parsed["fade"]
     );
 
-    // ---- HALF 2: DISABLED. `toggle` from a clean state is the standing disable. ----
-    let toggle = cli(&bus.address, &["toggle"]);
-    assert_eq!(
-        toggle.status.code(),
-        Some(0),
-        "🔴 `meredian toggle` against a live daemon must exit 0 (it succeeded; it just landed on \
-         Disabled). stderr: {}",
-        String::from_utf8_lossy(&toggle.stderr)
-    );
+    // ---- HALF 2: DISABLED. `SetEnabled(false)` is the standing disable. ----
+    //
+    // ⚠️ NOT `toggle` any more: under the pin model `Toggle` from `None` pins the schedule's
+    // OPPOSITE value ephemerally (at night: off-for-now), and only `SetEnabled(false)` asks for
+    // the standing pin that suppresses the timer this half is about.
+    call_set_enabled(&bus.address, false);
 
     let status = cli(&bus.address, &["status", "--json"]);
     assert_eq!(
@@ -820,7 +817,7 @@ fn status_json_mid_fade_reports_live_values() {
     assert_eq!(
         parsed["override"].as_str(),
         Some("disabled"),
-        "🔴 `toggle` from a clean state must reach Disabled (CONTROL-5's table), or this half is \
+        "🔴 `SetEnabled(false)` must reach Disabled (CONTROL-5's table), or this half is \
          measuring something else. Document: {parsed}"
     );
     assert!(

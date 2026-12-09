@@ -1166,23 +1166,32 @@ impl AppState {
     /// Two public fields, no `src/core/` change, and each is already loop-owned:
     ///
     /// - **`Snapshot::phase`** — the engine's own `schedule.phase_at(last_utc)`, the same read
-    ///   `snap_after_discontinuity` uses to decide `self.fade.snap_to(night, self.tint_target)`. G-5
+    ///   `snap_after_discontinuity` uses to decide
+    ///   `self.fade.snap_to(wants_tint(night), self.tint_target)`. G-5
     ///   fixes the phase to flip exactly when the fade BEGINS, so this is what "the engine wants warm
     ///   right now" means on the wire.
-    /// - **`AppState::override_state`** — the loop's own copy, and `Engine::retarget`'s decided table
-    ///   (`src/core/engine.rs:776-780`) is literally `Override::None => tint_target`,
-    ///   `OffForNow | Disabled => Mat3::IDENTITY`. Mirroring that table is what keeps `desired` from
-    ///   claiming a tint the engine has already been told to stop applying.
+    /// - **`AppState::override_state`** — the loop's own copy, consulted through
+    ///   [`Override::wants_tint`] (`src/core/engine.rs`), the SAME predicate every engine target
+    ///   arm uses. `None` follows the phase; a pin imposes its own value in either lifetime.
     ///
-    /// ⚠️ **THIS IS A RESTATEMENT OF A TABLE THAT LIVES IN `src/core/`, AND THAT IS A DRIFT RISK.** It
-    /// is recorded here rather than hidden, because the alternative — an unreachable field — is worse.
-    /// A new override variant must be added here too, and `status_honesty`'s state enumeration is what
-    /// would notice: it walks four override/phase combinations and asserts each field's word.
+    /// ⚠️ **THE PREDICATE IS SHARED PRECISELY BECAUSE THIS USED TO BE A RESTATEMENT.** The old
+    /// version mirrored a `match` that lived in `src/core/`, which was a drift risk recorded rather
+    /// than hidden. Calling the engine's own helper removes the second copy: a new pin combination
+    /// changes `wants_tint`, and both the fade direction and `desired` move together.
+    /// `status_honesty`'s state enumeration still walks override/phase combinations and asserts
+    /// each field's word.
     pub fn desired_matrix(&self) -> Mat3 {
         let snapshot = self.engine.snapshot();
-        match (self.override_state, snapshot.phase) {
-            (Override::None, crate::core::phase::Phase::Night) => snapshot.target,
-            _ => Mat3::IDENTITY,
+        // The pin model's one predicate: `None` follows the phase, a pin imposes its own
+        // value in either lifetime. Shared with the engine's target arms, so `desired`
+        // cannot drift from the fade direction.
+        if self
+            .override_state
+            .wants_tint(snapshot.phase == crate::core::phase::Phase::Night)
+        {
+            snapshot.target
+        } else {
+            Mat3::IDENTITY
         }
     }
 
@@ -1650,7 +1659,7 @@ pub enum CoreMsg {
 /// Both paths that change the override funnel through here:
 ///
 /// * a user's `CoreMsg::SetOverride` (04-04), and
-/// * a REAL scheduled transition ending an ephemeral `OffForNow` (09-01, in the
+/// * a REAL scheduled transition ending an EPHEMERAL pin (09-01, in the
 ///   `TransitionFired` arm below).
 ///
 /// ⚠️ **WHY ONE FUNCTION AND NOT TWO ASSIGNMENTS.** `tests/control_thread.rs`'s
@@ -1695,9 +1704,9 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             // shadow cannot be dropped by a stale timer even if this check were removed.
             let was_current = generation == state.generation;
 
-            // 🔴 **09-01 / CONTROL-5: A STANDING `Disabled` OVERRIDE SWALLOWS A LATE FIRE.**
+            // 🔴 **09-01 / CONTROL-5: A STANDING PIN SWALLOWS A LATE FIRE.**
             //
-            // The source is removed when the override arrives, but a message already in the
+            // The source is removed when the standing pin arrives, but a message already in the
             // channel (or a ping already written to the eventfd) can still be delivered after it.
             // CONTROL-5's "no deadline may fire" is a promise about the DAEMON, not only about
             // the engine, so the late fire must advance nothing and move nothing: the engine is
@@ -1708,25 +1717,27 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             // `last_fade` was already advanced by the call that made the current state current.
             // What is being refused is touching the ENGINE, not the boundary check.
             //
-            // ⚠️ THE `Disabled` STATE IS STANDING: only the user lifts it (`Toggle`/`SetEnabled`
-            // or `On`), and a scheduled instant must never do it for them.
-            if state.override_state == Override::Disabled {
+            // ⚠️ A STANDING PIN IS STANDING: only the user lifts it (`Toggle`/`SetEnabled` or
+            // `On`), and a scheduled instant must never do it for them. The lifetime, not the
+            // value, is what decides this.
+            if state.override_state.is_standing() {
                 return;
             }
 
-            // 🔴 **09-01: AN `OffForNow` OVERRIDE IS EPHEMERAL — IT ENDS AT THE NEXT SCHEDULED
-            // TRANSITION.** `Disabled` is STANDING and does not: the user said "stop" and only the
-            // user says "start again". `OffForNow` means "tint held neutral until the next
-            // scheduled transition", and the schedule resumes HERE.
+            // 🔴 **09-01: AN EPHEMERAL PIN ENDS AT THE NEXT SCHEDULED TRANSITION.** A standing pin
+            // does not: the user said "stop" and only the user says "start again". An ephemeral
+            // pin means "hold this value until the next scheduled transition", and the schedule
+            // resumes HERE. The rule is about the LIFETIME: it applies to a warm ephemeral pin
+            // exactly as it did to `OffForNow`, which is the neutral one.
             //
-            // The engine is told BEFORE the transition is delivered, so the phase-dependent
-            // target table 09-02 lands in `TransitionTimerFired` sees `None` — the schedule's own
-            // side of the boundary — rather than the exception's. The engine holds a MIRROR of
-            // the override (`src/core/engine.rs`), and this is the only path that changes it
-            // outside `SetOverride`.
+            // The engine is told BEFORE the transition is delivered, so the pin-model target
+            // table in `TransitionTimerFired` sees `None` — the schedule's own side of the
+            // boundary — rather than the exception's. The engine holds a MIRROR of the override
+            // (`src/core/engine.rs`), and this is the only path that changes it outside
+            // `SetOverride`.
             //
-            // ⚠️ GATED ON `was_current`: a STALE fire must not clear a live override.
-            if was_current && state.override_state == Override::OffForNow {
+            // ⚠️ GATED ON `was_current`: a STALE fire must not clear a live pin.
+            if was_current && state.override_state.is_ephemeral() {
                 set_override(state, Override::None, observed);
             }
 
@@ -1826,10 +1837,13 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             reply,
         } => {
             // 🔴 04-04. `apply` is 04-01's PURE function: no clock, no channel, no
-            // `&mut AppState`. Everything that mutates goes through the engine — and through the
-            // ONE writer (`set_override`), which is what keeps the loop's copy and the engine's
-            // mirror from ever being two answers.
-            let next = control::apply(state.override_state, verb, arg);
+            // `&mut AppState`. The phase is DATA it needs for normalization, read from the
+            // engine's own snapshot (`Snapshot::phase` is `schedule.phase_at(last_utc)`) so
+            // this handler reads no clock of its own. Everything that mutates goes through the
+            // engine — and through the ONE writer (`set_override`), which is what keeps the
+            // loop's copy and the engine's mirror from ever being two answers.
+            let night = state.engine.snapshot().phase == crate::core::phase::Phase::Night;
+            let next = control::apply(state.override_state, verb, arg, night);
             set_override(state, next, observed);
 
             // 🔴 AN EXPLICIT CLICK MUST REACH THE SCREEN, even when the override value
@@ -1846,10 +1860,11 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             state.reconciler.invalidate();
             state.pending_commit = Some(current_frame(state, observed.utc_now));
 
-            // ⚠️ A REFUSED transition is INVISIBLE here and that is DELIBERATE. The
-            // forbidden `off-for-now -> disabled` returns `current` unchanged, so
-            // `reply` says what IS true rather than inventing an error. `Status()` is
-            // where a client reads what happened. Do NOT "improve" this into an error.
+            // ⚠️ THE REPLY IS THE STORED VALUE, NOT THE REQUEST. `apply` can normalize
+            // (an ephemeral pin that agrees with the schedule becomes `None`), so a
+            // client that asked for a pin may read back `None`; `reply` says what IS
+            // true rather than echoing the request. `Status()` is where a client reads
+            // the rest. Do NOT "improve" this into an error.
             //
             // ⚠️ `reply.send` FAILURE IS NOT `panic!`. If the caller hung up, panicking
             // would take the whole daemon down over a dropped reply.
@@ -2388,7 +2403,7 @@ impl control::ControlDispatch for ControlPlane {
     /// would need a second clock read, which this whole design exists to avoid; the dispatch
     /// round trip at `src/daemon.rs`'s `dispatch` already made the same measured call.
     /// `next_transition` is `Snapshot::schedule.armed_at_utc`, the schedule's own armed intent.
-    /// (The D-Bus layer nulls it under `Override::Disabled`, where the engine SUPPRESSES the
+    /// (The D-Bus layer nulls it under a STANDING pin, where the engine SUPPRESSES the
     /// timer and a deadline that will not fire must not be reported as one.)
     ///
     /// 🔴 **THE FOURTH VALUE IS THE RECORDED NINTH KEY, AND IT COMES OUT OF THE SAME SNAPSHOT.**
@@ -2802,9 +2817,10 @@ pub fn arm_fade_tick() -> calloop::timer::Timer {
 ///   replacement, so two sources can never be armed for one schedule.
 /// * **A deadline fires ONCE.** `transition_fired` latches the ping, so the ticks that run before
 ///   the fired message has been handled cannot ping again.
-/// * **CONTROL-5: while the override is `Disabled`, NOTHING is armed.** The desired deadline is
-///   `None` and a previously armed source is removed — "no deadline may fire" is enforced on the
-///   daemon side, not merely on the engine's.
+/// * **CONTROL-5: while the override is a STANDING pin, NOTHING is armed.** The desired deadline
+///   is `None` and a previously armed source is removed — "no deadline may fire" is enforced on
+///   the daemon side, not merely on the engine's. An ephemeral pin keeps the deadline: the next
+///   transition is exactly what ends it.
 ///
 /// The fired source sends [`CoreMsg::TransitionFired`] into a CLONE of the ONE channel built at
 /// [`run_code`]'s single `calloop::channel::channel()` call — a `ChannelSender` clone is a handle
@@ -2813,7 +2829,7 @@ pub fn arm_fade_tick() -> calloop::timer::Timer {
 /// function, is what advances the engine.
 ///
 /// Returns `true` when this call ARMED a fresh source or FIRED a due deadline; `false` otherwise
-/// (including the DISARM that a `Disabled` override performs — that is a removal, not an arming).
+/// (including the DISARM that a standing pin performs — that is a removal, not an arming).
 ///
 /// `sample` is the caller's one clock read, threaded in: this function reads no clock of its own,
 /// and the one exception is [`arm_transition`]'s immediate-ping decision, which goes through the
@@ -2828,7 +2844,9 @@ pub fn apply_transition_timer(
     // schedule with nothing to arm (no location, a polar day/night), and that is a REAL answer
     // rather than an error.
     let snapshot = state.engine.snapshot();
-    let desired = if state.override_state == Override::Disabled {
+    // Disarm on the LIFETIME, not the value: a standing pin is the only state where the
+    // schedule is ignored. A warm standing pin suppresses exactly like `Disabled` does.
+    let desired = if state.override_state.is_standing() {
         None
     } else {
         snapshot

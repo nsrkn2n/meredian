@@ -150,10 +150,21 @@ fn unit_file_passes_verify_and_the_gate_has_teeth() {
         let original = read(rel);
         let rewritten = original.replace("/run/current-system/sw/bin/sh", &existing);
         assert!(
-            rewritten.contains(&format!("ExecStart={existing}")) && rewritten != original,
-            "the substitution MUST have happened — otherwise this test would be asserting something \
-             else entirely. expected {existing} inside the rewritten fixture"
+            rewritten.contains(&format!("ExecStart={existing}")),
+            "the fixture must end up naming {existing} — otherwise this test would be asserting \
+             something else entirely"
         );
+        // The no-op case is CORRECT when the fixture already names the host's own shell:
+        // `/run/current-system/sw/bin/sh` exists on a NixOS host (measured here), so
+        // `existing_binary` may return exactly the fixture's path and there is nothing to
+        // substitute. On any host where it differs, the substitution MUST have happened.
+        if existing != "/run/current-system/sw/bin/sh" {
+            assert_ne!(
+                rewritten, original,
+                "the substitution MUST have happened on a host whose shell is not the fixture's \
+                 path; expected {existing} inside the rewritten fixture"
+            );
+        }
         let path = dir.path().join(name);
         std::fs::write(&path, &rewritten).expect("write the rewritten fixture");
         path

@@ -7,14 +7,14 @@
 //!
 //! If the test lists the pairs it wants to check, a state or verb added later is silently untested
 //! and the matrix reports success anyway. Building it from `Override::ALL` x `Verb::ALL` means a new
-//! variant cannot be added without the test's own pair count changing, and `pairs.len() == 12` is
+//! variant cannot be added without the test's own pair count changing, and `pairs.len() == 25` is
 //! asserted so an emptied `ALL` fails rather than passing vacuously.
 //!
 //! ## WHY THE INVARIANT IS RE-CHECKED AFTER EVERY TRANSITION
 //!
 //! A transition table can be perfectly self-consistent and still contradict CONTROL-5's "two distinct
 //! override states" if some pair yields `Disabled` while the caller believes the schedule is still
-//! running. The invariant `override == Disabled <=> !enabled` is asserted on the RESULT of every
+//! running. The invariant `enabled() == !is_standing()` is asserted on the RESULT of every
 //! single pair, not once at the end.
 //!
 //! ## WHY THE METHOD SET IS READ FROM THE GENERATED XML, NOT FROM A CONSTANT
@@ -40,8 +40,8 @@ fn override_machine_is_a_pure_function_over_every_state_and_verb() {
     // confusing pair count.
     assert_eq!(
         Override::ALL.len(),
-        3,
-        "Override::ALL lost a variant; the matrix below is enumerated from it"
+        5,
+        "Override::ALL lost a state; the matrix below is enumerated from it (four pins + none)"
     );
     assert_eq!(
         Verb::ALL.len(),
@@ -66,61 +66,105 @@ fn override_machine_is_a_pure_function_over_every_state_and_verb() {
 
     assert_eq!(
         pairs.len(),
-        15,
-        "3 states x 3 non-SetEnabled verbs (Toggle, On, Off) = 9 rows, plus SetEnabled with 2 \
-         argument values x 3 states = 6 rows. 9 + 6 = 15. Asserted rather than computed so that \
-         adding a verb or an argument value fails here instead of silently enlarging the matrix."
+        25,
+        "5 states x 3 non-SetEnabled verbs (Toggle, On, Off) = 15 rows, plus SetEnabled with 2 \
+         argument values x 5 states = 10 rows. 15 + 10 = 25. Asserted rather than computed so that \
+         adding a verb, a state or an argument value fails here instead of silently enlarging the \
+         matrix."
     );
 
-    for (state, verb, arg) in pairs {
-        let result = apply(state, verb, arg);
-        let where_ = format!("apply({state:?}, {verb:?}, {arg:?})");
+    // BOTH phases: normalization is phase-dependent (`Toggle`/`On` collapse to `None` when the
+    // pin agrees with the schedule), so a matrix that only ran at night would miss the day arm
+    // where a warm ephemeral pin is the honest result.
+    for night in [false, true] {
+        for &(state, verb, arg) in &pairs {
+            let result = apply(state, verb, arg, night);
+            let where_ = format!("apply({state:?}, {verb:?}, {arg:?}, night = {night})");
 
-        // The result must be a real variant, or `apply` invented one.
-        assert!(
-            Override::ALL.contains(&result),
-            "{where_} produced {result:?}, which is not in Override::ALL"
-        );
+            // The result must be a real state, or `apply` invented one.
+            assert!(
+                Override::ALL.contains(&result),
+                "{where_} produced {result:?}, which is not in Override::ALL"
+            );
 
-        // 🔴 THE INVARIANT, per row. CONTROL-5's two states are only distinct if exactly one of them
-        // means "the schedule may not act", and `enabled()` is the only place that is decided.
-        assert_eq!(
-            result.enabled(),
-            !matches!(result, Override::Disabled),
-            "{where_} produced {result:?}, violating override == Disabled <=> !enabled"
-        );
+            // 🔴 THE INVARIANT, per row. CONTROL-5's two policies are only distinct if exactly one
+            // of them means "the schedule may not act", and `is_standing()` is the only place that
+            // is decided; `enabled()` must be its negation.
+            assert_eq!(
+                result.enabled(),
+                !result.is_standing(),
+                "{where_} produced {result:?}, violating enabled() == !is_standing()"
+            );
 
-        // The wire and JSON conversions must round-trip, or a `PropertiesChanged` client reads a
-        // different value from the one the state machine chose.
-        assert_eq!(
-            Override::from_u(result.as_u()),
-            Some(result),
-            "{where_}: as_u/from_u do not round-trip for {result:?}"
-        );
-        assert_eq!(
-            Override::from_key(result.as_str()),
-            Some(result),
-            "{where_}: as_str/from_key do not round-trip for {result:?}"
-        );
+            // A standing pin is exactly what suppresses the schedule's next transition, so the
+            // two helpers must partition the pins and agree on `None` being neither.
+            assert!(
+                !(result.is_standing() && result.is_ephemeral()),
+                "{where_}: a pin cannot be both standing and ephemeral"
+            );
+            if result != Override::None {
+                assert!(
+                    result.is_standing() || result.is_ephemeral(),
+                    "{where_}: every non-`None` state is a pin with one lifetime"
+                );
+            }
+
+            // The wire and JSON conversions must round-trip, or a `PropertiesChanged` client
+            // reads a different value from the one the state machine chose.
+            assert_eq!(
+                Override::from_u(result.as_u()),
+                Some(result),
+                "{where_}: as_u/from_u do not round-trip for {result:?}"
+            );
+            assert_eq!(
+                Override::from_key(result.as_str()),
+                Some(result),
+                "{where_}: as_str/from_key do not round-trip for {result:?}"
+            );
+        }
     }
 }
 
 #[test]
 fn toggle_from_off_for_now_resumes_the_schedule_and_never_disables() {
+    use meredian::core::engine::{PinLifetime, PinValue};
+
+    let warm_ephemeral = Override::Pin {
+        value: PinValue::Warm,
+        lifetime: PinLifetime::UntilNextTransition,
+    };
     // A WHOLE-VECTOR assertion, not a `contains`. A `contains` here would be satisfied by this
     // file's own doc comments and by a table with any one correct entry.
-    let toggles: Vec<Override> = Override::ALL
-        .iter()
-        .map(|s| apply(*s, Verb::Toggle, None))
-        .collect();
+    //
+    // TWO vectors, one per phase, because normalization is the phase-dependent half: at night a
+    // warm pin agrees with the schedule and collapses; by day a neutral one does.
+    let toggles_at = |night: bool| -> Vec<Override> {
+        Override::ALL
+            .iter()
+            .map(|s| apply(*s, Verb::Toggle, None, night))
+            .collect()
+    };
     assert_eq!(
-        toggles,
+        toggles_at(true),
         vec![
-            Override::Disabled, // none        -> disabled
-            Override::None,     // off-for-now -> none  (resumes the schedule)
-            Override::None,     // disabled    -> none
+            Override::OffForNow, // none          -> neutral pin (the schedule is warm)
+            Override::None,      // off-for-now   -> warm agrees with the night schedule: collapses
+            Override::None,      // disabled      -> standing pin lifted
+            Override::OffForNow, // warm ephemeral -> neutral does NOT agree: kept
+            Override::None,      // warm standing -> standing pin lifted
         ],
-        "Toggle over Override::ALL must be exactly [Disabled, None, None] in Override::ALL order"
+        "Toggle over Override::ALL at NIGHT must be exactly this, in Override::ALL order"
+    );
+    assert_eq!(
+        toggles_at(false),
+        vec![
+            warm_ephemeral, // none          -> warm pin (the schedule is neutral)
+            warm_ephemeral, // off-for-now   -> warm does NOT agree: kept
+            Override::None, // disabled      -> standing pin lifted
+            Override::None, // warm ephemeral -> neutral agrees with the day schedule: collapses
+            Override::None, // warm standing -> standing pin lifted
+        ],
+        "Toggle over Override::ALL by DAY must be exactly this, in Override::ALL order"
     );
 }
 
@@ -129,17 +173,28 @@ fn the_forbidden_direction_is_refused() {
     // `off-for-now -> disabled` would silently upgrade a temporary command into a standing override
     // and make Toggle non-invertible in user terms. Asserted PRESENT and asserted REFUSED.
     let from = Override::OffForNow;
-    let to = apply(from, Verb::Toggle, None);
+    let to = apply(from, Verb::Toggle, None, true);
     assert_eq!(
         to,
         Override::None,
-        "Toggle from OffForNow must resume, not disable"
+        "Toggle from OffForNow at night must resume, not disable"
     );
-    assert_ne!(
-        to,
-        Override::Disabled,
-        "🔴 the forbidden off-for-now -> disabled transition must never be reachable"
-    );
+    // BOTH phases: by day the toggle honestly lands on a warm ephemeral pin, but it must NEVER
+    // become standing. That is the forbidden direction, and it is refused in either phase.
+    for night in [false, true] {
+        let to = apply(from, Verb::Toggle, None, night);
+        assert_ne!(
+            to,
+            Override::Disabled,
+            "🔴 the forbidden off-for-now -> disabled transition must never be reachable \
+             (night = {night})"
+        );
+        assert!(
+            !to.is_standing(),
+            "🔴 Toggle must never construct a standing pin from an ephemeral one; got {to:?} \
+             (night = {night})"
+        );
+    }
 }
 
 #[test]
@@ -147,7 +202,7 @@ fn off_does_not_lift_a_standing_override() {
     // `off` means "stop tinting now". It must NOT hand control back to the schedule for free, or a
     // client can clear a standing override without asking for it.
     assert_eq!(
-        apply(Override::Disabled, Verb::Off, None),
+        apply(Override::Disabled, Verb::Off, None, true),
         Override::Disabled,
         "`off` must not lift a standing user override"
     );
@@ -158,12 +213,12 @@ fn set_enabled_true_clears_any_ephemeral_override() {
     // This is the forcing function for CONTROL-2's RECORDED `Override` property: on this transition
     // `Enabled` stays TRUE, so a client watching only `Enabled` observes nothing at all.
     assert_eq!(
-        apply(Override::OffForNow, Verb::SetEnabled, Some(true)),
+        apply(Override::OffForNow, Verb::SetEnabled, Some(true), true),
         Override::None,
         "SetEnabled(true) is POLICY (the schedule governs), so it clears an ephemeral override"
     );
     assert_eq!(
-        apply(Override::OffForNow, Verb::Toggle, None),
+        apply(Override::OffForNow, Verb::Toggle, None, true),
         Override::None,
         "Toggle from OffForNow lands in the same state as SetEnabled(true), which is why the \
          Override property exists: Enabled is true in both cases"
@@ -251,7 +306,7 @@ fn status_key_set_is_exactly_the_nine_documented_keys() {
 fn a_positive_control_proves_the_matrix_scans_real_variants() {
     // A matrix test over an emptied or mis-sized `ALL` reports success. These assertions are what
     // make the matrix's own pass meaningful.
-    assert_eq!(Override::ALL.len(), 3);
+    assert_eq!(Override::ALL.len(), 5);
     assert_eq!(
         Override::from_u(99),
         None,

@@ -300,14 +300,16 @@ fn a_late_fire_while_disabled_advances_nothing() {
         "precondition: a frame is now on record"
     );
 
-    // Drive to `Disabled` through the production message path: `Toggle` from `None` takes the
-    // STANDING override.
+    // Drive to `Disabled` through the production message path. ⚠️ `SetEnabled(false)`, NOT
+    // `Toggle`: under the pin model `Toggle` from `None` pins the schedule's opposite for one
+    // transition (at this 18:00 anchor: off-for-now), and only the explicit method asks for the
+    // STANDING pin whose "no deadline may fire" promise this test witnesses.
     let (reply, _keep_alive) = std::sync::mpsc::channel();
     daemon::handle_core_msg(
         &mut state,
         CoreMsg::SetOverride {
-            verb: Verb::Toggle,
-            arg: None,
+            verb: Verb::SetEnabled,
+            arg: Some(false),
             observed: sample_at(anchor_utc()),
             reply,
         },

@@ -14,8 +14,8 @@
 //! this module's own test, on its first run. It is recorded here rather than quietly deleted
 //! because the mistake is instructive and the wrong version is the one a reader would assume.
 //!
-//! The fold looks correct because `OffForNow.enabled()` really is `true` (only `Disabled` is not
-//! enabled). So the boolean form silently produces:
+//! The fold looks correct because `OffForNow.enabled()` really is `true` (only a STANDING pin is
+//! not enabled). So the boolean form silently produces:
 //!
 //! ```text
 //! apply(OffForNow, Toggle, None)  ->  if true { Disabled }  ==  Disabled   🔴 WRONG
@@ -25,32 +25,40 @@
 //! STANDING override, the schedule stops speaking, and `Toggle()` is no longer invertible in user
 //! terms — press it twice from `OffForNow` and you are not back where you started.
 //!
-//! The correct form enumerates all three states, which is what `apply()` now does:
+//! The PIN MODEL is what makes the correct form sayable without enumerating states. A pin is a
+//! VALUE plus a LIFETIME, and each verb only touches the dimension it is about:
 //!
 //! ```text
-//! Disabled  -> None        clear the standing override, policy resumes
-//! None      -> Disabled    take the standing override
-//! OffForNow -> None        clear the EPHEMERAL exception, policy resumes
+//! Toggle: standing -> None            lift the standing pin, policy resumes
+//!         ephemeral -> flip value, then normalize against the schedule
+//!         None -> a pin of the schedule's OPPOSITE value (ephemeral)
 //! ```
+//!
+//! so an ephemeral pin can never BECOME standing by toggling: `Toggle` never constructs
+//! `Standing` at all, which is the forbidden direction refused by construction rather than by a
+//! match arm that a future edit could delete.
 //!
 //! The general lesson, and the reason the test enumerates `Override::ALL` instead of restating it:
 //! folding a state enum to a boolean before branching destroys the one distinction the enum exists
 //! to carry. `enabled()` is a fine QUESTION to ask; it is a lossy ANSWER to branch on when the
 //! states are not two.
 //!
-//! Writing that as `fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override` — no clock,
-//! no channel, no `&mut AppState` — is what lets `tests/control_interface.rs` enumerate every
-//! (state, verb) pair from `Override::ALL` x `Verb::ALL`. A transition nobody wrote down still gets
-//! tested, which is the defect class that has produced 28 hits in this project: an empty listing
-//! satisfying an "is absent" assertion, a diagonal-only test, a mutation that mutates nothing.
+//! Writing that as `fn apply(current: Override, verb: Verb, arg: Option<bool>, night: bool)` — no
+//! clock, no channel, no `&mut AppState`; `night` is DATA handed in like every other fact this
+//! function uses, read once by the daemon from the engine's snapshot — is what lets
+//! `tests/control_interface.rs` enumerate every (state, verb) pair from `Override::ALL` x
+//! `Verb::ALL`. A transition nobody wrote down still gets tested, which is the defect class that
+//! has produced 28 hits in this project: an empty listing satisfying an "is absent" assertion, a
+//! diagonal-only test, a mutation that mutates nothing.
 //!
-//! ## 🔴 `off-for-now → disabled` IS FORBIDDEN, AND THE TEST PROVES IT BY EXHAUSTION
+//! ## 🔴 `off-for-now → disabled` IS STILL FORBIDDEN, AND THE SHAPE NOW PROVES IT
 //!
 //! `OffForNow` is an ephemeral scheduling exception. A `Toggle()` that turned it into `Disabled`
 //! would silently upgrade a deliberately temporary command into a standing override, and would make
 //! `Toggle()` non-invertible in user terms: press it twice from `OffForNow` and you would not be back
-//! where you started. `apply` returns `None` for that pair, and the test asserts the refusal rather
-//! than leaving the case unwritten.
+//! where you started. The only route to a standing pin is an EXPLICIT `SetEnabled(false)`; `Toggle`
+//! on an ephemeral pin flips its value and stays ephemeral (or normalizes to `None`). The test still
+//! asserts the refusal rather than leaving the case unwritten.
 //!
 //! ## 🔴 WHY EVERY `zbus` ITEM HERE IS `#[cfg(feature = "dbus")]` AND WHY THAT IS NOT OPTIONAL NOISE
 //!
@@ -128,13 +136,17 @@ pub const SIGNAL_NAME: &str = "StateChanged";
 // ahead of every other module -- so `core` declaring the type and `control` re-exporting it is
 // the only arrangement with no outward edge.
 //
-// A re-export, NOT a second definition: `Disabled <=> !enabled` is CONTROL-5's invariant and
+// A re-export, NOT a second definition: `standing pin <=> !enabled` is CONTROL-5's invariant and
 // `apply()` below is CONTROL-2's contract, so two copies could drift and break that invariant
 // in OPPOSITE directions in the two modules -- invisible to both modules' own tests.
 //
 // This move keeps `04-01`'s `apply()` signature and every existing use unchanged, and
 // `src/lib.rs` is untouched: `pub mod core;` already precedes `pub mod control;`.
 pub use crate::core::engine::Override;
+
+/// The two dimensions of a pin, named here so `apply` reads as the model rather than as
+/// a path-qualified match. They are `core`'s types, re-exported nowhere new.
+use crate::core::engine::{PinLifetime, PinValue};
 
 /// The engine's derived fade state, re-exported nowhere and used only to carry the `fade` status
 /// key's value out of the loop ([`ControlDispatch::status_times`]) and into its wire spelling
@@ -158,47 +170,86 @@ impl Verb {
 
 /// Apply `verb` to `current`, returning the new override.
 ///
+/// `night` is the schedule's phase at the observed instant, passed IN as data (the daemon
+/// reads it from the engine's own snapshot) so this stays a pure function: no clock, no
+/// channel, no `&mut AppState`.
+///
 /// `arg` is `Some(b)` for `SetEnabled` and `None` otherwise; a `SetEnabled` with `None` is a
 /// programming error and returns `current` unchanged rather than panicking in a D-Bus handler.
 ///
-/// Returns `current` for the FORBIDDEN `OffForNow -> disabled` pair. The caller cannot tell that
-/// case from any other no-op by looking at the return value alone, which is deliberate: a D-Bus
-/// client that asked for a standing disable while an ephemeral override is up gets the schedule back,
-/// and `Status()` is where it reads what actually happened.
-pub fn apply(current: Override, verb: Verb, arg: Option<bool>) -> Override {
+/// The FORBIDDEN `off-for-now -> disabled` direction is now unreachable BY CONSTRUCTION:
+/// `Toggle` never builds a `Standing` lifetime, so the only route to one is the explicit
+/// `SetEnabled(false)` (which really does take the standing pin from any state, because
+/// that is what it asks for). Idempotent pairs still exist (`Off` on a standing pin keeps
+/// it), and the reply is always the state that was actually stored; `Status()` remains
+/// where a client reads what happened.
+pub fn apply(current: Override, verb: Verb, arg: Option<bool>, night: bool) -> Override {
     match verb {
         // 🔴 🔴 MEASURED DEFECT, AND IT IS THE WHOLE POINT OF THE FORBIDDEN DIRECTION.
         //
         // The obvious one-liner `if current.enabled() { Disabled } else { None }` is WRONG, and it is
-        // wrong in the exact way CONTROL-5's forbidden direction exists to prevent. `OffForNow.enabled()`
-        // is TRUE — the schedule is still permitted to act — so that one-liner maps
-        // `OffForNow -> Disabled`: it silently upgrades a deliberately TEMPORARY command into a
-        // STANDING override, and makes Toggle non-invertible in user terms (press it twice from
-        // OffForNow and you are not back where you started).
+        // wrong in the exact way CONTROL-5's forbidden direction exists to prevent. An ephemeral
+        // pin's `enabled()` is TRUE — the schedule is still permitted to act at the next
+        // transition — so that one-liner maps `OffForNow -> Disabled`: it silently upgrades a
+        // deliberately TEMPORARY command into a STANDING override, and makes Toggle non-invertible
+        // in user terms (press it twice from OffForNow and you are not back where you started).
         //
         // `tests/control_interface.rs::toggle_from_off_for_now_resumes_the_schedule_and_never_disables`
-        // caught this the first time it was run, with `left: Disabled, right: None`. The match is
-        // therefore spelled out over all three states instead of being folded into a boolean, so that
-        // a future reader sees the three cases rather than reconstructing them from one.
+        // caught this the first time it was run, with `left: Disabled, right: None`. The model is
+        // therefore the pin's own two dimensions instead of a boolean fold, and `Toggle` never
+        // constructs a `Standing` lifetime at all.
         Verb::Toggle => match current {
-            // Standing off -> hand control back to the schedule.
-            Override::Disabled => Override::None,
-            // Schedule governs -> the user is asking for a standing disable.
-            Override::None => Override::Disabled,
-            // A temporary exception -> resume the schedule. NEVER Disabled; see above.
-            Override::OffForNow => Override::None,
+            // A standing pin -> lift it; the schedule gets control back.
+            Override::Pin {
+                lifetime: PinLifetime::Standing,
+                ..
+            } => Override::None,
+            // An ephemeral pin -> flip its VALUE, then collapse it if it now agrees with
+            // the schedule. Toggling `off` back at night therefore lands on `None`.
+            Override::Pin {
+                value,
+                lifetime: PinLifetime::UntilNextTransition,
+            } => Override::Pin {
+                value: match value {
+                    PinValue::Warm => PinValue::Neutral,
+                    PinValue::Neutral => PinValue::Warm,
+                },
+                lifetime: PinLifetime::UntilNextTransition,
+            }
+            .normalized(night),
+            // The schedule governs -> pin its OPPOSITE, so one press visibly changes the
+            // answer. At night that is neutral; by day it is warm.
+            Override::None => Override::Pin {
+                value: if night {
+                    PinValue::Neutral
+                } else {
+                    PinValue::Warm
+                },
+                lifetime: PinLifetime::UntilNextTransition,
+            },
         },
         Verb::SetEnabled => match arg {
-            Some(true) => Override::None, // clears ANY ephemeral override: policy, not a mode
+            Some(true) => Override::None, // clears ANY pin: policy, not a mode
             Some(false) => Override::Disabled,
             None => current,
         },
-        Verb::On => Override::None,
-        // 🔴 `Off` on an already-Disabled state stays Disabled: `off` means "stop tinting now", and
-        // it does NOT silently lift a standing user override. `off-for-now -> disabled` is the
-        // FORBIDDEN direction and this arm is where it would have been written.
+        // `On` is an explicit value request: warm, ephemeral. Normalized so that pressing it
+        // at night (where warm IS the schedule) leaves `None` rather than a redundant pin, and
+        // idempotent because re-normalizing the same pin yields the same answer.
+        Verb::On => Override::Pin {
+            value: PinValue::Warm,
+            lifetime: PinLifetime::UntilNextTransition,
+        }
+        .normalized(night),
+        // 🔴 `Off` on a STANDING pin keeps that pin: `off` means "stop tinting now", and it does
+        // NOT silently lift a standing user override (that is `Toggle`'s job). Any other state
+        // becomes a neutral ephemeral pin. `off-for-now -> disabled` is the FORBIDDEN direction
+        // and this arm is where it would have been written.
         Verb::Off => match current {
-            Override::Disabled => Override::Disabled,
+            Override::Pin {
+                lifetime: PinLifetime::Standing,
+                ..
+            } => current,
             _ => Override::OffForNow,
         },
     }
@@ -266,7 +317,7 @@ pub struct StatusReport {
     pub t: f64,
     pub transitioning: bool,
     /// The next scheduled transition, or `None` when the schedule will not fire one — which is
-    /// exactly what `Override::Disabled` means.
+    /// exactly what a STANDING pin means.
     pub next_transition: Option<chrono::DateTime<chrono::Utc>>,
     /// 🔴 **RESILIENCE-4: WHAT THE ENGINE IS AIMING AT RIGHT NOW**, as the same two words
     /// `daemon::describe_matrix` gives every matrix.
@@ -368,8 +419,8 @@ pub trait ControlDispatch: Send + Sync + 'static {
     /// start, `1.0` at completion), never curve-applied and never "how much tint is applied" (the
     /// distinction is documented at [`StatusReport`]). `transitioning` is `0.0 < t < 1.0` —
     /// literally mid-ramp, not "a transition exists somewhere". `next_transition` is the
-    /// schedule's armed deadline, or `None` when it will not fire one — which is exactly what
-    /// [`Override::Disabled`] means.
+    /// schedule's armed deadline, or `None` when it will not fire one — which is exactly what a
+    /// standing pin means.
     ///
     /// 🔴 **`fade` IS THE RECORDED NINTH TUPLE MEMBER, AND IT COMES OUT OF THE SAME `Snapshot`
     /// READ.** `t` and `transitioning` say how far the ramp has run but never WHICH WAY — mid-fade
@@ -645,12 +696,12 @@ pub mod dbus_iface {
         /// the constants' history is kept in `ControlDispatch::status_times`'s doc rather than
         /// deleted, and the ninth key rides the read that replaced them.
         ///
-        /// 🔴 `next_transition` IS NULL UNDER `Override::Disabled`, even when the engine's
+        /// 🔴 `next_transition` IS NULL UNDER A STANDING PIN, even when the engine's
         /// snapshot still carries a deadline: the engine keeps the schedule it already resolved
         /// and only DECLINES to arm the timer, so the snapshot can name an instant the daemon
         /// will never fire. `StatusReport::next_transition`'s own doc settles the reading —
-        /// `None` "when the schedule will not fire one", "which is exactly what
-        /// `Override::Disabled` means". The already-read `now` decides it; no second round trip.
+        /// `None` "when the schedule will not fire one", which is exactly what a standing pin
+        /// means. The already-read `now` decides it via `is_standing()`; no second round trip.
         ///
         /// 🔴 **RESILIENCE-4 / RESILIENCE-5: THE `desired`/`applied`/`verified` INSERT IS THE
         /// HONEST-STATUS HALF, AND THEY ARE `D-Bus` STRINGS BECAUSE A BOOLEAN CANNOT SAY WHAT P-5
@@ -680,14 +731,14 @@ pub mod dbus_iface {
             // holding `None` — which serialises as a D-Bus NULL, the correct wire form for an
             // absent timestamp. `i64` is a unix timestamp, not a count.
             //
-            // 🔴 NULL UNDER `Disabled` EVEN IF THE SNAPSHOT STILL CARRIES A DEADLINE — the engine
-            // SUPPRESSES the timer without clearing the schedule's resolved intent (see this
-            // method's doc), and a deadline that will not fire must not be reported as one.
+            // 🔴 NULL UNDER A STANDING PIN EVEN IF THE SNAPSHOT STILL CARRIES A DEADLINE — the
+            // engine SUPPRESSES the timer without clearing the schedule's resolved intent (see
+            // this method's doc), and a deadline that will not fire must not be reported as one.
             // `now` was read above for `enabled`/`override`; this needs no second round trip.
             map.insert(
                 "next_transition".to_string(),
                 OwnedValue::from(zbus::zvariant::Optional::<i64>::from(
-                    if now == super::Override::Disabled {
+                    if now.is_standing() {
                         None
                     } else {
                         next_transition.map(|dt| dt.timestamp())

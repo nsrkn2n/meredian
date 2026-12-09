@@ -150,7 +150,7 @@ pub struct Frame {
 // the type itself, and `src/control/mod.rs` re-exports it with
 // `pub use crate::core::engine::Override;`.
 //
-// TWO copies of this enum would be worse than either placement: `Disabled <=> !enabled`
+// TWO copies of this enum would be worse than either placement: `standing pin <=> !enabled`
 // is CONTROL-5's invariant and `apply()` is CONTROL-2's contract, so two definitions could
 // drift and break that invariant in OPPOSITE directions in the two modules — a bug no
 // test would catch, because each module's own tests would still pass.
@@ -160,54 +160,217 @@ pub struct Frame {
 // enum mentions no such type, which is what keeps that gate green.
 //
 // The BEHAVIOUR distinction was decided in `04-CONTEXT.md` and in `04-04-PLAN.md` BEFORE
-// any of this was implemented, which is exactly what CONTROL-5 demands:
+// any of this was implemented, which is exactly what CONTROL-5 demands. The PIN MODEL
+// below is that decision factored into its two independent dimensions: a VALUE (warm or
+// neutral) and a LIFETIME (until the next transition, or standing):
 //
-//     state       fade target            transition timer
-//     ---------   --------------------   -----------------
-//     None        tint_target            armed normally
-//     OffForNow   Mat3::IDENTITY         STAYS armed
-//     Disabled    Mat3::IDENTITY         SUPPRESSED (`out_timer = None`)
+//     pin                          fade target            transition timer
+//     --------------------------   --------------------   -----------------
+//     None                         warm iff Night         armed normally
+//     Pin { Warm,    ephemeral }   tint_target            STAYS armed
+//     Pin { Neutral, ephemeral }   Mat3::IDENTITY         STAYS armed
+//     Pin { Warm,    standing  }   tint_target            SUPPRESSED (`out_timer = None`)
+//     Pin { Neutral, standing  }   Mat3::IDENTITY         SUPPRESSED (`out_timer = None`)
 //
-// ⚠️ **09-02 — THE `None` ROW'S TARGET IS PHASE-DEPENDENT, AND ONLY FOR THE SCHEDULE'S
-// OWN TRANSITION.** `Input::OverrideChanged`'s `None => tint_target` above is the OVERRIDE
-// path: a user pressing "on" asked for the tint now, at whatever phase. But the
-// schedule's own transition (`TransitionTimerFired`) is what the SCHEDULE decided, so it
-// consults the phase, and the recorded table there is
+// The two rows that were the OLD enum are `OffForNow` =
+// `Pin { Neutral, ephemeral }` and `Disabled` = `Pin { Neutral, standing }`; those
+// names survive as associated consts so existing call sites keep compiling. The two
+// warm rows are new: before the pin model a warm override was unrepresentable, so
+// "on" had to be spelled `None` and could not express "warm even if the schedule
+// later says day".
 //
-//     (None, Night) => tint_target       (the `on`/set side: warm)
-//     else          => Mat3::IDENTITY    (the `off`/rise side: cools)
+// The target is a PURE FUNCTION of `(override, phase)` via `Override::wants_tint`, and
+// every target table in `Engine::handle` plus `AppState::desired_matrix` call it. That
+// is what makes `desired` and the engine's fade direction agree by construction rather
+// than by three copies of the same match.
 //
-// — a scheduled `off` boundary must COOL the screen, and before 09-02 that arm faded
-// toward the tint unconditionally, so it never did. `AppState::desired_matrix` mirrors
-// the phase-aware form, which is what makes `desired` and the engine's fade direction
-// agree.
+// ⚠️ **09-02'S HISTORY IS KEPT, BECAUSE IT EXPLAINS WHY `None` IS PHASE-DEPENDENT.** A
+// scheduled `off` boundary must COOL the screen; before 09-02 the transition arm faded
+// toward the tint unconditionally, so it never did. `None` therefore means "whatever
+// the schedule says at the observed instant", never "warm now". The pin rows above are
+// the user's exception to that, and their lifetime decides whether the schedule ever
+// gets to speak again.
 //
-// Both non-`None` states fade toward identity; they differ in EXACTLY ONE engine output.
 // `OffForNow` means "stop the effect, but the schedule still speaks at the next
 // transition" — CONTROL-5's "resume the schedule at the next transition". `Disabled`
-// means "the schedule is ignored" until cleared. Deciding in advance is what made it
-// cheap: it collapsed to a single bool.
+// means "the schedule is ignored" until cleared. In pin terms those are the same value
+// with different lifetimes, which is why the old model needed two variants to say one
+// thing and the new one needs one variant to say four.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Override {
+    /// No pin: the schedule owns both the value and the lifetime.
     None,
-    OffForNow,
-    Disabled,
+    /// The user pinned a VALUE for a LIFETIME.
+    Pin {
+        value: PinValue,
+        lifetime: PinLifetime,
+    },
+}
+
+/// What an [`Override::Pin`] wants the screen to show.
+///
+/// Two values, not three: "neutral" is one state whether it came from a temporary
+/// `off` or a standing disable, which is exactly what the pre-pin model got wrong by
+/// encoding the same value twice under two lifetime names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinValue {
+    /// Aim at the configured tint.
+    Warm,
+    /// Aim at the identity matrix.
+    Neutral,
+}
+
+/// How long an [`Override::Pin`] survives.
+///
+/// This is the ONLY dimension the transition timer consults: an ephemeral pin resumes
+/// the schedule at the next transition, a standing pin ignores it until the user
+/// lifts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinLifetime {
+    /// Ends at the next scheduled transition (`OffForNow`'s old meaning).
+    UntilNextTransition,
+    /// Survives every scheduled transition (`Disabled`'s old meaning).
+    Standing,
 }
 
 /// `OffForNow` is the naming that survives contact with a real bug report: "off" would be
 /// ambiguous with `Disabled`, and "paused" would promise resumption that `Disabled` cannot
 /// offer — this pair's whole meaning is that one resumes and one does not.
 impl Override {
-    /// EVERY variant, so a test can enumerate the type rather than restate it. `ALL.len()`
-    /// is asserted non-zero — an empty `ALL` makes a matrix test vacuously true.
-    pub const ALL: [Override; 3] = [Override::None, Override::OffForNow, Override::Disabled];
+    /// The LEGACY spelling of `Pin { value: Neutral, lifetime: UntilNextTransition }`.
+    ///
+    /// Kept as an associated const rather than a variant so every existing call site
+    /// and test pattern keeps compiling while there is exactly ONE representation of
+    /// the state. `non_upper_case_globals` because the name is deliberately the old
+    /// variant's: renaming it would be a silent interface change to the vocabulary
+    /// CONTROL-5's tests pin.
+    #[allow(non_upper_case_globals)]
+    pub const OffForNow: Override = Override::Pin {
+        value: PinValue::Neutral,
+        lifetime: PinLifetime::UntilNextTransition,
+    };
+
+    /// The LEGACY spelling of `Pin { value: Neutral, lifetime: Standing }`.
+    ///
+    /// Same rationale as [`Override::OffForNow`]: the standing disable is now a pin
+    /// with a standing lifetime, and this const is the old name for exactly that.
+    #[allow(non_upper_case_globals)]
+    pub const Disabled: Override = Override::Pin {
+        value: PinValue::Neutral,
+        lifetime: PinLifetime::Standing,
+    };
+
+    /// EVERY distinct state, so a test can enumerate the type rather than restate it.
+    ///
+    /// FOUR of the five are pins and the two legacy consts are two of them, so the
+    /// array spells the remaining two combinations out literally. `ALL.len()` is
+    /// asserted by the matrix test — an empty `ALL` makes that matrix vacuously true.
+    pub const ALL: [Override; 5] = [
+        Override::None,
+        Override::OffForNow,
+        Override::Disabled,
+        Override::Pin {
+            value: PinValue::Warm,
+            lifetime: PinLifetime::UntilNextTransition,
+        },
+        Override::Pin {
+            value: PinValue::Warm,
+            lifetime: PinLifetime::Standing,
+        },
+    ];
+
+    /// THE ONE TARGET PREDICATE. Every fade-target table in `Engine::handle` and the
+    /// daemon's `desired_matrix` call this instead of matching variants, so the
+    /// engine's fade direction and the status surface cannot drift apart:
+    ///
+    /// * `None` asks for whatever the SCHEDULE says: warm at night, neutral by day.
+    /// * A pin asks for its own value, in either lifetime. A standing neutral pin is
+    ///   what makes `disabled` mean "no tint even at night", and a standing warm pin
+    ///   is the symmetric case the old two-variant model could not express.
+    ///
+    /// `night` is the phase at the OBSERVED instant, never a stored one.
+    pub fn wants_tint(self, night: bool) -> bool {
+        match self {
+            Override::None => night,
+            Override::Pin {
+                value: PinValue::Warm,
+                ..
+            } => true,
+            Override::Pin {
+                value: PinValue::Neutral,
+                ..
+            } => false,
+        }
+    }
+
+    /// True for a [`PinLifetime::Standing`] pin: the schedule is ignored until the
+    /// user lifts it. This is the predicate the transition timer is suppressed on,
+    /// in the engine AND in the daemon.
+    pub fn is_standing(self) -> bool {
+        matches!(
+            self,
+            Override::Pin {
+                lifetime: PinLifetime::Standing,
+                ..
+            }
+        )
+    }
+
+    /// True for a [`PinLifetime::UntilNextTransition`] pin: the next scheduled
+    /// transition ends it. `None` is neither ephemeral nor standing — it IS the
+    /// schedule.
+    pub fn is_ephemeral(self) -> bool {
+        matches!(
+            self,
+            Override::Pin {
+                lifetime: PinLifetime::UntilNextTransition,
+                ..
+            }
+        )
+    }
+
+    /// Collapse an EPHEMERAL pin whose target equals what the schedule would produce
+    /// at `night`, so "pin the schedule's own answer" is stored as `None` rather than
+    /// as a pin that happens to agree with it.
+    ///
+    /// ⚠️ **STANDING PINS ARE NEVER NORMALIZED.** A standing neutral pin at night
+    /// targets neutral while the schedule targets warm; collapsing it would erase the
+    /// user's standing disable the moment the schedule changed its mind. The lifetime
+    /// is what distinguishes "I agree right now" from "I have decided".
+    pub(crate) fn normalized(self, night: bool) -> Self {
+        match self {
+            Override::Pin {
+                lifetime: PinLifetime::UntilNextTransition,
+                ..
+            } if self.wants_tint(night) == night => Override::None,
+            other => other,
+        }
+    }
 
     /// The `u32` the D-Bus `Override` property carries.
+    ///
+    /// The first three numbers are the LEGACY wire values and must not move: `0` none,
+    /// `1` off-for-now, `2` disabled. The two warm pins are appended (`3`, `4`) so an
+    /// older client keeps reading the three states it knows.
     pub fn as_u(self) -> u32 {
         match self {
             Override::None => 0,
-            Override::OffForNow => 1,
-            Override::Disabled => 2,
+            Override::Pin {
+                value: PinValue::Neutral,
+                lifetime: PinLifetime::UntilNextTransition,
+            } => 1,
+            Override::Pin {
+                value: PinValue::Neutral,
+                lifetime: PinLifetime::Standing,
+            } => 2,
+            Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::UntilNextTransition,
+            } => 3,
+            Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::Standing,
+            } => 4,
         }
     }
 
@@ -216,6 +379,14 @@ impl Override {
             0 => Some(Override::None),
             1 => Some(Override::OffForNow),
             2 => Some(Override::Disabled),
+            3 => Some(Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::UntilNextTransition,
+            }),
+            4 => Some(Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::Standing,
+            }),
             _ => None,
         }
     }
@@ -224,8 +395,22 @@ impl Override {
     pub fn as_str(self) -> &'static str {
         match self {
             Override::None => "none",
-            Override::OffForNow => "off-for-now",
-            Override::Disabled => "disabled",
+            Override::Pin {
+                value: PinValue::Neutral,
+                lifetime: PinLifetime::UntilNextTransition,
+            } => "off-for-now",
+            Override::Pin {
+                value: PinValue::Neutral,
+                lifetime: PinLifetime::Standing,
+            } => "disabled",
+            Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::UntilNextTransition,
+            } => "warm-for-now",
+            Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::Standing,
+            } => "warm-standing",
         }
     }
 
@@ -241,16 +426,26 @@ impl Override {
             "none" => Some(Override::None),
             "off-for-now" => Some(Override::OffForNow),
             "disabled" => Some(Override::Disabled),
+            "warm-for-now" => Some(Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::UntilNextTransition,
+            }),
+            "warm-standing" => Some(Override::Pin {
+                value: PinValue::Warm,
+                lifetime: PinLifetime::Standing,
+            }),
             _ => None,
         }
     }
 
-    /// CONTROL-5's invariant in one line: `Disabled` is the only state in which the schedule
-    /// is not permitted to act, and the only state where `Enabled` is false. The test
-    /// re-asserts it after EVERY transition rather than trusting this definition, because a
-    /// self-consistent implementation can still contradict CONTROL-5.
+    /// CONTROL-5's invariant in one line: `Enabled` is false exactly for a STANDING
+    /// pin, because that is the only state in which the schedule is not permitted to
+    /// act. An ephemeral pin still lets the schedule speak at the next transition, so
+    /// it stays enabled. The test re-asserts it after EVERY transition rather than
+    /// trusting this definition, because a self-consistent implementation can still
+    /// contradict CONTROL-5.
     pub fn enabled(self) -> bool {
-        !matches!(self, Override::Disabled)
+        !self.is_standing()
     }
 }
 
@@ -376,7 +571,7 @@ pub enum Input {
         observed: TimeSample,
     },
     /// 04-04 / CORRECTION #4's FIRST permitted item: the user overrode the
-    /// schedule. Pure data — `Override` is a three-variant enum with no
+    /// schedule. Pure data — `Override` is an enum of plain values with no
     /// protocol, compositor or D-Bus type, so CORE-15's import gate stays green.
     ///
     /// ⚠️ The field is `override_state`, NOT `override`: `override` is a
@@ -772,20 +967,26 @@ impl Engine {
                     // phase `resolve_next` just derived from the wall-clock rules; for an
                     // Auto one it is today's solar window's half-open answer.
                     //
-                    // The table is `Input::OverrideChanged`'s, one dimension wider:
+                    // The table is `Input::OverrideChanged`'s, the same pin model:
                     //
-                    //     (None, Night)             -> tint_target
-                    //     (None, Day)               -> Mat3::IDENTITY   (the `off`/rise side)
-                    //     (OffForNow | Disabled, _) -> Mat3::IDENTITY   (unchanged)
+                    //     wants_tint(night)  -> tint_target
+                    //     otherwise          -> Mat3::IDENTITY
+                    //
+                    // i.e. `None` follows the phase (the `off`/rise side cools), while
+                    // a pin imposes its own value in either lifetime.
                     //
                     // `fade.begin` FOLLOWS `schedule.advance`, never the reverse: `advance`
                     // may have changed which phase we are in, and the fade must anchor at
                     // the instant that is actually current. Reading the phase BEFORE the
                     // advance would pick the half the boundary just LEFT.
                     let night = self.schedule.phase_at(observed.utc_now) == Phase::Night;
-                    let target = match (self.override_state, night) {
-                        (Override::None, true) => self.tint_target,
-                        _ => Mat3::IDENTITY,
+                    // THE pin-model table, in one predicate: `None` follows the phase, a
+                    // pin imposes its own value. `wants_tint` is shared with the other two
+                    // target arms and with `AppState::desired_matrix`.
+                    let target = if self.override_state.wants_tint(night) {
+                        self.tint_target
+                    } else {
+                        Mat3::IDENTITY
                     };
                     // 🔴 **THE DIRECTION PICKS THE DURATION.** A target that IS the
                     // tint target is a WARMING fade and takes `warm_secs`; the
@@ -917,17 +1118,20 @@ impl Engine {
                 // user saw a night tint persist through a sunlit morning until the
                 // next scheduled boundary, hours away.
                 //
-                // The table is `TransitionTimerFired`'s, EXACTLY — `(None, Night) =>
-                // tint_target`, everything else identity — and `night` is read the
+                // The table is `TransitionTimerFired`'s, EXACTLY: `wants_tint(night)`
+                // chooses between the tint and the identity. `night` is read the
                 // same way: the phase TRUE AT the observed instant, AFTER the
                 // recompute above, never the stored phase the location just changed
                 // the meaning of. A location change can cross a solar boundary in
                 // either direction, so both rows are live here, not just the flip
                 // toward identity.
                 let night = self.schedule.phase_at(observed.utc_now) == Phase::Night;
-                let target = match (self.override_state, night) {
-                    (Override::None, true) => self.tint_target,
-                    _ => Mat3::IDENTITY,
+                // The same predicate as `TransitionTimerFired` and `OverrideChanged`:
+                // `None` follows the phase, a pin imposes its own value.
+                let target = if self.override_state.wants_tint(night) {
+                    self.tint_target
+                } else {
+                    Mat3::IDENTITY
                 };
                 // ⚠️ **THE COMPARISON IS LOAD-BEARING — `retarget` TO THE SAME TARGET
                 // IS NOT A NO-OP.** It re-anchors the fade (`state` becomes
@@ -965,51 +1169,55 @@ impl Engine {
                 // (`observe()` already ran in the prologue — do not call it again, and
                 // use the PROLOGUE's `observed` local, never a second clock sample.)
                 //
-                // 🔴 CONTROL-5's decided table. `OffForNow` and `Disabled` fade to the
-                // SAME place and differ in exactly ONE output:
+                // 🔴 CONTROL-5's decided table, now expressed by the pin model. The
+                // TARGET is `wants_tint(night)` and the TIMER depends only on the
+                // LIFETIME:
                 //
-                //     None       -> tint_target          arm normally  (at NIGHT)
-                //     None       -> Mat3::IDENTITY       arm normally  (at DAY)
-                //     OffForNow  -> Mat3::IDENTITY       arm normally  (resumes)
-                //     Disabled   -> Mat3::IDENTITY       SUPPRESSED
+                //     pin                  target              timer
+                //     ------------------   -----------------   ---------
+                //     None                 warm iff Night      armed
+                //     Pin { Warm,    _ }   tint_target         ephemeral armed / standing SUPPRESSED
+                //     Pin { Neutral, _ }   Mat3::IDENTITY      ephemeral armed / standing SUPPRESSED
                 //
                 // ⚠️ THE `None` ROW IS PHASE-DEPENDENT, EXACTLY LIKE THE TWO OTHER
-                // ARMS (`TransitionTimerFired` at 785 and `LocationAccepted` at 927).
-                // An earlier version made "on" mean "tint NOW" regardless of the
-                // schedule. That made the engine's target disagree with the daemon's
-                // own `desired_matrix` — which IS phase-aware — so a daytime "on"
-                // warmed the screen while `meredian status --json` still reported
-                // `desired = neutral`. The Noctalia tile then showed "Neutral" over
-                // a red screen, and clicking it sent another "on": a no-op, because
-                // the engine had already reached its target. The composite table is
-                // now the SAME in all three arms, so status and pixels cannot diverge.
+                // ARMS (`TransitionTimerFired` and `LocationAccepted`). An earlier
+                // version made "on" mean "tint NOW" regardless of the schedule. That
+                // made the engine's target disagree with the daemon's own
+                // `desired_matrix` — which IS phase-aware — so a daytime "on" warmed
+                // the screen while `meredian status --json` still reported
+                // `desired = neutral`. The Noctalia tile then showed "Neutral" over a
+                // red screen, and clicking it sent another "on": a no-op, because the
+                // engine had already reached its target. The composite table is now
+                // the SAME in all three arms, so status and pixels cannot diverge.
                 //
-                // ⚠️ `Override::enabled()` is TRUE for `OffForNow`, so `enabled()` may
-                // NOT be used to pick the target — that is exactly the boolean-fold
+                // ⚠️ `Override::enabled()` is TRUE for an ephemeral pin, so `enabled()`
+                // may NOT be used to pick the TARGET — that is exactly the boolean-fold
                 // mistake that made `Toggle` perform the forbidden transition in 04-01.
+                // `is_standing()` IS the right predicate for the TIMER, because that is
+                // precisely what standing means.
                 self.override_state = new;
                 let night = self.schedule.phase_at(observed.utc_now) == Phase::Night;
-                let target = match (new, night) {
-                    (Override::None, true) => self.tint_target,
-                    _ => Mat3::IDENTITY,
+                let target = if new.wants_tint(night) {
+                    self.tint_target
+                } else {
+                    Mat3::IDENTITY
                 };
                 // CORE-9: `retarget` reads the CURRENT INTERPOLATED MATRIX as `from`,
                 // so a second rapid toggle reverses from wherever `t` is (CONTROL-9).
                 //
-                // 🔴 The duration follows the DIRECTION: `None` (on) heads toward the
-                // tint and warms at `warm_secs`; `OffForNow` / `Disabled` head toward
-                // the identity and cool at `cool_secs`.
+                // 🔴 The duration follows the DIRECTION: a target that is the tint
+                // warms at `warm_secs`; one that is the identity cools at `cool_secs`.
                 //
                 // ⚠️ **AND THE SAME-TARGET GUARD IS LOAD-BEARING — `retarget` TO THE
                 // TARGET THE MACHINE ALREADY HOLDS IS NOT A NO-OP.** A day-time `off`
-                // (or a `toggle` that lands on `Disabled`) pressed while the screen is
-                // already neutral asked for the state the machine already holds;
-                // retargeting anyway would re-anchor the fade, restart `progress` at
-                // 0.0, clear the dedup baseline and report `FadingOut` for a full
-                // `cool_secs` — a phantom "cooling" a status/plugin consumer would read
-                // as a real fade while no pixels move. `Fade::target()` is the
-                // machine's own endpoint, and the `LocationAccepted` arm above holds
-                // the identical comparison for the identical three observables.
+                // pressed while the screen is already neutral asked for the state the
+                // machine already holds; retargeting anyway would re-anchor the fade,
+                // restart `progress` at 0.0, clear the dedup baseline and report
+                // `FadingOut` for a full `cool_secs` — a phantom "cooling" a
+                // status/plugin consumer would read as a real fade while no pixels
+                // move. `Fade::target()` is the machine's own endpoint, and the
+                // `LocationAccepted` arm above holds the identical comparison for the
+                // identical three observables.
                 if self.fade.target() != target {
                     let warm = target == self.tint_target;
                     self.fade.retarget(
@@ -1019,12 +1227,12 @@ impl Engine {
                     );
                 }
                 out_frame = Some(self.snap_frame(observed.utc_now));
-                if new == Override::Disabled {
+                if new.is_standing() {
                     // SUPPRESS. `out_timer` keeps its `None` seed, and `None` is the
                     // MEANINGFUL value here ("cancel your transition slot"), not
                     // "nothing happened" — CORE-11 depends on the difference. The
                     // schedule is NOT re-armed, so no deadline can fire and nothing
-                    // can move the screen off neutral until the override is cleared.
+                    // can move the screen until the standing pin is lifted.
                     //
                     // ⚠️ NO `schedule.recompute(...)` HERE, and that is deliberate: a
                     // new `RecomputeReason` variant would be a THIRD edit to `src/core/`
@@ -1123,14 +1331,13 @@ impl Engine {
         let night = self.schedule.phase_at(t.utc_now) == Phase::Night;
         // 3. emit a SNAPPED frame: abandon the in-flight fade, no residual progress.
         //
-        // 🔴 THE OVERRIDE IS PART OF THE SNAP, not just the phase. A resume while
-        // `OffForNow` / `Disabled` is standing must snap to NEUTRAL even at night:
-        // otherwise the screen turns red while `status` says `desired = neutral`,
-        // and the tile reports "Neutral" over a warm screen. This uses the same
-        // `(override, night)` composite as the other two target arms — passing
-        // `night && None` to `snap_to` because that helper turns a `false` into
-        // the identity end.
-        let warm = self.override_state == Override::None && night;
+        // 🔴 THE OVERRIDE IS PART OF THE SNAP, not just the phase. A resume while a
+        // NEUTRAL pin is standing must snap to NEUTRAL even at night: otherwise the
+        // screen turns red while `status` says `desired = neutral`, and the tile reports
+        // "Neutral" over a warm screen. The pin model makes this the same
+        // `wants_tint(night)` predicate as every target arm, so a WARM pin snaps warm by
+        // day too — the symmetric case the old `== None && night` could not express.
+        let warm = self.override_state.wants_tint(night);
         self.fade.snap_to(warm, self.tint_target);
         // 4. replace the timer intent with the next transition
         (self.schedule.transition(), self.snap_frame(t.utc_now))

@@ -370,7 +370,8 @@ pub mod bus {
     ///
     /// `04-CONTEXT.md:125-127` is the forward-compat rule: *"A client that does not recognise an
     /// `Override` value **MUST** treat it as unknown, **MUST NOT** assume the schedule is
-    /// running."* `Override::from_u` returns `None` for any `u` outside `0..=2`, and THAT is the
+    /// running."* `Override::from_u` returns `None` for any `u` outside `0..=4` (the legacy
+    /// three wire values plus the two warm pins), and THAT is the
     /// case `"unknown"` is for — a future daemon adding a fourth state must not read as "the
     /// schedule owns the tint" here. The same reading applies to the free-form strings (`fade`
     /// included): an unreadable value is unknown rather than a guess at a direction.
