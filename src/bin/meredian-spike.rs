@@ -1096,10 +1096,33 @@ mod tests {
     /// assumed it would get `UnsupportedVersion` would be wrong in the worst way — it would
     /// crash rather than report.
     #[test]
-    #[should_panic(expected = "Maximum version")]
     fn binding_a_version_above_the_bindings_maximum_panics_rather_than_erroring() {
-        let session = live::Session::open().expect("needs a live compositor for this check");
-        let _ = live::bind_verdict(&session, live::BindState::default(), 5..=5);
+        let Ok(session) = live::Session::open() else {
+            eprintln!(
+                "SKIPPING LIVE bind check: no compositor is reachable. Run where one is live: \
+                 cargo test -p meredian --bin meredian-spike -- --ignored"
+            );
+            return;
+        };
+
+        // Catch the panic explicitly instead of relying on #[should_panic]: the lack of a live
+        // compositor is a legitimate skip, and `should_panic` cannot tell it apart from the
+        // "Maximum version" panic this test exists to pin.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = live::bind_verdict(&session, live::BindState::default(), 5..=5);
+        }));
+        let payload = result.expect_err(
+            "binding above the bindings' known maximum must panic, not return an error",
+        );
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        assert!(
+            message.contains("Maximum version"),
+            "the panic must name the bound that was exceeded, got: {message}"
+        );
     }
 
     /// The supported half of the version story: asking for exactly what niri advertises

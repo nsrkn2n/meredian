@@ -22,9 +22,10 @@
 //! is `rc == 0` **AND** the combined output free of `Unknown key` / `Unknown lvalue`, and the stderr
 //! clause has its OWN negative control (`planted-typo.service`) — otherwise that clause is untested.
 //!
-//! ⚠️ **`/bin/true` DOES NOT EXIST ON THIS HOST** (NixOS), so a fixture pointing at it reports
-//! `Command /bin/true is not executable` with rc=1: a false failure about a unit that is fine. Every
-//! fixture's `ExecStart` names a path that exists.
+//! ⚠️ **`/bin/true` DOES NOT EXIST ON NIXOS**, so a fixture pointing at it reports
+//! `Command /bin/true is not executable` with rc=1: a false failure about a unit that is fine. The
+//! fixtures carry a NixOS `ExecStart` path for the same reason, but the tests rewrite it at runtime
+//! with `existing_binary()` so every `ExecStart` verified here names a path that EXISTS on the host.
 //!
 //! ## NOTHING IS INSTALLED AND NOTHING IS STARTED
 //!
@@ -139,7 +140,26 @@ fn existing_binary() -> String {
 /// — which is exactly the pitfall a missing `ExecStart` would open.
 #[test]
 fn unit_file_passes_verify_and_the_gate_has_teeth() {
-    let good = repo_root().join("tests/fixtures/systemd/ok.service");
+    let existing = existing_binary();
+    let dir = tempfile::tempdir().expect("a temp dir for the rewritten fixtures");
+
+    // The fixtures carry a NixOS path; rewrite it to something that exists on THIS host, then assert
+    // the rewrite happened. Otherwise the positive control would fail for a missing binary, not for
+    // the gate we are testing.
+    let rewrite = |rel: &str, name: &str| -> PathBuf {
+        let original = read(rel);
+        let rewritten = original.replace("/run/current-system/sw/bin/sh", &existing);
+        assert!(
+            rewritten.contains(&format!("ExecStart={existing}")) && rewritten != original,
+            "the substitution MUST have happened — otherwise this test would be asserting something \
+             else entirely. expected {existing} inside the rewritten fixture"
+        );
+        let path = dir.path().join(name);
+        std::fs::write(&path, &rewritten).expect("write the rewritten fixture");
+        path
+    };
+
+    let good = rewrite("tests/fixtures/systemd/ok.service", "ok.service");
     let (rc, text) = verify_unit(&good);
     assert!(
         unit_is_acceptable(rc, &text),
@@ -150,7 +170,10 @@ fn unit_file_passes_verify_and_the_gate_has_teeth() {
         "…and with EMPTY output, so the gate has nothing to overlook"
     );
 
-    let bad = repo_root().join("tests/fixtures/systemd/planted-typo.service");
+    let bad = rewrite(
+        "tests/fixtures/systemd/planted-typo.service",
+        "planted-typo.service",
+    );
     let (rc, text) = verify_unit(&bad);
     assert!(
         !unit_is_acceptable(rc, &text),

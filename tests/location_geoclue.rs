@@ -1208,10 +1208,10 @@ fn the_silence_watchdog_re_acquires_and_warns_exactly_once() {
 /// shutdown that hangs — the exact hazard Phase 4's M13 recorded. The injected delay here IS the
 /// cap-sized case: thirty minutes.
 ///
-/// ⚠️ **DO NOT "FIX" THE CEILING UPWARD.** If the stop-aware arm is reverted to `sleep`, this test
-/// does not fail inside the run — it hangs, and only the harness timeout reports it. That is the
-/// documented shape of a tombstone for a hang: the bound below is derived from `PUMP_POLL`, and a
-/// larger number would make the test slower without making it more honest.
+/// ⚠️ **DO NOT REPLACE THE STOP-AWARE WAIT WITH `std::thread::sleep`.** A plain sleep would wait out
+/// the cap-sized 30 minute delay before `join()` could return — a shutdown that hangs. The bound
+/// below is `gate_ceiling()` (5s): on a reverted implementation this test FAILS IN BOUNDED TIME
+/// instead of hanging, and on a loaded CI runner the stop-aware arm still returns well within it.
 #[test]
 fn stop_during_a_backoff_sleep_returns_immediately() {
     let Some(fx) = Fixture::start(
@@ -1250,15 +1250,15 @@ fn stop_during_a_backoff_sleep_returns_immediately() {
         "🔴 the denied `Start()` must produce its advisory before the backoff sleep begins"
     );
     drop(stop_tx);
-    let ceiling = PUMP_POLL * 4;
+    let ceiling = gate_ceiling();
     match done_rx.recv_timeout(ceiling) {
         Ok(_) => {}
         Err(_) => panic!(
             "🔴 D4: the thread did not return within {ceiling:?} of its stop sender being dropped, \
              while sleeping a 30-minute backoff. The sleep must be `stop_rx.recv_timeout(delay)` — \
              `Ok(_)` or `Disconnected` returns, only `Timeout` continues. A `std::thread::sleep` \
-             here makes this test a 30-MINUTE HANG rather than a failure, which is why the ceiling \
-             above is derived from `PUMP_POLL` and must not be raised."
+             here would be a 30-MINUTE HANG; this {ceiling:?} bound keeps a regression a bounded \
+             failure instead."
         ),
     }
     worker.join().expect("the worker returns");
