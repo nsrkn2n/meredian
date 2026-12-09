@@ -68,20 +68,20 @@ The popular alternatives are `hyprsunset` on Hyprland, `wlsunset` and
 Plasma night-light features. Meredian is built around a different control
 surface and a different standard of honesty about what it can actually do.
 
-✅ yes · ⚠️ partial/workaround · ❌ no documented support
+✓ yes · ≈ partial/workaround · ✗ no documented support
 
 | Feature | Meredian | hyprsunset | wlsunset | gammastep / redshift | GNOME / Plasma built-in |
 |---|---|---|---|---|---|
-| **3×3 CTM + configurable tint spec** | ✅ | ✅¹ | ❌ gamma tables | ❌ gamma ramps | ❌ built-in switch |
-| **Solar schedule with manual fallback** | ✅ | ❌ wall-clock profiles | ⚠️ manual coordinates only | ✅ | ✅ |
-| **Advisory failures + honest status** | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Elevation overrides** | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Polar-day policy** | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Separate warm/cool fades** | ✅ | ❌ | ⚠️ one duration, manual times only | ⚠️ one interval | ⚠️ Plasma custom times only |
-| **Per-output control** | ✅ | ❌ | ⚠️ select outputs, settings shared | ⚠️ X11 `crtc=` only | ❌ all outputs |
-| **On/off, D-Bus + reset on stop** | ✅ | ⚠️ `hyprctl`, no D-Bus | ⚠️ SIGUSR1 | ❌ | ⚠️ GSettings/tray |
-| **Backend/refusal reporting** | ✅ `status`, `probe`, JSON | ❌ | ❌ | ❌ | ❌ |
-| **Cross-compositor adapter layer** | ✅ | ❌ Hyprland only | ❌ wlroots gamma only | ⚠️ X11 + wlroots, gamma only | ❌ one desktop only |
+| **3×3 CTM + configurable tint spec** | ✓ | ✓¹ | ✗ gamma tables | ✗ gamma ramps | ✗ built-in switch |
+| **Solar schedule with manual fallback** | ✓ | ✗ wall-clock profiles | ≈ manual coordinates only | ✓ | ✓ |
+| **Advisory failures + honest status** | ✓ | ✗ | ✗ | ✗ | ✗ |
+| **Elevation overrides** | ✓ | ✗ | ✗ | ✗ | ✗ |
+| **Polar-day policy** | ✓ | ✗ | ✗ | ✗ | ✗ |
+| **Separate warm/cool fades** | ✓ | ✗ | ≈ one duration, manual times only | ≈ one interval | ≈ Plasma custom times only |
+| **Per-output control** | ✓ | ✗ | ≈ select outputs, settings shared | ≈ X11 `crtc=` only | ✗ all outputs |
+| **On/off, D-Bus + reset on stop** | ✓ | ≈ `hyprctl`, no D-Bus | ≈ SIGUSR1 | ✗ | ≈ GSettings/tray |
+| **Backend/refusal reporting** | ✓ `status`, `probe`, JSON | ✗ | ✗ | ✗ | ✗ |
+| **Cross-compositor adapter layer** | ✓ | ✗ Hyprland only | ✗ wlroots gamma only | ≈ X11 + wlroots, gamma only | ✗ one desktop only |
 
 ¹ hyprsunset does write a CTM on Hyprland, but only a diagonal matrix derived
 from Kelvin + gamma. Redshift is unmaintained; gammastep is its maintained fork.
@@ -495,7 +495,7 @@ in which half a mirror is tinted. Meredian therefore treats a mirror as a unit:
   meredian: mirror validation was skipped: no compositor mirror source is available on this host, so mirroring is UNKNOWN and clone-group validation could not run. The configuration is ACCEPTED — a divergent clone request cannot be detected on a host with no mirror source, and meredian will not reject one on a guess
   ```
 
-⚠️ **A mirrored pair both showing the tint has not been observed on real hardware.**
+≈ **A mirrored pair both showing the tint has not been observed on real hardware.**
 This host runs niri, which mirrors nothing and advertises no colour protocol, so
 that half is a hardware test in `.planning/gsd-autonomous-needs-human.md`.
 
@@ -561,7 +561,7 @@ enumerate (no compositor reachable) or for a usage error. This command talks to
 the compositor, never to the daemon, so the thin-client codes (`69`/`70`/`71`/`75`
 — see `meredian status --json`) never apply to it.
 
-⚠️ **Cross-checking against real Hyprland is a human step.** This host runs niri,
+≈ **Cross-checking against real Hyprland is a human step.** This host runs niri,
 so the `meredian outputs` / `hyprctl monitors -j` agreement in the Phase 6 exit
 gate has not been observed here — see `.planning/gsd-autonomous-needs-human.md`.
 
