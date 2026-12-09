@@ -212,6 +212,65 @@ the newcomer is framed by the very next commit.
 guesses a replacement; `meredian probe` on upstream niri therefore reads as
 "not supported" — a stated refusal — rather than an opaque failure. If you run
 upstream niri, this backend is not for you yet; nothing is silently attempted.
+For the current upstream state and the public intent behind it, see
+[Upstream status](#upstream-status-checked-2026-12-08) below.
+
+## Upstream status (checked 2026-12-08)
+
+The fork requirement above is still the live state. Upstream niri has moved to
+[`niri-wm/niri`](https://github.com/niri-wm/niri), its default branch is `main`
+(not `master`), and old `YaLTeR/niri` URLs redirect. This check was made against
+`main` at commit `b116e1af`.
+
+**What upstream has not added:** a per-output `ColorMatrix` action on niri's IPC,
+a client-settable arbitrary 3x3 matrix surface, or any CTM read-back. The
+published outputs configuration page contains no `color-matrix` setting, and a
+code search on `main` for `ColorMatrix`, `color-matrix` and `CtmProps` returns
+no results. The write shape above is therefore still fork-only.
+
+**What upstream did add:** PR [#4629](https://github.com/niri-wm/niri/pull/4629),
+"use CTM hardware acceleration when GAMMA_LUT is not available", was merged
+2026-10-01 as commit
+`c7616326a60d00cafba8c5e0c92bc7a02c8c10f2`. It is an **internal fallback** for
+hardware with neither `GAMMA_LUT` nor legacy gamma (Asahi/Apple Silicon, msm):
+it approximates a gamma ramp with a **diagonal** 3x3 CTM scaling matrix so
+existing `zwlr_gamma_control_v1` clients (wlsunset, gammastep, sunsetr) keep
+working. It is not a general matrix API, exposes no read-back, and cannot
+express Meredian's off-diagonal tint coefficients. Issue
+[#3672](https://github.com/niri-wm/niri/issues/3672) was closed as completed.
+
+**What was closed:** PR [#4543](https://github.com/niri-wm/niri/pull/4543),
+"feat(output): add hardware color matrix (DRM CTM) support", would have added
+exactly the missing surface: a `color-matrix <9 coeffs>` output config option
+and a `niri msg output <name> color-matrix` IPC action that programs the DRM
+CRTC CTM. It was opened 2026-09-07 from `nsrkn2n:color-matrix` at `f825d8530`
+with 10 commits, and closed 2026-10-27 with `merged_at: null`. It was labelled
+`probabilistically generated`, and maintainer Sempyos wrote: "Closing as per
+the LLM policy, feel free to reopen the PR after making the needed changes to
+follow the LLM policy." A later Copilot finding about applying `current_ctm` on
+apply failure was fixed in follow-up commits, so the code had been corrected;
+the stated blocker was the policy label, not a maintainer request for a
+different design.
+
+**Intent, as stated publicly:** in discussion
+[#3622](https://github.com/niri-wm/niri/discussions/3622), YaLTeR said a 3x3 CTM
+cannot implement the gamma-control-v1 protocol and Sempyos replied "As said
+above, it can't really work". In
+[#2963](https://github.com/niri-wm/niri/discussions/2963), Sempyos said "we
+don't support colour management yet, we are waiting for upstream stuff in
+Smithay and Cosmic-comp to land first". A 2026-08-06 request for persistent
+per-output tint/filters ([#4405](https://github.com/niri-wm/niri/discussions/4405))
+was only redirected to the long-running shaders issue #913. There are no open
+issues or PRs for `hyprland_ctm_control_manager_v1` or a general colour-matrix
+feature; that protocol remains Hyprland-only and third-party trackers still
+mark niri unsupported.
+
+**Bottom line:** no upstream implementation and no stated intent to implement
+the backend Meredian needs. The fork stays the supported path. A community
+plugin set (Noctalia) also pins to the unmerged PR revision `e18cc4e` for
+AMD/Intel users, which corroborates that others depend on the fork. The
+clearest upstream route is to reopen and rework #4543 so it complies with
+niri's LLM policy; no maintainer has said the feature is wanted.
 
 ## Standardization: there is no standard Wayland protocol for a per-output 3x3 matrix
 

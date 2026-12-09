@@ -91,8 +91,12 @@ See the [Hyprland wiki](https://wiki.hypr.land/hypr-ecosystem/user/hyprsunset/),
 
 Meredian is not a drop-in replacement for every night-light tool yet:
 GNOME/Mutter, KWin and X11 are **probe-only** today, and upstream niri does not
-expose the action Meredian needs. See the [limits section](#known-limitations)
-before you decide. If your compositor has a real 3×3 CTM surface, Meredian's
+expose the action Meredian needs. As of 2026-12-08 upstream niri
+(`niri-wm/niri`, `main`) has not added a per-output `ColorMatrix` action or a
+client-settable 3×3 matrix API; its only CTM work is a narrow internal gamma
+fallback. The niri fork remains required. See the
+[limits section](#known-limitations) before you decide. If your compositor has
+a real 3×3 CTM surface, Meredian's
 combination of solar scheduling, elevation overrides, polar handling, fades,
 per-output control and D-Bus control is the thing no other daemon bundles into
 one service.
@@ -288,6 +292,11 @@ per-output 3x3 matrix action at all, so on upstream niri the request is refused
 and `meredian probe` says so rather than failing opaquely. On the fork,
 `meredian run` drives the fade schedule on every live output through the same
 `CtmBackend` seam as any other backend.
+
+Checked against upstream `main` on 2026-12-08: no per-output `ColorMatrix`
+action or client-settable matrix API has landed there. Upstream's only CTM work
+is a diagonal internal gamma fallback, and its colour-matrix PR was closed
+unmerged. See [upstream status](docs/niri-backend.md#upstream-status-checked-2026-12-08).
 
 - 🔴 **There is no CTM read-back on niri.** The protocol has no matrix query, so
   a write's success is the compositor's `Applied` reply and nothing more.
@@ -609,7 +618,11 @@ is not a mystery:
   succeeds cannot be confirmed — the honest report is the BACKEND-9 literal
   `applied, not verifiable (niri reports no CTM read-back)`, and
   `meredian status`'s `verified` value is that same sentence, never a boolean
-  success. The 100 ms read deadline is
+  success. Upstream niri (`niri-wm/niri`, `main`, checked 2026-12-08) has not
+  added the action or a client-facing matrix API; its colour-matrix PR was
+  closed unmerged under the project's LLM policy. See
+  [upstream status](docs/niri-backend.md#upstream-status-checked-2026-12-08).
+  The 100 ms read deadline is
   Meredian's own application budget, not a niri guarantee; see
   [docs/niri-backend.md](docs/niri-backend.md) for the full contract.
 
