@@ -63,37 +63,31 @@ The name is a mash-up of **meridian** — the sun's high point that the schedule
 follows — and **red**, the warm end of the spectrum the tint moves toward. It's
 the red line in the logo, and the solar line the daemon computes from.
 
-Tools like `hyprsunset`, `wlsunset`, `redshift`, `gammastep` and the built-in
-GNOME/KDE night-light features solve the same basic problem: make the screen
-warmer at night. Meredian is built around a different control surface and a
-different standard of honesty about what it can actually do. The table below
-sets every feature Meredian ships against what those tools document.
+The popular alternatives are `hyprsunset` on Hyprland, `wlsunset` and
+`gammastep` (plus the older `redshift`) elsewhere, and the built-in GNOME and
+Plasma night-light features. Meredian is built around a different control
+surface and a different standard of honesty about what it can actually do.
 
-| Feature | Meredian | hyprsunset | wlsunset | redshift | gammastep | GNOME Night Light | Plasma Night Light | What the alternatives lack vs Meredian |
-|---|---|---|---|---|---|---|---|---|
-| **Color control surface** | The compositor's full **3×3 color matrix (CTM)** — no gamma-LUT write path | CTM on Hyprland, but a diagonal matrix derived from Kelvin + gamma | `wlr-gamma-control` gamma tables | X11 `randr`/`vidmode` gamma ramps; no Wayland | `wlr-gamma-control` on Wayland, `randr` on X11; gamma ramps | Built-in Mutter night-light switch | Built-in KWin Night Light (white-point/gamma path) | Only Meredian drives the full matrix surface here; hyprsunset uses CTM too, but only a Kelvin-derived diagonal matrix |
-| **Solar schedule source** | Four-tier chain: config lat/lon → manual times → GeoClue2 → cached fix | Wall-clock profiles at `H:MM` | Manual `-l lat:lon` or `-S/-s` times; no GeoClue | Manual `-l lat:lon` or GeoClue provider | Manual `-l lat:lon` or GeoClue provider | Sunset-to-sunrise using location and time zone, or manual From/To times | Always off, sunrise/sunset at current or manual location, custom times, always on | No other tool here has a four-tier fallback chain: once its one source is gone, it has no schedule |
-| **Failure handling** | Every tier is advisory, never fatal; `status` names the reason and retry count | No fallback; a profile simply applies at its time | No automatic geolocation; without coordinates there is no solar schedule | No fallback if the location provider fails unless manual coordinates are set | Same as redshift | No equivalent visibility | No equivalent visibility | None of them reports *why* a tier failed and keeps scheduling from whatever is left |
-| **Elevation overrides** | Any depression in `-1.0..=18.0`, including negative values | No documented override | No documented override (`-d` is the fade duration, not elevation) | `dawn-time`/`dusk-time` replace solar elevation with fixed windows, not degrees | Same as redshift | No documented override | No documented override | Only Meredian lets you choose an arbitrary solar-depression angle |
-| **Polar-day policy** | A no-crossing day is treated as that phase and re-evaluated at midnight | No documented handling | No documented handling | No documented handling | No documented handling | No documented handling | Extreme-latitude handling is still a brainstorm request | Only Meredian has an explicit polar-day policy |
-| **Manual on/off times** | `[schedule]` on/off times, still part of the four-tier chain | Profiles at fixed wall-clock times | `-S` sunrise and `-s` sunset | `dawn-time` and `dusk-time` fixed windows | Same as redshift | Manual From/To times in Settings | Custom times | Several have manual times, but none combines them with the other tiers |
-| **Fade-in / fade-out** | Configurable matrix interpolation with separate warming and cooling durations | No fade option; profiles switch instantly (stepped workarounds only) | `-d` applies only with manual sunrise/sunset times | `fade = 1` toggles one transition interval | Same as redshift | Compositor-controlled, not independently configurable here | Transition duration only in Custom times mode | Only Meredian exposes separate warm/cool durations over the matrix coefficients |
-| **Tint specification** | Configurable warmth through the tint spec | Kelvin temperature + gamma; `identity` disables the filter | `-T` day / `-t` night Kelvin plus gamma | Day/night Kelvin plus gamma and brightness | Same as redshift | A single warmth slider | Configurable day/night temperature; 6500K means "no change" relative to the display's native white point | Meredian's tint spec is the only one here that feeds the matrix path directly |
-| **Per-output control** | Target monitors by name, with a documented name-resolution chain and a warning for unmatched selectors | Global profiles; per-output overrides were only an unmerged proposal | `-o` can repeat, but one process uses one temperature set; different values need multiple instances | Global by default; X11 `crtc=` can target a monitor | Global on Wayland; X11 `crtc=` can target a monitor | No documented per-monitor control | All or nothing; no per-monitor control | Only Meredian gives one daemon per-output settings plus honest unmatched-selector warnings |
-| **On/off and D-Bus control** | `toggle`, `on`, `off` and `reset`, keybindable, with a D-Bus control surface | `hyprctl hyprsunset temperature` / `identity` | SIGUSR1 cycles forced day, forced night and auto | CLI and signals, no D-Bus daemon API | Same as redshift | Quick Settings toggle / GSettings | Tray middle-click suspends it | Meredian is the only one with a documented D-Bus surface and an explicit `reset` |
-| **Status and refusal text** | `status`, `status --json`, `outputs --json` and `probe` name the backend, verified state and refusal text | No equivalent discovery command | No equivalent | No equivalent | No equivalent | No equivalent | A D-Bus query exists, but no backend/refusal report | None of them tells you what the compositor actually accepted or refused |
-| **Backend portability** | One adapter layer: Hyprland CTM today, a niri fork path, probe-only elsewhere | Hyprland only | wlroots compositors with `wlr-gamma-control` only | X11 only | wlroots + X11 | GNOME/Mutter only | KDE/KWin only | Only Meredian is structured as one service with pluggable backends across compositors |
-| **Session lifecycle** | Home Manager service resets the tint when it stops | CTM resets when the manager object dies; DPMS/resume can drop it | Known wake-after-DPMS quirk | Process-managed | Process-managed | Compositor-managed | Compositor-managed | Meredian's reset-on-stop is explicit rather than incidental |
+✅ yes · ⚠️ partial/workaround · ❌ no documented support
 
-Redshift itself is no longer maintained; gammastep is the maintained fork that
-adds Wayland. "No documented handling" above means the tool's own docs or man
-page do not expose that control — not that a third-party wrapper could never
-bolt one on. Sources: the [Hyprland wiki](https://wiki.hypr.land/hypr-ecosystem/user/hyprsunset/),
-[wlsunset](https://sr.ht/~kennylevinsen/wlsunset/),
-[redshift](https://man.archlinux.org/man/redshift.1) and
-[gammastep](https://man.archlinux.org/man/extra/gammastep/gammastep.1.en) man
-pages, [GNOME's color GSettings schema](https://help.gnome.org/system-admin-guide/gsettings-browse.html)
-and the [KDE Night Light documentation](https://userbase.kde.org/Tips/How_to_customize_Night_Color_on_KDE_Plasma).
+| Feature | Meredian | hyprsunset | wlsunset | gammastep / redshift | GNOME / Plasma built-in |
+|---|---|---|---|---|---|
+| **3×3 CTM + configurable tint spec** | ✅ | ✅¹ | ❌ gamma tables | ❌ gamma ramps | ❌ built-in switch |
+| **Solar schedule with manual fallback** | ✅ | ❌ wall-clock profiles | ⚠️ manual coordinates only | ✅ | ✅ |
+| **Advisory failures + honest status** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **Elevation overrides** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **Polar-day policy** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **Separate warm/cool fades** | ✅ | ❌ | ⚠️ one duration, manual times only | ⚠️ one interval | ⚠️ Plasma custom times only |
+| **Per-output control** | ✅ | ❌ | ⚠️ select outputs, settings shared | ⚠️ X11 `crtc=` only | ❌ all outputs |
+| **On/off, D-Bus + reset on stop** | ✅ | ⚠️ `hyprctl`, no D-Bus | ⚠️ SIGUSR1 | ❌ | ⚠️ GSettings/tray |
+| **Backend/refusal reporting** | ✅ `status`, `probe`, JSON | ❌ | ❌ | ❌ | ❌ |
+| **Cross-compositor adapter layer** | ✅ | ❌ Hyprland only | ❌ wlroots gamma only | ⚠️ X11 + wlroots, gamma only | ❌ one desktop only |
+
+¹ hyprsunset does write a CTM on Hyprland, but only a diagonal matrix derived
+from Kelvin + gamma. Redshift is unmaintained; gammastep is its maintained fork.
+See the [Hyprland wiki](https://wiki.hypr.land/hypr-ecosystem/user/hyprsunset/),
+[wlsunset](https://sr.ht/~kennylevinsen/wlsunset/) and
+[gammastep](https://man.archlinux.org/man/extra/gammastep/gammastep.1.en) docs.
 
 Meredian is not a drop-in replacement for every night-light tool yet:
 GNOME/Mutter, KWin and X11 are **probe-only** today, and upstream niri does not
