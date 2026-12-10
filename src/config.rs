@@ -168,7 +168,7 @@ impl ResilienceSection {
 /// CORE-13 already recomputed on resume; what `time` adds is that an ephemeral pin no longer
 /// survives the discontinuity, because a pin that outlived the schedule it was measured against
 /// would be the "status" the user asked to have reset.
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeSection {
     /// Which basis the post-wake reset uses. Absent ⇒ [`WakeMode::Time`].
@@ -176,29 +176,19 @@ pub struct WakeSection {
     pub mode: WakeMode,
 }
 
-impl Default for WakeSection {
-    fn default() -> Self {
-        Self {
-            mode: WakeMode::default(),
-        }
-    }
-}
-
 /// The two bases a post-wake reset can use, spelled lowercase in TOML
 /// (`mode = "time"` / `mode = "manual"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+///
+/// ⚠️ Unlike the sections whose field defaults are custom, this enum's default really is
+/// derivable: [`WakeMode::Time`] is the whole answer, so `#[default]` states it once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WakeMode {
     /// Follow the schedule for the current time and timezone (the default).
+    #[default]
     Time,
     /// Restore the last status the user applied by hand.
     Manual,
-}
-
-impl Default for WakeMode {
-    fn default() -> Self {
-        Self::Time
-    }
 }
 
 /// 🔴 **LOCATION-4's THRESHOLDS *AND* LOCATION-6's TIER-1 COORDINATES, IN ONE `[location]` TABLE.**
