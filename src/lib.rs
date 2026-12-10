@@ -123,3 +123,12 @@ pub mod conflict;
 // pointer the plan asks for rather than a new paragraph — 08-01 shipped the fifth `CtmBackend`
 // (the niri fork's newline-framed JSON IPC, ungated, no protocol crate) and `src/core/` is
 // UNTOUCHED. The existing EIGHTH/NINTH/TENTH/ELEVENTH/TWELFTH notes above are NOT renumbered.
+
+// ⚠️ `logind` is a THIRTEENTH such departure: the sleep/hibernate-resume and session-lock listener
+// behind `[wake]`. A top-level sibling of `core/`, NOT a member, declared UNCONDITIONALLY like
+// `location` and `conflict` — and the load-bearing detail is the same one they set: only the REAL
+// system-bus pump is `#[cfg(feature = "dbus")]`, while `LOGIND_THREAD_NAME`, `restored_override`
+// (the pure wake policy) and `spawn_logind_thread` are unconditional. So the policy stays testable
+// in the no-D-Bus closure that `tests/core_boundary.rs` guards, and `--features backend-hyprland`
+// without `dbus` still compiles and parks on the same stop sender.
+pub mod logind;

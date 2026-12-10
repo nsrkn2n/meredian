@@ -476,9 +476,24 @@ fn the_production_callback_wires_the_producer() {
             .find("CoreMsg::OffsetChanged { observed } =>")
             .expect("the OffsetChanged arm follows the Resumed arm");
     let arm = &src[arm_at..next_arm_at];
+    // ⚠️ The arm now DELEGATES to the shared `resume_snap` helper (the `Wake` arm performs the
+    // same repair), so the claim is checked as the two links of that chain rather than as the
+    // old inline spelling: the arm calls the helper, and the helper commits through `commit_all`.
     assert!(
-        arm.contains("commit_all(state"),
-        "the Resumed arm commits through `commit_all` — the old arm discarded the frame, and \
+        arm.contains("resume_snap(state, observed)"),
+        "the Resumed arm delegates to the shared snap helper"
+    );
+    let helper_at = src
+        .find("fn resume_snap(state: &mut AppState, observed: TimeSample)")
+        .expect("the shared snap helper exists");
+    let helper_end = helper_at
+        + src[helper_at..]
+            .find("\nfn ")
+            .map(|end| end + 1)
+            .unwrap_or(src.len() - helper_at);
+    assert!(
+        src[helper_at..helper_end].contains("commit_all(state"),
+        "the snap helper commits through `commit_all` — the old arm discarded the frame, and \
          `Fade::poll` publishes nothing at rest"
     );
 }

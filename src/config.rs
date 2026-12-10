@@ -94,6 +94,10 @@ pub struct ConfigFile {
     /// semantics and the floor.
     #[serde(default)]
     pub resilience: ResilienceSection,
+    /// 🔴 **WAKE POLICY: THE BASIS FOR THE WARM/NEUTRAL RESET AFTER A WAKE OR A LOCK EDGE.**
+    /// See [`WakeSection`] for the two modes and why absence means "follow the schedule".
+    #[serde(default)]
+    pub wake: WakeSection,
 }
 
 /// 🔴 **RESILIENCE-2's PERIODIC RE-ASSERT — THE WHOLE CONFIG SURFACE.**
@@ -143,6 +147,57 @@ impl ResilienceSection {
     /// `0` by a caller that forgot to `unwrap_or`.
     pub fn reassert_secs(&self) -> u64 {
         self.reassert_secs.unwrap_or(DEFAULT_REASSERT_SECS)
+    }
+}
+
+/// 🔴 **WAKE POLICY: WHAT THE WARM/NEUTRAL STATUS IS RESET AGAINST WHEN THE SESSION COMES BACK.**
+///
+/// The daemon is told when the machine wakes from sleep/hibernation and when the
+/// session is locked or unlocked (`crate::logind`). On each of those edges the
+/// warm/neutral target may be reset, and this section chooses the BASIS for that
+/// reset:
+///
+/// * [`WakeMode::Time`] (the default) drops an EPHEMERAL user pin, so the schedule
+///   for the current time and timezone decides what the screen should be. A
+///   standing pin is the user's explicit "ignore the schedule" and survives.
+/// * [`WakeMode::Manual`] re-applies the last status the user set by hand, so a
+///   warm screen stays warm across a suspend even when the schedule would have
+///   cooled it.
+///
+/// ⚠️ An absent table means [`WakeMode::Time`]. That is the schedule's answer, which is what
+/// CORE-13 already recomputed on resume; what `time` adds is that an ephemeral pin no longer
+/// survives the discontinuity, because a pin that outlived the schedule it was measured against
+/// would be the "status" the user asked to have reset.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeSection {
+    /// Which basis the post-wake reset uses. Absent ⇒ [`WakeMode::Time`].
+    #[serde(default)]
+    pub mode: WakeMode,
+}
+
+impl Default for WakeSection {
+    fn default() -> Self {
+        Self {
+            mode: WakeMode::default(),
+        }
+    }
+}
+
+/// The two bases a post-wake reset can use, spelled lowercase in TOML
+/// (`mode = "time"` / `mode = "manual"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WakeMode {
+    /// Follow the schedule for the current time and timezone (the default).
+    Time,
+    /// Restore the last status the user applied by hand.
+    Manual,
+}
+
+impl Default for WakeMode {
+    fn default() -> Self {
+        Self::Time
     }
 }
 
@@ -1260,6 +1315,11 @@ pub struct Loaded {
     /// interval; it travels beside `config` for the same reason as `location` and `outputs` —
     /// `CoreConfig` is frozen, and `meredian run` needs the value to arm the re-assert timer.
     pub resilience: ResilienceSection,
+    /// 🔴 The `[wake]` policy, validated by construction (the mode is an enum).
+    /// It travels beside `config` for the same reason as the sections above:
+    /// `CoreConfig` is frozen, and the daemon needs the mode when a wake edge
+    /// arrives.
+    pub wake: WakeSection,
 }
 
 /// Parse a TOML document from memory and validate it, keeping the `[location]` section.
@@ -1279,11 +1339,15 @@ pub fn parse_str_full(text: &str, origin: &Path) -> Result<Loaded, ConfigError> 
     // RESILIENCE-2's interval. `validate` already ran `validate_resilience`, so the section handed
     // out is total over the two legal shapes; the caller resolves absence at the hand-off.
     let resilience = raw.resilience;
+    // The `[wake]` mode has no cross-field rule: the enum refuses an unknown
+    // spelling at parse time, so there is nothing left to validate here.
+    let wake = raw.wake;
     Ok(Loaded {
         config,
         location,
         outputs,
         resilience,
+        wake,
     })
 }
 
@@ -2464,5 +2528,57 @@ mod tests {
         assert_eq!(cfg.fade.duration_secs, DEFAULT_FADE_SECS);
         assert_eq!(cfg.tint.kelvin, TintConfig::DEFAULT_KELVIN);
         assert_eq!(cfg.schedule.mode, CoreScheduleMode::Auto);
+    }
+
+    // ── [wake] ────────────────────────────────────────────────────────────────────
+
+    /// An absent `[wake]` table is the `time` policy: the same basis the daemon already used on
+    /// resume, so a file that says nothing keeps its behaviour.
+    #[test]
+    fn an_absent_wake_table_means_time() {
+        let loaded = parse_str_full("", Path::new("<test>")).expect("an empty document is valid");
+        assert_eq!(loaded.wake.mode, WakeMode::Time);
+        assert_eq!(loaded.wake, WakeSection::default());
+    }
+
+    /// Both spellings round-trip into the enum, and the section arrives through `Loaded` beside
+    /// the other frozen-core-bypassing sections.
+    #[test]
+    fn both_wake_modes_parse_into_the_enum() {
+        let time = parse_str_full("[wake]\nmode = \"time\"\n", Path::new("<test>"))
+            .expect("time is a legal mode");
+        assert_eq!(time.wake.mode, WakeMode::Time);
+        let manual = parse_str_full("[wake]\nmode = \"manual\"\n", Path::new("<test>"))
+            .expect("manual is a legal mode");
+        assert_eq!(manual.wake.mode, WakeMode::Manual);
+    }
+
+    /// An unknown mode is a parse error that names the key and the legal spellings.
+    #[test]
+    fn an_unknown_wake_mode_is_rejected() {
+        let err = parse_str_full("[wake]\nmode = \"sometimes\"\n", Path::new("<test>"))
+            .expect_err("a mode nobody defined must be refused");
+        assert!(
+            matches!(err, ConfigError::Parse { .. }),
+            "an unknown enum spelling is the existing Parse class, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("mode"), "the message must name the key: {msg}");
+    }
+
+    /// A misspelled key in `[wake]` is refused by `deny_unknown_fields`, like every other section.
+    #[test]
+    fn an_unknown_wake_key_is_rejected() {
+        let err = parse_str_full("[wake]\nmodes = \"time\"\n", Path::new("<test>"))
+            .expect_err("a misspelled key must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown field"),
+            "the message must classify the failure: {msg}"
+        );
+        assert!(
+            msg.contains("`modes`"),
+            "the message must name the key: {msg}"
+        );
     }
 }

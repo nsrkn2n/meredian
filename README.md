@@ -54,6 +54,9 @@ environment that supports the feature.
   documented below, including which step each output resolves by and what happens when a
   selector matches nothing.
 - **On/off switch** — daemon can be toggled (e.g. from a keybind calling the daemon).
+- **Wake and lock handling** — after a sleep/hibernation resume or a session lock, the
+  warm/neutral status is reset either against the schedule for the current time and timezone
+  or against the last status you set by hand (`[wake] mode`, fed by systemd-logind events).
 - **Compositor backends** — a small adapter layer translates Meredian's neutral core
   into whatever control surface each WM/DE exposes.
 
@@ -367,6 +370,31 @@ key omitted falls back to `duration_secs`, so a file that sets only the base beh
 exactly as before the directional keys existed. Fades are transitions, not ramps: the
 default is 3 s and the shortest legal value is 1 s — 0 is rejected with a message
 naming the key, because a zero-length "fade" would be a switch with no ramp at all.
+
+## Wake Specification
+
+The `[wake]` table decides what the warm/neutral status is reset against when
+the session comes back from sleep or hibernation, or is locked:
+
+```toml
+[wake]
+mode = "time"    # "time" (default) or "manual"
+```
+
+- `time` (the default) drops an **ephemeral** pin (a warm or neutral override
+  made by hand) so the schedule for the current time and timezone decides what
+  the screen should be. A **standing** pin is the user's explicit "ignore the
+  schedule" and survives.
+- `manual` re-applies the last status the user set by hand, so a warm screen
+  stays warm across a suspend even when the schedule would have cooled it. The
+  remembered status lives in memory only: a daemon restart starts from the
+  schedule again.
+
+The events come from systemd-logind: `PrepareForSleep` (the resume half) and
+the session's `Lock` signal. A lockscreen that does not tell logind it locked
+(for example a bare compositor screensaver) is not observed. The listener is
+part of the D-Bus build (`dbus`, on by default); without it the table is
+accepted and nothing listens.
 
 ## Output Selection
 

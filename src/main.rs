@@ -183,6 +183,8 @@ fn load_and_run(path: &std::path::Path) -> ExitCode {
         // constant). It travels as a plain `u64` beside the selection, never as a second read of
         // the file and never as a channel.
         loaded.resilience.reassert_secs(),
+        // 🔴 WAKE POLICY: the `[wake]` mode, resolved the same way at the hand-off.
+        loaded.wake.mode,
     )
 }
 
@@ -397,6 +399,7 @@ fn load_and_run_from_defaults() -> ExitCode {
         meredian::location::StartupInputs::from_core_config(&cfg),
         meredian::config::SelectionSet::all(),
         meredian::config::ResilienceSection::default().reassert_secs(),
+        meredian::config::WakeSection::default().mode,
     )
 }
 
@@ -726,6 +729,11 @@ fn run_loop(
     // `load_and_run` and carried the same way the selection is — a plain value, no channel, no
     // lock. `daemon::run_code` reads it once to arm the loop's re-assert timer; `0` disables it.
     reassert_secs: u64,
+    // 🔴 WAKE POLICY: the `[wake]` mode, carried the same way as `reassert_secs` —
+    // a plain value resolved at the hand-off, read by the daemon when a wake or
+    // lock edge arrives. `WakeMode::Time` is the default, so a file with no
+    // `[wake]` table needs no special case here.
+    wake_mode: meredian::config::WakeMode,
 ) -> ExitCode {
     // ---- P-18: the GeoClue2 `.desktop` discoverability advisory, FIRST on this path.
     //
@@ -953,7 +961,9 @@ fn run_loop(
         // 🔴 RESILIENCE-2 — the re-assert interval enters the same way: one plain value, beside the
         // selection, read once by the loop when it arms the timer. `AppState::new` seeded the config
         // default, so a file with no `[resilience]` table needs no special case here.
-        .with_reassert_secs(reassert_secs);
+        .with_reassert_secs(reassert_secs)
+        // 🔴 WAKE POLICY: the mode enters exactly like the interval above.
+        .with_wake_mode(wake_mode);
     state.reconciler = hydrated.reconciler;
 
     // ---- ROADMAP CRITERION 5: reconstruct the in-fade state a RESTARTED daemon must resume from,
@@ -1920,6 +1930,9 @@ fn built_in_loaded() -> meredian::config::Loaded {
         // `ResilienceSection::reassert_secs()` resolves absence to, so the two paths agree by
         // construction rather than by a copied literal.
         resilience: meredian::config::ResilienceSection::default(),
+        // No file, so no `[wake]` table, so the DEFAULT mode — the same value an empty table
+        // produces, for the same reason as the two sections above.
+        wake: meredian::config::WakeSection::default(),
     }
 }
 

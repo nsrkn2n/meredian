@@ -137,7 +137,7 @@ use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 
 use crate::backend::{AdapterError, CtmBackend, OutputInfo};
-use crate::config::SelectionSet;
+use crate::config::{SelectionSet, WakeMode};
 use crate::control::{self, Override, Verb};
 use crate::core::FadeConfig;
 use crate::core::engine::{
@@ -147,6 +147,7 @@ use crate::core::fade::{Fade, FadeState};
 use crate::core::mat3::{ColorDomain, Mat3};
 use crate::core::solar::Location;
 use crate::location;
+use crate::logind;
 use crate::outputs::{self, OutputWarning, ResolvedSet, WarningTarget};
 use crate::reconcile::Reconciler;
 use crate::timezone;
@@ -310,6 +311,18 @@ pub struct AppState {
     /// to disk, so a restart cannot inherit yesterday's warm screen.
     pub override_state: Override,
 
+    /// 🔴 **WAKE POLICY (`manual` mode): THE LAST OVERRIDE THE USER SET BY HAND.**
+    ///
+    /// Written only by the `CoreMsg::SetOverride` arm, with the value that arm stored
+    /// (`control::apply`'s normalized answer) — never with the raw request. A scheduled
+    /// transition that ends an ephemeral pin does NOT touch it: the pin expired, but the user's
+    /// last manual choice is still what `manual` means. In `time` mode nothing reads it.
+    ///
+    /// ⚠️ **A PLAIN FIELD ON A SINGLE-OWNER STRUCT**, for the reason `location_last` is one: one
+    /// writer (the loop thread) and one reader (the same thread, on a wake edge). That is not
+    /// shared state, so it needs no lock.
+    pub last_user_override: Override,
+
     /// 🔴 04-06 / CONTROL-2's signal clause: the LOOP's own bus connection, handed INWARD from
     /// thread 2 as one `CoreMsg::ControlReady`, so `publish_fade_boundary` can broadcast
     /// `StateChanged` from the loop thread.
@@ -397,6 +410,14 @@ pub struct AppState {
     /// `0` means the backstop is DISABLED BY CONFIGURATION — a first-class choice, not an absent
     /// one; see `config::ResilienceSection`. The default is `config::DEFAULT_REASSERT_SECS`.
     pub reassert_secs: u64,
+
+    /// 🔴 **WAKE POLICY: WHICH BASIS A WAKE OR LOCK EDGE RESETS THE STATUS AGAINST.**
+    ///
+    /// A plain `WakeMode` read by the `CoreMsg::Wake` handler, resolved from `[wake]` at the
+    /// hand-off in `src/main.rs` and supplied through [`AppState::with_wake_mode`]. It is
+    /// configuration held as data, not a timer and not a channel: the edge arrives as a
+    /// `CoreMsg`, and this field only says what to do with it.
+    pub wake_mode: WakeMode,
 
     /// 🔴 **RESILIENCE-4: THE MATRIX OF THE LAST SUCCESSFULLY RECONCILED FRAME — HISTORY, NOT "NOW".**
     ///
@@ -544,6 +565,9 @@ impl AppState {
             // ⚠️ APPENDED, not interleaved, so this diff reads against the field
             // order above without anyone having to re-derive it.
             override_state: Override::None,
+            // Nothing has been set by hand yet, so `manual` mode's restore target is the
+            // schedule's own default until the first click.
+            last_user_override: Override::None,
             // ⚠️ APPENDED, same reason. Seeded to `None` because the loop has not been handed a
             // connection yet; the first `ControlReady` fills it, and until then
             // `publish_fade_boundary` is a pure state machine (which is what makes the
@@ -561,6 +585,9 @@ impl AppState {
             // ⚠️ APPENDED, same reason. RESILIENCE-2's interval defaults to the config default so a
             // state built without a file behaves exactly like a file with no `[resilience]` table.
             reassert_secs: crate::config::DEFAULT_REASSERT_SECS,
+            // ⚠️ APPENDED, same reason. A state built without a file behaves exactly like a file
+            // with no `[wake]` table: the schedule decides on a wake edge.
+            wake_mode: WakeMode::Time,
             // 🔴 RESILIENCE-4: nothing has been reconciled yet, so there is no "applied" to report.
             // A daemon that had never committed says `"nothing yet"`, which is the honest answer —
             // NOT a warm screen it never asked for.
@@ -613,6 +640,20 @@ impl AppState {
     /// under test.
     pub fn with_reassert_secs(mut self, secs: u64) -> Self {
         self.reassert_secs = secs;
+        self
+    }
+
+    /// 🔴 **WAKE POLICY: SUPPLY THE CONFIGURED `[wake]` MODE, AS A PLAIN VALUE.**
+    ///
+    /// A builder for the same reason [`AppState::with_reassert_secs`] is one: `meredian run`
+    /// builds the state during hydration, before the loop exists, and the value arrives from the
+    /// file it already read (`config::Loaded::wake`), not from a second parse. It is not a
+    /// channel, not shared state and not a lock; the loop reads it when a wake edge arrives.
+    ///
+    /// ⚠️ **NO VALIDATION HERE, AND THAT IS DELIBERATE.** The enum refused every unknown
+    /// spelling at parse time, so there is nothing left to check.
+    pub fn with_wake_mode(mut self, mode: WakeMode) -> Self {
+        self.wake_mode = mode;
         self
     }
 
@@ -1554,6 +1595,13 @@ pub enum CoreMsg {
     },
     /// The compositor woke us from suspend. CORE-13's trigger.
     Resumed { observed: TimeSample },
+    /// A logind edge: the machine resumed from sleep/hibernation, or the session locked.
+    ///
+    /// It is `Resumed` with the `[wake]` policy applied first: the handler may reset the
+    /// override (see `logind::restored_override`) before performing the same snap. Kept as its
+    /// own variant rather than folded into `Resumed` because the policy needs a hook only this
+    /// edge has, and because the source is a different thread.
+    Wake { observed: TimeSample },
     /// The civil offset changed (LIFECYCLE-7's zone, or a DST boundary).
     OffsetChanged { observed: TimeSample },
     /// Adopt a location (Phase 5 wires this to GeoClue).
@@ -1679,6 +1727,37 @@ fn set_override(state: &mut AppState, next: Override, observed: TimeSample) {
     state.override_state = next;
 }
 
+/// 🔴 **THE SNAP AFTER A DISCONTINUITY, SHARED BY `CoreMsg::Resumed` AND `CoreMsg::Wake`.**
+///
+/// Both edges mean the same thing to the engine — the clock jumped and the schedule must be
+/// recomputed rather than advanced — so both must also perform the same commit:
+///
+/// * `Fade::poll` publishes nothing at rest (no anchor), so the engine's snapped frame has to be
+///   committed HERE through the one commit path; an arm that discarded it would leave the stale
+///   tint on screen until the next state change.
+/// * A discontinuity invalidates a reconstructed startup window: the engine's snapped value is
+///   the truth now, and the shadow's premise ("we resumed a mid-fade window") is gone.
+/// * The generation is synced the way `tick`'s step 2 does it, so a later fired transition is not
+///   misread as stale by `was_current` (which also gates 09-01's ephemeral clearing).
+/// * A failed commit is reported through the SAME latch as every other apply error, and it must
+///   not be able to repeat once per edge.
+fn resume_snap(state: &mut AppState, observed: TimeSample) {
+    let out = state.engine.handle(Input::Resumed { observed });
+    state.shadow = None;
+    if let Some(timer) = out.transition_timer {
+        state.generation = timer.generation;
+    }
+    if let Some(frame) = out.frame
+        && let Err(e) = commit_all(state, &frame)
+        && report_error_once(state, &e)
+    {
+        eprintln!(
+            "meredian: the resumed frame could not be committed ({e}); the next \
+             tick retries"
+        );
+    }
+}
+
 /// ⚠️ **`CoreMsg` carries the `TimeSample` in EVERY variant**, for the same reason `Input` does:
 /// `src/core/engine.rs` records that "there is no arm that can be dispatched without one". A variant
 /// with no sample would be a variant whose handler must read a clock, and that is how a second clock
@@ -1752,35 +1831,24 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
                 state.generation = timer.generation;
             }
         }
-        CoreMsg::Resumed { observed } => {
-            // 🔴 **CORE-13 / AUDIT F6: THE SNAP MUST REACH THE SCREEN.**
+        CoreMsg::Resumed { observed } => resume_snap(state, observed),
+        CoreMsg::Wake { observed } => {
+            // 🔴 THE `[wake]` POLICY, THEN THE SAME SNAP `Resumed` PERFORMS.
             //
-            // `Fade::poll` publishes nothing at rest (no anchor), so the engine's snapped frame
-            // has to be committed HERE through the one commit path; the old arm discarded it,
-            // which is why a resume left the stale tint on screen until the next state change.
-            let out = state.engine.handle(Input::Resumed { observed });
-            // A discontinuity invalidates a reconstructed startup window: the engine's snapped
-            // value is the truth now, and the shadow's premise ("we resumed a mid-fade window")
-            // is gone.
-            state.shadow = None;
-            // Sync the generation the same way `tick`'s step 2 does, so a later fired transition
-            // is not misread as stale by `was_current` (which also gates 09-01's off-for-now
-            // clearing).
-            if let Some(timer) = out.transition_timer {
-                state.generation = timer.generation;
+            // `restored_override` is pure (src/logind.rs): in `time` mode an ephemeral pin is
+            // dropped so the schedule for the current time and timezone decides, while a
+            // standing pin survives; in `manual` mode the last override the user set by hand is
+            // re-applied. Either way the engine then gets `Input::Resumed`, which recomputes the
+            // schedule and snaps to the target.
+            let restored = logind::restored_override(
+                state.wake_mode,
+                state.override_state,
+                state.last_user_override,
+            );
+            if restored != state.override_state {
+                set_override(state, restored, observed);
             }
-            // 🔴 11-03 / AUDIT F7: the third reporting site, through the SAME latch — a resumed
-            // frame that cannot be committed is an apply error like any other, and it must not
-            // be able to repeat once per resume.
-            if let Some(frame) = out.frame
-                && let Err(e) = commit_all(state, &frame)
-                && report_error_once(state, &e)
-            {
-                eprintln!(
-                    "meredian: the resumed frame could not be committed ({e}); the next \
-                     tick retries"
-                );
-            }
+            resume_snap(state, observed);
         }
         CoreMsg::OffsetChanged { observed } => {
             state.engine.handle(Input::OffsetChanged { observed });
@@ -1845,6 +1913,11 @@ pub fn handle_core_msg(state: &mut AppState, msg: CoreMsg) {
             let night = state.engine.snapshot().phase == crate::core::phase::Phase::Night;
             let next = control::apply(state.override_state, verb, arg, night);
             set_override(state, next, observed);
+            // 🔴 THE `manual` WAKE POLICY'S MEMORY, and it records the STORED value rather than
+            // the request: `apply` can normalize an ephemeral pin that agrees with the schedule
+            // back to `None`, and restoring a request the daemon already collapsed would make the
+            // next wake disagree with the reply this caller just received.
+            state.last_user_override = next;
 
             // 🔴 AN EXPLICIT CLICK MUST REACH THE SCREEN, even when the override value
             // did not change. The reconciler's applied map is a cache of what we last
@@ -3172,6 +3245,10 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     // original — which of the two ends up holding the original is immaterial to D2, and both are the
     // same channel either way.
     let location_sender = _outward.clone();
+    // The logind listener gets its own handle on the SAME channel, cloned before `_outward` is
+    // moved into thread 2 for the same reason (E0382 otherwise). It is a clone of the handle,
+    // not a second channel.
+    let logind_sender = _outward.clone();
 
     // 🔴🔴🔴 LOCATION-6 — THE FOUR-TIER COORDINATE CHAIN, RESOLVED ONCE, BEFORE ANY THREAD STARTS.
     //
@@ -3256,6 +3333,13 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
         thread3 = Some(handle);
     }
 
+    // The logind listener: sleep/hibernate resumes and session lock edges, on its own named
+    // thread. Unlike thread 3 it is never conditional: `[wake]` is a daemon behaviour, not a
+    // location-provider one, and its default (`time`) is meaningful with a manual schedule too.
+    // ⚠️ The ENGINE'S OFFSET again: one sample, threaded through, never re-derived on that thread.
+    let (logind_stop, logind_thread) =
+        logind::spawn_logind_thread(logind_sender, state.engine.snapshot().offset);
+
     let mut running = true;
     while running {
         if let Err(e) = event_loop.dispatch(Some(FADE_TICK_PERIOD), &mut state) {
@@ -3281,6 +3365,11 @@ pub fn run_code(mut state: AppState, startup: location::StartupInputs) -> u8 {
     if let Some(handle) = thread3 {
         let _ = handle.join();
     }
+    // The logind listener follows the same discipline: its stop sender is dropped before the
+    // join, and its watchdog closes the connection so the blocking iterator returns. No `Option`
+    // here because the thread is never conditional.
+    drop(logind_stop);
+    let _ = logind_thread.join();
     0
 }
 
