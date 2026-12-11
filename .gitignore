@@ -1,1 +1,6 @@
 /target
+.codebase-index
+.codebase-index-store/
+.devenv/
+.opencode/
+devenv.yaml
