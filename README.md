@@ -301,7 +301,7 @@ action or client-settable matrix API has landed there. Upstream's only CTM work
 is a diagonal internal gamma fallback, and its colour-matrix PR was closed
 unmerged. See [upstream status](docs/niri-backend.md#upstream-status-checked-2026-12-08).
 
-- 🔴 **There is no CTM read-back on niri.** The protocol has no matrix query, so
+- **There is no CTM read-back on niri.** The protocol has no matrix query, so
   a write's success is the compositor's `Applied` reply and nothing more.
   `meredian probe` therefore reports the BACKEND-9 literal
   `applied, not verifiable (niri reports no CTM read-back)` — never a bare success —
@@ -549,7 +549,7 @@ new dependency for a path upstream itself points away from. `wl_output` v4 is
 therefore the authoritative connector-name source, and its `description` and the
 registry index are the whole fallback ladder.
 
-🔴 **The shipped chain labels are `name` / `description` / `index`** — three, not
+**The shipped chain labels are `name` / `description` / `index`** — three, not
 the four the original roadmap text listed. This is the measured Q-7 substitution
 (`06-RESEARCH.md`), and `meredian outputs` prints exactly these words in its
 `RESOLVED-BY` column.
